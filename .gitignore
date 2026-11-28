@@ -1,0 +1,12 @@
+build/
+*.z64
+*.v64
+*.n64
+*.dfs
+*.elf
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+*.o
+*.d
