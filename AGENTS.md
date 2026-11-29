@@ -10,7 +10,7 @@ Read `docs/PLAN.md` first: it is the plan, feature list and build order.
 - **libdragon source:** `/opt/libdragon-src` (headers in `include/`, implementation in `src/`, examples in `examples/`).
   libdragon's API is niche and has changed recently: **look up every function you call** with
   `rg -n "function_name" /opt/libdragon-src/include` before using it. Never invent function names or signatures.
-- **Python:** `python3` 3.11 with `skyfield` 1.49, `numpy` and `pytest` installed system-wide. If a project venv is
+- **Python:** `python3` 3.11 with `skyfield` 1.49, `numpy`, `pytest` and `ruff` installed system-wide. If a project venv is
   wanted, create it with `python3 -m venv --system-site-packages .venv` so those stay available offline.
 - **Host C compiler:** `gcc` / `make` for host-side unit tests of portable C code.
 - No emulator is installed yet; ROM work is checked by "it builds" until ares is added.
