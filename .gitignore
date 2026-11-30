@@ -1,12 +1,22 @@
+# N64 build outputs
 build/
 *.z64
 *.v64
 *.n64
 *.dfs
 *.elf
+
+# C toolchain intermediates
+*.o
+*.d
+
+# Python bytecode and tool caches
 __pycache__/
 *.pyc
 .pytest_cache/
+.ruff_cache/
 .venv/
-*.o
-*.d
+
+# tests/vectors/*.json are committed reference data, not build output: no
+# pattern above matches them, so `git check-ignore` reports them as not ignored
+# and they stay tracked from a clean checkout. Keep it that way.

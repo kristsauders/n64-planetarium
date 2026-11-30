@@ -1,0 +1,48 @@
+# Ruff configuration for the Python side of the repo (docs/PLAN.md step 1).
+#
+# Invoked as `python3 -m ruff check src tools tests` through the Makefile `lint`
+# target, so no console-script ruff has to be on PATH; ruff is installed
+# system-wide as a Python package and the Makefile fails loudly when the module
+# cannot be imported instead of passing vacuously.
+#
+# The selected rules are style rules and are enforced, not relaxed. Where a rule
+# disagrees with a deliberate decision in this repo, the code keeps the decision
+# with a targeted `# noqa: <CODE>` plus a comment, never by switching the rule off.
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests", "tools"]
+# Reference data, build output and prose are not Python style material.
+extend-exclude = ["data", "build", "docs"]
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors; E501 uses line-length = 100 above
+    "W",    # pycodestyle warnings
+    "F",    # pyflakes
+    "I",    # isort, with src/ first-party as configured below
+    "N",    # pep8-naming
+    "UP",   # pyupgrade: the repo targets Python 3.11
+    "B",    # flake8-bugbear
+    "C4",   # comprehension rewrite rules
+    "SIM",  # simplify
+    "RET",  # early-return / implicit-else rules
+    "PTH",  # pathlib over os.path
+    "INP",  # no implicit namespace packages
+    "PIE",  # misc simplifications
+    "TCH",  # typing-only imports behind TYPE_CHECKING
+    "TRY",  # exception-handling hygiene
+    "RUF",  # ruff's own rules
+]
+
+ignore = [
+    # TRY003 wants long diagnostics moved into custom exception classes. The
+    # model helpers deliberately raise inline, specific messages (which input,
+    # what value, what limit) and the tests assert on that text, so this one
+    # style rule is off; the rest of TRY stays on.
+    "TRY003",
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["skymodel", "oracle"]
