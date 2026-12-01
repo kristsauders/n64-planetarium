@@ -411,6 +411,169 @@ and the committed float32 vectors in `tests/vectors/` are what the port diffs ag
   the reference values: the vectors are generated from a model that does not refract,
   does not nutate, does not correct light time and reads UTC as UT1, so a C port that
   added any of them would stop matching its own oracle.
+- **What the port must compile with.** The ROM build of the next ticket (docs/PLAN.md
+  step 3) compiles every `src/sky/` unit with the same `$(CROSS_FLAGS)` `make cross`
+  uses: `-march=vr4300 -mtune=vr4300 -mabi=o64 -std=c99 -Wall -Wextra -Werror -O2`.
+  Those flags, not a looser set, are what the `make cross` gate proves and what
+  `make test-c` compares against, so the code the vectors were measured on is the code
+  the cartridge runs; a ROM target that dropped `-O2`, `-Werror` or the `-mabi=o64` ABI
+  switch would be measuring a different program than it ships.
+
+### The doubles used, one row per double declaration
+
+The bullets above say which kinds of number stay double; this is the inventory of the
+declarations that actually do, one row per `double` declaration in `src/sky/`.  Each row
+names the file, the function that owns the declaration (or `file scope`, or the struct a
+field sits in) and the name the declaration introduces.  A `(double)x` cast declares
+nothing and has no row; a prototype's return type is listed under `file scope` because
+that is where a prototype sits, while its parameters are listed under the prototype.
+`tests/test_accuracy_doc.py::test_doubles_used_table_has_exactly_one_row_per_double_declaration`
+scans `src/sky/` and compares the two sets in both directions, so a `double` added to
+the library without a row here, or a row written without the declaration behind it,
+fails.
+
+| file | function | reason |
+| --- | --- | --- |
+| `src/sky/time.c` | `wrap_turns` | `wrap_turns` returns double: 9.1e4 turns at 1950 wrap to 1e-5 hours of GMST |
+| `src/sky/time.c` | `wrap_turns` | `turns`: the Earth-rotation turn count handed to that wrap |
+| `src/sky/time.c` | `wrap_hours` | `wrap_hours` returns double: the same 24-hour turn wrap before the GMST/LST downcast |
+| `src/sky/time.c` | `wrap_hours` | `hours`: hours of sidereal time about to be normalized |
+| `src/sky/time.c` | `wrap_hours` | `wrapped`: `fmod` before the downcast, so 24 h costs no float32 rounding |
+| `src/sky/time.c` | `precession_in_ra_arcseconds` | `precession_in_ra_arcseconds` returns double: the Circular 179 quintic in T |
+| `src/sky/time.c` | `precession_in_ra_arcseconds` | `t_centuries`: the Julian century the quintic is a polynomial of, to 1e-12 |
+| `src/sky/time.c` | `precession_in_ra_arcseconds` | `total`: the Horner accumulator for a 2.9 arcsec series value |
+| `src/sky/time.c` | `sky_time_build` | `jd`: the Julian date built once per frame, spacing 0.25 day in float32 |
+| `src/sky/time.c` | `sky_time_build` | `gmst`: the wrapped sidereal time stored into `sky_time` |
+| `src/sky/time.c` | `sky_time_build` | `lst`: the same wrap with Beacon's longitude added |
+| `src/sky/time.c` | `skytime_gmst_hours` | `skytime_gmst_hours` returns double: JD spacing at 2.4e6 and a wrap at 1e-5 hours |
+| `src/sky/time.c` | `skytime_gmst_hours` | `jd`: the Julian date argument, 15 significant digits of it |
+| `src/sky/time.c` | `skytime_gmst_hours` | `jd_ut1`: JD plus the 0.17 s `DUT1`, a difference a float32 JD cannot hold |
+| `src/sky/time.c` | `skytime_gmst_hours` | `days_since_j2000`: the 18 000-day difference the polynomials read |
+| `src/sky/time.c` | `skytime_gmst_hours` | `era_turns`: the Earth-rotation angle as turns, 9.1e4 of them at 1950 |
+| `src/sky/time.c` | `skytime_gmst_hours` | `era_hours`: that wrap times 24, before the float32 store |
+| `src/sky/time.c` | `skytime_gmst_hours` | `t_centuries`: 1e-3 order T, needed at 1e-12 |
+| `src/sky/time.c` | `skytime_gmst_hours` | `precession_hours`: the arcsecond series scaled to hours |
+| `src/sky/time.c` | `skytime_jd_from_utc` | `skytime_jd_from_utc` returns double: 2 460 000 days with 40 microseconds of resolution |
+| `src/sky/time.c` | `skytime_jd_from_utc` | `seconds_of_day`: 86 400 s built from int arguments |
+| `src/sky/time.c` | `skytime_jd_from_utc` | `day_fraction`: that over 86 400, added to a 2.46e6 Julian date |
+| `src/sky/time.c` | `skytime_julian_centuries` | `skytime_julian_centuries` returns double: T at 1e-12 from two 2.4e6 Julian dates |
+| `src/sky/time.c` | `skytime_julian_centuries` | `jd`: the Julian date argument |
+| `src/sky/time.c` | `skytime_julian_centuries` | `epoch_jd`: the epoch it is measured about, J2000 here |
+| `src/sky/time.c` | `skytime_lst_hours` | `skytime_lst_hours` returns double: the sidereal sum before the 24-hour wrap |
+| `src/sky/time.c` | `skytime_lst_hours` | `gmst_hours`: the GMST handed in by `sky_time_build` |
+| `src/sky/coords.c` | `psi_a_arcseconds` | `psi_a_arcseconds` returns double: the IAU 2006 quartic in T |
+| `src/sky/coords.c` | `psi_a_arcseconds` | `t_centuries`: T to 1e-12, the same century the matrix is a polynomial of |
+| `src/sky/coords.c` | `psi_a_arcseconds` | `total`: the accumulator for a series value of 1e3 arcsec |
+| `src/sky/coords.c` | `omega_a_arcseconds` | `omega_a_arcseconds` returns double: the second IAU 2006 quartic in T |
+| `src/sky/coords.c` | `omega_a_arcseconds` | `t_centuries`: T to 1e-12 |
+| `src/sky/coords.c` | `omega_a_arcseconds` | `total`: its Horner accumulator |
+| `src/sky/coords.c` | `chi_a_arcseconds` | `chi_a_arcseconds` returns double: the third IAU 2006 quartic in T |
+| `src/sky/coords.c` | `chi_a_arcseconds` | `t_centuries`: T to 1e-12 |
+| `src/sky/coords.c` | `chi_a_arcseconds` | `total`: its Horner accumulator |
+| `src/sky/coords.c` | `sky_precession_matrix` | `t_centuries`: `sky_time.t_centuries`, read once per frame |
+| `src/sky/coords.c` | `sky_precession_matrix` | `omega_arcseconds`: the sum of the three series before the arcsec-to-radian scale |
+| `src/sky/coords.c` | `sky_mean_obliquity_degrees` | `degrees`: 23.4392911 − 0.0130042 T evaluated in T before the float32 store |
+| `src/sky/sun.c` | `file scope` | `SKY_SUN_MEAN_LONGITUDE_DEGREES`: the L0 line 280.46646 + 36000.76983 T + 0.0003032 T² at T to 1e-12 |
+| `src/sky/sun.c` | `file scope` | `SKY_SUN_MEAN_ANOMALY_DEGREES`: the M line 357.52911 + 35999.05029 T − 0.0001534 T² at T to 1e-12 |
+| `src/sky/sun.c` | `file scope` | `SKY_SUN_ECCENTRICITY`: the e line 0.016708634 − 0.000011512 T − 3.37e-8 T², dimensionless |
+| `src/sky/sun.c` | `file scope` | `SKY_SUN_CENTRE_FIRST_DEGREES`: the sin M coefficient of the equation of centre, 1.914602 − 0.004817 T − 0.000014 T² |
+| `src/sky/sun.c` | `file scope` | `SKY_SUN_CENTRE_SECOND_DEGREES`: the sin 2M coefficient, 0.019993 − 0.000101 T |
+| `src/sky/sun.c` | `file scope` | `SKY_SUN_NODE_LONGITUDE_DEGREES`: the Moon's node Ω = 125.04 − 1934.136 T, a 1934 deg/century rate |
+| `src/sky/sun.c` | `angle_degrees` | `degrees`: the series value about to be wrapped, 1.8e4 deg at 2026 |
+| `src/sky/sun.c` | `angle_degrees` | `wrapped`: `fmod` before the downcast; a float32 wrap of 1.8e4 deg costs 1e-3 deg |
+| `src/sky/sun.c` | `sun_mean_longitude` | `t_centuries`: T to 1e-12 |
+| `src/sky/sun.c` | `sun_mean_longitude` | `total`: the Horner accumulator for a 3.6e4 deg/century series value |
+| `src/sky/sun.c` | `sun_mean_anomaly` | `t_centuries`: T to 1e-12 |
+| `src/sky/sun.c` | `sun_mean_anomaly` | `total`: the accumulator for a 3.6e4 deg/century series value |
+| `src/sky/sun.c` | `sun_orbit_eccentricity` | `t_centuries`: T to 1e-12 |
+| `src/sky/sun.c` | `sun_orbit_eccentricity` | `total`: 0.016708634 with a 1e-5 century rate, kept as a divisor in double |
+| `src/sky/sun.c` | `sun_equation_of_centre` | `t_centuries`: T to 1e-12 |
+| `src/sky/sun.c` | `sun_equation_of_centre` | `first_coefficient`: the sin M coefficient evaluated at T |
+| `src/sky/sun.c` | `sun_equation_of_centre` | `second_coefficient`: the sin 2M coefficient evaluated at T |
+| `src/sky/sun.c` | `sun_lunar_node_longitude_degrees` | `t_centuries`: T to 1e-12 |
+| `src/sky/sun.c` | `sun_lunar_node_longitude_degrees` | `total`: the Ω accumulator before the float32 wrap |
+| `src/sky/sun.c` | `sun_nutation_aberration_degrees` | `t_centuries`: T to 1e-12, the argument of the 1e-3 deg correction |
+| `src/sky/sun.c` | `sun_true_anomaly` | `t_centuries`: T to 1e-12 |
+| `src/sky/sun.c` | `sun_true_longitude` | `t_centuries`: T to 1e-12 |
+| `src/sky/sun.c` | `sun_apparent_longitude` | `t_centuries`: T to 1e-12 |
+| `src/sky/sun.c` | `sun_distance` | `t_centuries`: T to 1e-12, the argument of the 0.983–1.017 AU orbit |
+| `src/sky/moon.c` | `file scope` | `SKY_MOON_MEAN_LONGITUDE_DEGREES`: L′ = 218.3164477 + 481267.88123421 T − … to the fourth degree, at T to 1e-12 |
+| `src/sky/moon.c` | `file scope` | `SKY_MOON_MEAN_ELONGATION_DEGREES`: D, same degree and precision |
+| `src/sky/moon.c` | `file scope` | `SKY_MOON_ARGUMENT_OF_LATITUDE_DEGREES`: F, same degree and precision |
+| `src/sky/moon.c` | `file scope` | `SKY_MOON_SUN_MEAN_ANOMALY_DEGREES`: M, same degree and precision |
+| `src/sky/moon.c` | `file scope` | `SKY_MOON_MOON_MEAN_ANOMALY_DEGREES`: M′, same degree and precision |
+| `src/sky/moon.c` | `horner_degrees` | `horner_degrees` returns double: a mean element at T is 2.4e5 deg, float32 resolving 0.03 deg of it |
+| `src/sky/moon.c` | `horner_degrees` | `t_centuries`: T to 1e-12 |
+| `src/sky/moon.c` | `horner_degrees` | `coefficients`: the double element line being folded |
+| `src/sky/moon.c` | `horner_degrees` | `total`: the accumulator, 2.4e5 deg at T = 0.5 |
+| `src/sky/moon.c` | `angle_degrees` | `degrees`: the folded element before the wrap |
+| `src/sky/moon.c` | `angle_degrees` | `wrapped`: `fmod` before the downcast, so the 2.4e5 deg wrap costs 4e-12 deg |
+| `src/sky/moon.c` | `signed_angle_degrees` | `degrees`: the same wrap for a series that may go negative |
+| `src/sky/moon.c` | `signed_angle_degrees` | `wrapped`: `fmod` shifted back into [0, 360) in double |
+| `src/sky/moon.c` | `lunar_arguments` | `t_centuries`: the T the five fifth-degree arguments are evaluated at, to 1e-12 |
+| `src/sky/planets.c` | `file scope` | `SKY_PLANET_ELEMENTS`: the fitted value + rate · T table, 8 bodies × 7 elements × 2, transcribed from `skymodel.planets.KEPLERIAN_ELEMENTS` |
+| `src/sky/planets.c` | `sky_elements_at` | `jd`: `sky_time.jd`, the 2.4e6-day argument the table is linear in |
+| `src/sky/planets.c` | `sky_elements_at` | `t_centuries`: `sky_time.t_centuries`, T to 1e-12 |
+| `src/sky/planets.c` | `sky_elements_at` | `semi_major_axis`: value + rate · T, read once per body |
+| `src/sky/planets.c` | `sky_elements_at` | `eccentricity`: value + rate · T, the divisor of the anomaly solve |
+| `src/sky/planets.c` | `sky_elements_at` | `degrees`: value + rate · T for each angle element, a 1e5 deg/century node rate, before the wrap |
+| `src/sky/twilight.c` | `file scope` | `SKY_TWILIGHT_HORIZON_DEG`: −0.8333 deg, the day/twilight rung; float32 moves it by 6e-8 deg |
+| `src/sky/twilight.c` | `file scope` | `SKY_TWILIGHT_CIVIL_LIMIT`: −6 deg, the civil/nautical rung |
+| `src/sky/twilight.c` | `file scope` | `SKY_TWILIGHT_NAUTICAL_LIMIT`: −12 deg, the nautical/astronomical rung |
+| `src/sky/twilight.c` | `file scope` | `SKY_TWILIGHT_ASTRONOMICAL_LIMIT`: −18 deg, the last fixed point a class is decided against |
+| `src/sky/twilight.c` | `sky_twilight_class` | `altitude_degrees`: the float32 altitude promoted to double so the rung is compared, not the store, that decided it |
+| `src/sky/sky.h` | `file scope` | `skytime_jd_from_utc` returns double: a 2.46e6 Julian date holding 40 microseconds |
+| `src/sky/sky.h` | `file scope` | `skytime_julian_centuries` returns double: T at 1e-12 |
+| `src/sky/sky.h` | `file scope` | `skytime_gmst_hours` returns double: the sidereal sum before the 24-hour wrap |
+| `src/sky/sky.h` | `file scope` | `skytime_lst_hours` returns double: the same sum with Beacon's longitude added |
+| `src/sky/sky.h` | `skytime_julian_centuries` | `jd` (prototype parameter): the date to measure |
+| `src/sky/sky.h` | `skytime_julian_centuries` | `epoch_jd` (prototype parameter): the epoch to measure about |
+| `src/sky/sky.h` | `skytime_gmst_hours` | `jd` (prototype parameter): the double-only time interface's argument |
+| `src/sky/sky.h` | `skytime_lst_hours` | `gmst_hours` (prototype parameter): the GMST the longitude is added to |
+| `src/sky/sky.h` | `struct sky_time` | `jd`: the frame's Julian date, 0.25 day spacing in float32 |
+| `src/sky/sky.h` | `struct sky_time` | `t_centuries`: the frame's T, computed once and read by every series |
+
+### The worst error the host C harness measures, per quantity
+
+`make test-c` compares the cross-compiled `src/sky/` against the same committed vectors
+the Python oracles use, prints one worst error per band, and writes `build/worst_errors.txt`.
+This table is those numbers as printed on the run recorded here (16 400 checks, 0 failures),
+with the band from `tests/vectors/sky_vectors.h` beside each and the sample the worst came
+from.  `abs` and `rel` say which kind of error the harness measured, and the band cells are
+the committed literals, which `tests/test_accuracy_doc.py::test_c_worst_errors_are_recorded_inside_the_committed_bands`
+re-reads from the header so a quoted worst cannot drift past the band it is claimed to sit in.
+Any number quoted elsewhere in this repository — `README.md` included — is quoted *from here*.
+
+| C field | worst error | band | worst at |
+| --- | --- | --- | --- |
+| `jd` | abs 4.997e-07 | 1e-06 | 2026-11-29T11:30:45Z, beacon |
+| `planets.distance_au` | rel 1.670e-05 | 0.0001 | 2026-11-29T12:00:45Z, beacon, venus |
+| `lst_hours` | abs 1.106e-06 | 1e-05 | 2026-11-29T21:57:29Z, beacon |
+| `gmst_hours` | abs 9.473e-07 | 1e-05 | 2026-11-29T11:30:45Z, beacon |
+| `stars.azimuth_degrees` | abs 3.972e-04 | 0.005 | 2015-01-15T03:00:00Z, beacon, HR 6553 |
+| `sun.distance_au` | rel 4.542e-07 | 1e-05 | 1979-01-25T05:35:00Z, beacon |
+| `planets.azimuth_degrees` | abs 2.006e-03 | 0.05 | 2049-12-31T23:59:59Z, arctic, mercury |
+| `planets.ra_hours` | abs 1.216e-04 | 0.004 | 2049-12-31T23:59:59Z, beacon, mercury |
+| `planets.altitude_degrees` | abs 1.343e-03 | 0.05 | 2049-12-31T23:59:59Z, beacon, mercury |
+| `moon.distance_km` | rel 1.546e-07 | 1e-05 | 1993-12-21T21:00:00Z, beacon |
+| `sun.azimuth_degrees` | abs 6.127e-05 | 0.005 | 2007-12-03T03:00:00Z, beacon |
+| `stars.ra_hours` | abs 3.954e-06 | 0.0004 | 1962-03-20T12:00:00Z, beacon, HR 8728 |
+| `stars.altitude_degrees` | abs 4.606e-05 | 0.005 | 1950-01-01T00:00:00Z, beacon, HR 7557 |
+| `sun.altitude_degrees` | abs 3.936e-05 | 0.005 | 2026-11-29T12:00:45Z, beacon |
+| `twilight.sun_altitude_degrees` | abs 3.936e-05 | 0.005 | 2026-11-29T12:00:45Z, beacon |
+| `planets.dec_degrees` | abs 3.814e-04 | 0.05 | 2026-03-20T00:00:00Z, beacon, mercury |
+| `sun.ra_hours` | abs 2.316e-06 | 0.0004 | 2007-12-03T03:00:00Z, beacon |
+| `moon.phase_angle_degrees` | abs 4.614e-05 | 0.01 | 2026-11-29T12:00:45Z, beacon |
+| `moon.azimuth_degrees` | abs 4.598e-05 | 0.01 | 2000-01-01T12:00:00Z, beacon |
+| `stars.dec_degrees` | abs 1.559e-05 | 0.005 | 2007-12-03T03:00:00Z, beacon, HR 4853 |
+| `moon.ra_hours` | abs 1.474e-06 | 0.0007 | 2026-11-29T03:00:00Z, beacon |
+| `moon.altitude_degrees` | abs 1.921e-05 | 0.01 | 2021-06-21T21:00:00Z, beacon |
+| `moon.age_days` | abs 3.864e-06 | 0.003 | 2026-11-29T12:00:45Z, beacon |
+| `sun.dec_degrees` | abs 5.897e-06 | 0.005 | 2026-11-29T12:00:45Z, beacon |
+| `moon.dec_degrees` | abs 5.737e-06 | 0.01 | 2026-11-29T03:00:00Z, beacon |
+| `moon.illuminated_fraction` | abs 4.648e-07 | 0.001 | 2026-11-29T21:27:29Z, beacon |
+| `moon.parallax_degrees` | abs 4.764e-07 | 0.01 | 2026-11-29T20:57:29Z, beacon |
+| `stars.vmag` | abs 0.000e+00 | 1e-06 | 1000 checks, none disagreeing: the C table copies the catalogue value |
 
 ## Formula sources
 
@@ -440,3 +603,10 @@ for the oracle rows, and `tests/test_sun.py`, `tests/test_moon.py`, `tests/test_
 measured column, the coverage of every quantity, the ignored effects, the porting
 contract and the formula sources.  A model change that moves a number has to move it in
 both places in the same commit, or a test says so.
+
+The C halves are kept honest the same way: `make test-c` re-runs every band on the
+cross-compiled library and writes `build/worst_errors.txt`, and
+`tests/test_accuracy_doc.py` compares the numbers quoted above with the bands committed in
+`tests/vectors/sky_vectors.h`, while its doubles scan re-reads `src/sky/` for `double`
+declarations, so a `double` added to the library, or a threshold retuned, has to appear in
+this file in the same commit.
