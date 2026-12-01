@@ -5,6 +5,8 @@ well-known Julian-date anchors, never from memory.  Tolerances are written next 
 each comparison.
 """
 
+import inspect
+import json
 import math
 import sys
 from datetime import UTC, datetime, timedelta, timezone
@@ -63,9 +65,97 @@ SAMPLE_INSTANTS = [
     (2049, 12, 31, 23, 59, 59),
 ]
 
+#: The committed instant list; its first and last entries are the 1950-01-01 and
+# 2049-12-31 endpoints of the model's window, which the precession tests below use.
+INSTANTS_PATH = Path(__file__).resolve().parent / "vectors" / "instants.json"
+
+#: IAU Circular 179 eq. (42), precession in right ascension, arcseconds -- written
+# out here independently of ``skymodel.timeutils`` so that the model is compared
+# against the published series instead of against itself.
+EQ42_CONST = 0.014506
+EQ42_LINEAR = 4612.156534
+EQ42_QUAD = 1.3915817
+EQ42_CUBIC = -0.00000044
+EQ42_QUARTIC = -0.000029956
+EQ42_QUINTIC = -0.0000000368
+
+#: The same six coefficients as the literals Skyfield's ``sidereal_time`` carries, in
+# the order its source writes them (highest power first, then the constant).
+EQ42_LITERALS = (
+    "0.014506",
+    "-0.0000000368",
+    "-0.000029956",
+    "-0.00000044",
+    "1.3915817",
+    "4612.156534",
+)
+
+#: Sidereal time the sign fix of the precession series (commit 72b83a5) moves at the
+# 1950-01-01 and 2049-12-31 endpoints, in microseconds, produced by the closed form
+# asserted below from the T values of tests/vectors/instants.json.
+SIGN_FIX_MICROSECONDS = (-0.2423, -0.25696666601989526)
+
 
 def _utc(*spec: int) -> datetime:
     return datetime(*spec, tzinfo=UTC)
+
+
+def _endpoint_instants() -> list[str]:
+    """The first and last instant of the committed list: the 1950 and 2049 endpoints."""
+    instants = json.loads(INSTANTS_PATH.read_text(encoding="utf-8"))["instants"]
+    endpoints = [instants[0], instants[-1]]
+    assert endpoints[0].startswith("1950-01-01"), endpoints
+    assert endpoints[1].startswith("2049-12-31"), endpoints
+    return endpoints
+
+
+def _centuries_of(iso: str) -> float:
+    """Julian centuries *T* of an ISO instant, exactly as :func:`gmst_hours` derives it."""
+    days = julian_date_from_utc(datetime.fromisoformat(f"{iso[:-1]}+00:00")) - J2000_JD
+    return days / JULIAN_CENTURY_DAYS
+
+
+def _utc_iso_parts(iso: str) -> tuple[int, int, int, int, int, float]:
+    """The ``(year, month, day, hour, minute, second)`` a Skyfield timescale wants."""
+    moment = datetime.fromisoformat(f"{iso[:-1]}+00:00")
+    return (
+        moment.year,
+        moment.month,
+        moment.day,
+        moment.hour,
+        moment.minute,
+        moment.second + moment.microsecond / 1e6,
+    )
+
+
+def _eq42_horner(t_centuries: float) -> float:
+    """Circular 179 eq. (42) transcribed by Horner from the smallest coefficient."""
+    total = EQ42_QUINTIC * t_centuries + EQ42_QUARTIC
+    total = total * t_centuries + EQ42_CUBIC
+    total = total * t_centuries + EQ42_QUAD
+    total = total * t_centuries + EQ42_LINEAR
+    return total * t_centuries + EQ42_CONST
+
+
+def _eq42_powers(t_centuries: float) -> float:
+    """The same series as ascending powers of *T*, so the nesting is tested too."""
+    return (
+        EQ42_CONST
+        + EQ42_LINEAR * t_centuries
+        + EQ42_QUAD * t_centuries**2
+        + EQ42_CUBIC * t_centuries**3
+        + EQ42_QUARTIC * t_centuries**4
+        + EQ42_QUINTIC * t_centuries**5
+    )
+
+
+def _eq42_before_the_sign_fix(t_centuries: float) -> float:
+    """The series as the buggy Horner read it: the two negative terms subtracted."""
+    total = EQ42_QUINTIC * t_centuries - EQ42_QUARTIC
+    total = total * t_centuries - EQ42_CUBIC
+    total = total * t_centuries + EQ42_QUAD
+    total = total * t_centuries + EQ42_LINEAR
+    return total * t_centuries + EQ42_CONST
 
 
 def _skyfield_moments():
@@ -253,6 +343,165 @@ def test_gmst_at_j2000_is_the_era_polynomial_plus_the_precession_term():
     # 0.00000027 h is the 0.014506 arcsecond constant term of Circular 179.
     era_only = 0.77905727328248144 * 24.0
     assert abs((gmst_hours(J2000_JD) - era_only) * 54000.0 - 0.014506) < 1e-6
+
+
+def test_precession_arcsec_constants_are_the_circular_179_values():
+    # Tolerance: exact against the literals of IAU Circular 179 eq. (42).  Pinning
+    # the coefficients here means a changed constant fails the suite instead of
+    # only showing up in a diff; the Horner steps in _precession_in_ra_arcseconds
+    # add every one of them, so the signs written in the constants are the signs
+    # that reach the polynomial.
+    assert timeutils._PRECESSION_ARCSEC_CONST == 0.014506
+    assert timeutils._PRECESSION_ARCSEC_LINEAR == 4612.156534
+    assert timeutils._PRECESSION_ARCSEC_QUAD == 1.3915817
+    assert timeutils._PRECESSION_ARCSEC_CUBIC == -0.00000044
+    assert timeutils._PRECESSION_ARCSEC_QUARTIC == -0.000029956
+    assert timeutils._PRECESSION_ARCSEC_QUINTIC == -0.0000000368
+
+
+def test_precession_series_matches_circular_179_horner_at_the_window_endpoints():
+    """The model's precession series vs a test-local Horner at the 1950 and 2050 ends.
+
+    Both sides take *T* from the same Julian date the way :func:`gmst_hours` does --
+    ``T = (jd - 2451545.0) / 36525``, with the instants read out of
+    tests/vectors/instants.json rather than written down here.
+
+    Skyfield, which is where this series comes from, does not use that *T*: its
+    ``sidereal_time`` forms it from **TDB** -- ``t = (t.whole - T0 + t.tdb_fraction)
+    / 36525.0`` with ``T0 = 2451545.0`` -- so its *T* is larger than the UTC-based *T*
+    above by (TDB - UTC)/36525.  Measured with the committed kernels at the two
+    endpoints, TDB - UTC is +42.1839 s at 1950-01-01 and +69.1839 s at 2049-12-31, i.e.
+    +1.337e-8 and +2.192e-8 Julian centuries, which through the 4612.156534 arcsec
+    linear term is 6.2e-5 and 1.0e-4 arcsec, or 4.1 and 6.7 microseconds of sidereal
+    time.  That is Skyfield's convention, not a difference between the two sides of
+    the comparison below, which are evaluated at one and the same *T*; it is also
+    about a hundred times smaller than SIDEREAL_TOLERANCE_HOURS, which is why the
+    1950-2050 GMST agreement test can stay at 0.4 ms.  See
+    test_precession_endpoint_t_is_utc_while_skyfields_is_tdb for the measurement.
+    """
+    for iso in _endpoint_instants():
+        t_centuries = _centuries_of(iso)
+        # Derived from the committed instants: J2000.0 noon sits within a second of
+        # midway between them (18262.5 days each side), so both endpoints are +-0.5
+        # centuries.
+        # Tolerance: 1e-9 centuries (3.2 s of time) on that bookkeeping fact.
+        assert abs(abs(t_centuries) - 0.5) < 1e-9, (iso, t_centuries)
+
+        model = timeutils._precession_in_ra_arcseconds(t_centuries)
+        horner = _eq42_horner(t_centuries)
+        powers = _eq42_powers(t_centuries)
+        # Tolerance: 1e-12 relative.  The two transcriptions of eq. (42) agree with the
+        # model bit-for-bit at these T values (measured difference 0.0), so a relative
+        # gap this large can only mean a coefficient or a Horner sign has moved.
+        assert abs(model - horner) < 1e-12 * abs(horner), (iso, model, horner)
+        assert abs(model - powers) < 1e-12 * abs(powers), (iso, model, powers)
+
+
+def test_precession_coefficients_appear_in_skyfields_sidereal_time_source():
+    """Pin all six Circular 179 literals in the library this series was copied from.
+
+    ``inspect.getsource`` is used for pinning only: ``sidereal_time`` is never called
+    here, and no private precession helper is imported from Skyfield.  The literals are
+    matched on whitespace-collapsed lines because Skyfield formats them as
+    ``-    0.00000044``; collapsing within a line only, never across lines, keeps a
+    match from being manufactured by gluing two numbers together.
+    """
+    from skyfield.earthlib import sidereal_time
+
+    source = inspect.getsource(sidereal_time)
+    flattened = "\n".join("".join(line.split()) for line in source.splitlines())
+    for literal in EQ42_LITERALS:
+        assert literal in flattened, (literal, source)
+
+    # The pinned strings are the model's constants, so a silent edit of either side
+    # breaks the suite.
+    model_constants = [
+        timeutils._PRECESSION_ARCSEC_CONST,
+        timeutils._PRECESSION_ARCSEC_QUINTIC,
+        timeutils._PRECESSION_ARCSEC_QUARTIC,
+        timeutils._PRECESSION_ARCSEC_CUBIC,
+        timeutils._PRECESSION_ARCSEC_QUAD,
+        timeutils._PRECESSION_ARCSEC_LINEAR,
+    ]
+    transcribed = [EQ42_CONST, EQ42_QUINTIC, EQ42_QUARTIC, EQ42_CUBIC, EQ42_QUAD, EQ42_LINEAR]
+    # Tolerance: exact -- float() of the source literal is the same double.
+    assert [float(literal) for literal in EQ42_LITERALS] == model_constants
+    assert [float(literal) for literal in EQ42_LITERALS] == transcribed
+
+    # The convention recorded in the endpoint test above is Skyfield's own text.
+    assert "t.whole-T0+t.tdb_fraction" in flattened, source
+    assert "/36525.0" in flattened, source
+
+
+def test_precession_endpoint_t_is_utc_while_skyfields_is_tdb():
+    """Measure the UTC-vs-TDB gap of *T* at the endpoints that the tests use.
+
+    Tolerance: 1e-3 s of time scale difference, i.e. 1e-11 Julian centuries.  The
+    numbers themselves come from Skyfield with the committed leap-second table, and
+    only the public ``whole`` and ``tdb_fraction`` of a UTC ``Time`` are read; a JD
+    near 2.43e6 only resolves 4.7e-10 days (4e-5 s) in a double, which is why the
+    tolerance is milliseconds and not nanoseconds.
+    """
+    from skyfield.api import Loader
+
+    timescale = Loader(str(ROOT / "data")).timescale()
+    expected_seconds = (42.1839, 69.1839)
+    for iso, expected in zip(_endpoint_instants(), expected_seconds, strict=True):
+        moment = timescale.utc(*_utc_iso_parts(iso))
+        tdb_days = moment.whole - J2000_JD + moment.tdb_fraction
+        utc_days = _centuries_of(iso) * JULIAN_CENTURY_DAYS
+        # Tolerance: 1e-3 s (1e-11 Julian centuries): the same instant on the two time
+        # scales, only their representations differ.
+        assert abs((tdb_days - utc_days) * SECONDS_PER_DAY - expected) < 1e-3, (iso,)
+        gap_centuries = (tdb_days - utc_days) / JULIAN_CENTURY_DAYS
+        # Tolerance: 1e-11 Julian centuries.
+        assert gap_centuries == pytest.approx(expected / 86400.0 / JULIAN_CENTURY_DAYS, abs=1e-11)
+        # The gap is what Skyfield's *T* adds to ours: 1.3e-8 and 2.2e-8 centuries.
+        assert 1e-8 < gap_centuries < 3e-8, (iso, gap_centuries)
+
+
+def test_precession_sign_fix_moves_sidereal_time_by_a_quarter_microsecond():
+    """Closed form for what the sign fix changed, pinned at both window endpoints.
+
+    The fix (commit 72b83a5) replaced the two subtractions in
+    ``_precession_in_ra_arcseconds`` with additions, and both constants already carry
+    their minus signs, so the delta between the fixed series and the series as it read
+    before is exactly twice the cubic and quartic terms.  Arcseconds of time turn into
+    hours at 54000 arcsec per hour and into seconds at 3600 s per hour, so a division
+    by 15 carries arcsec to seconds of sidereal time.
+    """
+    for iso, pinned_microseconds in zip(
+        _endpoint_instants(), SIGN_FIX_MICROSECONDS, strict=True
+    ):
+        t_centuries = _centuries_of(iso)
+        closed_form_arcsec = 2.0 * (EQ42_CUBIC * t_centuries**3 + EQ42_QUARTIC * t_centuries**4)
+        measured_arcsec = timeutils._precession_in_ra_arcseconds(
+            t_centuries
+        ) - _eq42_before_the_sign_fix(t_centuries)
+        # Tolerance: 1e-9 arcsec.  Both series are ~2306 arcsec here, so their
+        # difference has a cancellation floor of about 5e-13 arcsec, a thousand times
+        # below this; the closed form itself is exact in a double.
+        assert abs(closed_form_arcsec - measured_arcsec) < 1e-9, (iso, measured_arcsec)
+
+        closed_microseconds = closed_form_arcsec / 15.0 * 1e6
+        measured_microseconds = measured_arcsec / 15.0 * 1e6
+        # Tolerance: 1e-6 microseconds (1e-12 s) on the committed numbers.
+        assert abs(closed_microseconds - pinned_microseconds) < 1e-6, (
+            iso,
+            closed_microseconds,
+            pinned_microseconds,
+        )
+        assert abs(measured_microseconds - pinned_microseconds) < 1e-6, (
+            iso,
+            measured_microseconds,
+            pinned_microseconds,
+        )
+        # The fix is not cosmetic, and it is a quarter of a microsecond, not less:
+        # negative at both ends, because the flipped terms are negative and even
+        # powers of *T* are positive at both ends.
+        assert measured_microseconds != 0.0, iso
+        assert 0.2 < abs(measured_microseconds) < 0.3, (iso, measured_microseconds)
+        assert closed_microseconds < 0.0 and measured_microseconds < 0.0, iso
 
 
 def test_gmst_stays_in_range_and_gains_a_sidereal_interval_per_solar_day():

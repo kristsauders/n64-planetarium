@@ -266,8 +266,8 @@ def _precession_in_ra_arcseconds(t_centuries: float) -> float:
 
     Evaluated by Horner's scheme from the smallest coefficient, as Skyfield does.
     """
-    total = _PRECESSION_ARCSEC_QUINTIC * t_centuries - _PRECESSION_ARCSEC_QUARTIC
-    total = total * t_centuries - _PRECESSION_ARCSEC_CUBIC
+    total = _PRECESSION_ARCSEC_QUINTIC * t_centuries + _PRECESSION_ARCSEC_QUARTIC
+    total = total * t_centuries + _PRECESSION_ARCSEC_CUBIC
     total = total * t_centuries + _PRECESSION_ARCSEC_QUAD
     total = total * t_centuries + _PRECESSION_ARCSEC_LINEAR
     return total * t_centuries + _PRECESSION_ARCSEC_CONST

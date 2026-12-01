@@ -4,7 +4,14 @@
 #   make typecheck     compileall over every Python file, plus the annotation gate
 #   make vectors       regenerate the reference vectors in tests/vectors/
 #   make vectors-check regenerate them into a scratch copy and fail on any drift
-#   make test          lint, then vectors-check, then python3 -m pytest -q tests
+#   make test          lint, then vectors-check, then python3 -m pytest -q tests,
+#                      then test-c
+#   make test-c        build tests/c/main.c against every src/sky/ unit with the
+#                      library's own flags and run the whole-library vector harness
+#   make cross         compile every src/sky/ unit and a MIPS stub main written
+#                      into build/mips_stub.c with the VR4300 cross compiler, link
+#                      the stub ELF with -lm and --no-undefined and fail on any
+#                      symbol nm -u still reports
 #   make clean         delete caches and build output; never touches tests/vectors/
 #
 # No target reaches the network: nothing here runs pip install, a skyfield data
@@ -29,6 +36,10 @@
 #
 # ROM builds get their own Makefile in a later build-order step; this file only
 # covers the host-side gates that must pass before console work starts.
+#
+# `make cross` is the only target that touches the MIPS toolchain, and nothing
+# in `make test` depends on it: the host gates stay runnable on a machine with no
+# cross compiler, and cross says so out loud when the toolchain is missing.
 
 PYTHON ?= python3
 
@@ -38,6 +49,77 @@ ANNOTATED_PATHS := src tools
 
 VECTOR_GENERATOR := tools/generate_vectors.py
 VECTOR_DIR := tests/vectors
+
+# The C harness gate: tests/c/main.c built against every src/sky/ translation
+# unit with the library's own flags, so the gate builds the library exactly the
+# way the console does.  Everything it writes stays under $(C_BUILD_DIR); the
+# harness itself writes its worst-error report under build/.
+CC ?= gcc
+HOST_CFLAGS := -std=c99 -Wall -Wextra -Werror -O2
+SKY_SRCS := src/sky/time.c src/sky/coords.c src/sky/observer.c src/sky/sun.c \
+src/sky/moon.c src/sky/planets.c src/sky/twilight.c
+C_HARNESS_SOURCES := $(SKY_SRCS) tests/c/main.c
+C_BUILD_DIR := build/c
+C_HARNESS_OBJECTS := $(addprefix $(C_BUILD_DIR)/,$(addsuffix .o,$(notdir $(basename $(C_HARNESS_SOURCES)))))
+
+# Shared guard for the C gate: with no working host compiler nothing is compiled
+# and nothing is compared, so the gate says so instead of passing.  It probes
+# what the gate actually needs -- that $(CC) compiles a trivial C file -- so a
+# name that exists but is not a compiler is caught here too, not just a missing
+# one.  The probe source and object live under $(C_BUILD_DIR) so clean removes
+# them and nothing the probe writes escapes build/.
+CC_PROBE := mkdir -p $(C_BUILD_DIR); \
+printf 'int main(void) { return 0; }\n' > $(C_BUILD_DIR)/cc_probe.c; \
+if ! $(CC) -std=c99 -c $(C_BUILD_DIR)/cc_probe.c -o $(C_BUILD_DIR)/cc_probe.o >/dev/null 2>&1; then \
+echo "gate: $(CC) cannot compile a trivial C file, so tests/c/main.c was not compiled and no vector was compared." >&2; \
+echo "gate: install a host C compiler, or point the gate at one: make test-c CC=/path/to/cc." >&2; \
+echo "gate: this gate fails rather than passing without a compiler." >&2; \
+rm -f $(C_BUILD_DIR)/cc_probe.c $(C_BUILD_DIR)/cc_probe.o; \
+exit 2; fi; \
+rm -f $(C_BUILD_DIR)/cc_probe.c $(C_BUILD_DIR)/cc_probe.o
+
+# The cross gate: every src/sky/ unit plus a stub main written into
+# $(CROSS_STUB_SOURCE), compiled with the VR4300 CPU/ABI flags n64.mk:80 uses on
+# top of the library's own C flags, linked into an ELF under $(CROSS_BUILD_DIR)
+# with the math library, and then checked for undefined symbols with nm -u.  It
+# proves the library itself compiles and links for the console before any ROM
+# target exists.
+#
+# The flags come from n64.mk:80 but n64.mk is deliberately *not* included: only
+# -march=vr4300 -mtune=vr4300 -mabi=o64 are taken from it, and the rest of
+# N64_CFLAGS and N64_LDFLAGS stays out on purpose -- -ffast-math would change the
+# trig the committed vectors were generated with, -std=gnu17 is not the C99 the
+# library is written in, -include ktls.h needs the libdragon headers, and
+# -ldragon -ldragonsys -Tn64.ld needs a ROM layout this gate does not produce.
+# The link is done by the compiler driver with -lm and -Wl,--no-undefined only;
+# -Wl,-e,main names the entry because no crt0 is linked (neither libdragon's nor
+# a newlib one is wanted here).
+N64_INST ?= /opt/libdragon
+CROSS_CC ?= $(N64_INST)/bin/mips64-elf-gcc
+CROSS_NM ?= $(N64_INST)/bin/mips64-elf-nm
+CROSS_LIBDIR := $(N64_INST)/mips64-elf/lib
+CROSS_ABI_FLAGS := -march=vr4300 -mtune=vr4300 -mabi=o64
+CROSS_FLAGS := $(CROSS_ABI_FLAGS) -std=c99 -Wall -Wextra -Werror -O2
+CROSS_BUILD_DIR := build/mips
+CROSS_STUB_SOURCE := build/mips_stub.c
+CROSS_STUB_OBJECT := $(CROSS_BUILD_DIR)/mips_stub.o
+CROSS_ELF := $(CROSS_BUILD_DIR)/mips_stub.elf
+CROSS_SOURCES := $(SKY_SRCS) $(CROSS_STUB_SOURCE)
+CROSS_OBJECTS := $(addprefix $(CROSS_BUILD_DIR)/,$(addsuffix .o,$(notdir $(basename $(CROSS_SOURCES)))))
+
+# Shared guard for the cross gate: the cross compiler and the cross nm are what
+# the gate needs, so a missing one is named by its expected path and the gate
+# fails instead of compiling nothing and reporting success.
+CROSS_PROBE := if [ ! -f "$(CROSS_CC)" ]; then \
+echo "gate: the MIPS cross compiler $(CROSS_CC) does not exist, so no src/sky/ unit was compiled for the VR4300." >&2; \
+echo "gate: install libdragon, or point the gate at a cross compiler: make cross N64_INST=/path/to/libdragon, or CROSS_CC=/path/to/mips64-elf-gcc." >&2; \
+echo "gate: this gate fails rather than passing without a cross compiler." >&2; \
+exit 2; fi; \
+if [ ! -f "$(CROSS_NM)" ]; then \
+echo "gate: $(CROSS_NM) does not exist, so the linked MIPS ELF cannot be checked for undefined symbols." >&2; \
+echo "gate: install libdragon, or point the gate at an nm: make cross N64_INST=/path/to/libdragon, or CROSS_NM=/path/to/mips64-elf-nm." >&2; \
+echo "gate: this gate fails rather than passing without the undefined-symbol check." >&2; \
+exit 2; fi
 
 # Shared guard for every gate that shells out to ruff.
 RUFF_PROBE := if ! $(PYTHON) -c "import ruff" >/dev/null 2>&1; then \
@@ -58,7 +140,7 @@ exit 2; fi
 # under `make -j`; .NOTPARALLEL keeps every recipe in this file serialized.
 .NOTPARALLEL:
 
-.PHONY: lint lint-python typecheck vectors vectors-check test clean
+.PHONY: lint lint-python typecheck vectors vectors-check test test-c cross clean
 
 lint: lint-python
 
@@ -90,6 +172,160 @@ vectors-check:
 
 test: lint vectors-check
 	$(PYTHON) -m pytest -q tests
+	$(MAKE) test-c
+
+# The whole-library host harness: compile every src/sky/ unit and tests/c/main.c
+# with the library's own flags, link them into one program and run it.  It
+# compares every committed vector at Beacon and at the cross-check sites inside
+# the bands tests/vectors/sky_vectors.h publishes, prints its worst-error table
+# on success and on failure alike, and exits nonzero on any band violation.
+test-c:
+	@set -e; \
+	$(CC_PROBE); \
+	mkdir -p $(C_BUILD_DIR) build; \
+	for source in $(C_HARNESS_SOURCES); do \
+	object=$(C_BUILD_DIR)/`basename $$source .c`.o; \
+	echo "test-c: $(CC) $(HOST_CFLAGS) -I . -c $$source -o $$object"; \
+	$(CC) $(HOST_CFLAGS) -I . -c $$source -o $$object; \
+	done; \
+	echo "test-c: $(CC) $(HOST_CFLAGS) -o $(C_BUILD_DIR)/sky_harness $(C_HARNESS_OBJECTS) -lm"; \
+	$(CC) $(HOST_CFLAGS) -o $(C_BUILD_DIR)/sky_harness $(C_HARNESS_OBJECTS) -lm; \
+	echo "test-c: $(C_BUILD_DIR)/sky_harness"; \
+	$(C_BUILD_DIR)/sky_harness
+
+# The cross gate: write the stub main, compile every src/sky/ unit and the stub
+# with $(CROSS_FLAGS) into $(CROSS_BUILD_DIR), link the ELF with the compiler
+# driver and -lm --no-undefined, then fail on any symbol nm -u still reports.
+# The stub calls one entry point per area (time, coords, sun, moon, planets,
+# twilight, observer) and keeps every argument and result volatile: -O2 folds
+# constant arguments and drops unused results, and a stub that folded away would
+# link nothing and prove nothing.
+cross:
+	@set -e; \
+	$(CROSS_PROBE); \
+	mkdir -p $(CROSS_BUILD_DIR)
+	@printf '%s\n' \
+	'/* build/mips_stub.c -- the MIPS stub main written by the cross target. */' \
+	'/* Generated by make cross: change the Makefile recipe, not this file. */' \
+	'#include "sky.h"' \
+	'' \
+	'/* The gate links neither libc nor libdragon, which is the point of it, so' \
+	' * the two platform entry points the library and the math library reach for' \
+	' * live in this stub: __errno for the libm domain-error paths, and' \
+	' * __assert_func for the assert() in src/sky/planets.c.  On the console both' \
+	' * come from libdragon, whose nm output shows T __assert_func, and a fired' \
+	' * assertion halts here because this stub has nothing to report it with. */' \
+	'int *__errno(void);' \
+	'void __assert_func(const char *file, int line, const char *func, const char *expr);' \
+	'' \
+	'int *__errno(void)' \
+	'{' \
+	'    static int err;' \
+	'    return &err;' \
+	'}' \
+	'' \
+	'void __assert_func(const char *file, int line, const char *func, const char *expr)' \
+	'{' \
+	'    volatile int halt;' \
+	'' \
+	'    (void)file;' \
+	'    (void)line;' \
+	'    (void)func;' \
+	'    (void)expr;' \
+	'    halt = 1;' \
+	'    while (halt) {' \
+	'    }' \
+	'}' \
+	'' \
+	'/* One entry point per area, every argument and result volatile so that' \
+	' * constant folding cannot turn this stub into one that links nothing. */' \
+	'int main(void)' \
+	'{' \
+	'    const struct sky_observer *obs = &SKY_OBSERVER_BEACON;' \
+	'    struct sky_time instant;' \
+	'    struct sky_radec place;' \
+	'    struct sky_altaz horizon;' \
+	'    struct sky_vector unit;' \
+	'    struct sky_state helio;' \
+	'    struct sky_geocentric geo;' \
+	'    struct sky_horizon_basis basis;' \
+	'    volatile float ra;' \
+	'    volatile float dec;' \
+	'    volatile float degrees;' \
+	'    volatile float radians;' \
+	'    volatile float sidereal;' \
+	'    volatile float axis;' \
+	'    volatile float angle;' \
+	'    volatile float distance;' \
+	'    volatile const char *phase;' \
+	'    volatile const char *twilight;' \
+	'' \
+	'    ra = 6.5f;' \
+	'    dec = 24.0f;' \
+	'    degrees = -12.5f;' \
+	'    radians = 0.75f;' \
+	'' \
+	'    /* time (src/sky/time.c) */' \
+	'    sky_time_build(2026, 3, 20, 12, 30, 0, obs, &instant);' \
+	'    sidereal = instant.gmst_hours;' \
+	'    sidereal = instant.lst_hours;' \
+	'' \
+	'    /* coords (src/sky/coords.c) */' \
+	'    sky_unit_vector(ra, dec, &unit);' \
+	'    axis = unit.x;' \
+	'    angle = sky_sinf(radians);' \
+	'    horizon = sky_altaz_from_equatorial(ra, dec, &instant, obs);' \
+	'    angle = horizon.azimuth_degrees;' \
+	'' \
+	'    /* observer (src/sky/observer.c) */' \
+	'    sky_observer_horizon_basis(obs, &basis);' \
+	'    axis = basis.cos_latitude;' \
+	'' \
+	'    /* sun (src/sky/sun.c) */' \
+	'    place = sky_sun_apparent_position(&instant);' \
+	'    angle = place.dec_degrees;' \
+	'    angle = sky_sun_altitude(&instant, obs);' \
+	'' \
+	'    /* moon (src/sky/moon.c) */' \
+	'    place = sky_moon_geocentric_position(&instant);' \
+	'    angle = place.ra_hours;' \
+	'    distance = sky_moon_distance_km(&instant);' \
+	'    phase = sky_moon_phase_name(&instant);' \
+	'' \
+	'    /* planets (src/sky/planets.c) */' \
+	'    sky_heliocentric_state_vector("mars", &instant, &helio);' \
+	'    distance = helio.distance_au;' \
+	'    sky_geocentric_state_vector("mars", &instant, &geo);' \
+	'    distance = geo.distance_au;' \
+	'    place = sky_planet_geocentric_radec("mars", &instant);' \
+	'    angle = place.dec_degrees;' \
+	'    horizon = sky_planet_altaz("mars", &instant, obs);' \
+	'    angle = horizon.altitude_degrees;' \
+	'' \
+	'    /* twilight (src/sky/twilight.c) */' \
+	'    twilight = sky_twilight_class(degrees);' \
+	'' \
+	'    /* the volatile results are also summed so no store is dead */' \
+	'    if (sidereal + axis + angle + distance != 0.0f) {' \
+	'        return phase == twilight ? 0 : 0;' \
+	'    }' \
+	'    return 0;' \
+	'}' > $(CROSS_STUB_SOURCE)
+	@set -e; for source in $(CROSS_SOURCES); do \
+	object=$(CROSS_BUILD_DIR)/`basename $$source .c`.o; \
+	echo "cross: $(CROSS_CC) -c $$source -o $$object"; \
+	$(CROSS_CC) $(CROSS_FLAGS) -I src/sky -c $$source -o $$object; \
+	done
+	@set -e; \
+	echo "cross: $(CROSS_CC) -o $(CROSS_ELF) $(CROSS_OBJECTS) -lm"; \
+	$(CROSS_CC) $(CROSS_ABI_FLAGS) -o $(CROSS_ELF) $(CROSS_OBJECTS) -L$(CROSS_LIBDIR) -lm -Wl,--no-undefined -Wl,-e,main; \
+	undefined=`$(CROSS_NM) -u $(CROSS_ELF)`; \
+	if [ -n "$$undefined" ]; then \
+	echo "gate: $(CROSS_NM) -u $(CROSS_ELF) reports undefined symbols, so the linked ELF would not run on the console:" >&2; \
+	echo "$$undefined" >&2; \
+	exit 2; \
+	fi; \
+	echo "cross: $(CROSS_NM) -u $(CROSS_ELF) reports no undefined symbol."
 
 clean:
 	rm -rf build .pytest_cache .ruff_cache

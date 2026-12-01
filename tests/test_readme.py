@@ -1,10 +1,12 @@
 """Checks for README.md: commands, layout map, accuracy link, documented omissions.
 
 The README is the entry point later tickets (the C port in particular) read, so the
-three things it promises are asserted here rather than eyeballed: every `make` target
-it names exists in the Makefile and every target the Makefile has is named, every
-module under `src/skymodel/` appears in the layout table, and every number in its
-Accuracy summary is a number docs/ACCURACY.md records as measured.
+things it promises are asserted here rather than eyeballed: every `make` target it names
+exists in the Makefile, every target the Makefile has (the `test-c` and `cross` C gates
+included) is named, every module under `src/skymodel/` and every unit under `src/sky/`
+appears in the layout table with the `tests/c/` harnesses, the C API section names entry
+points `src/sky/sky.h` actually declares and states the ranges it binds, and every number
+in its Accuracy summary is a number docs/ACCURACY.md records as measured.
 """
 
 import re
@@ -25,18 +27,87 @@ NUMBER_RE = re.compile(r"\d+\.\d+")
 
 MODEL_MODULES = sorted(p.name for p in (ROOT / "src" / "skymodel").glob("*.py"))
 
+# The target names the README is expected to document, C gates included: the Makefile
+# and this list have to move together, which is what pins a new gate into the README.
+EXPECTED_MAKE_TARGETS = (
+    "lint",
+    "lint-python",
+    "typecheck",
+    "vectors",
+    "vectors-check",
+    "test",
+    "test-c",
+    "cross",
+    "clean",
+)
+
 REQUIRED_PATHS = (
     "conftest.py",
     "tools/generate_vectors.py",
     "tests/",
     "tests/oracle.py",
     "tests/vectors/",
+    "tests/c/",
+    "src/sky/",
     "data/",
     "docs/PLAN.md",
     "docs/ACCURACY.md",
 )
 
-REQUIRED_SECTIONS = ("## Commands", "## Layout", "## Accuracy", "## Ignored effects")
+REQUIRED_SECTIONS = (
+    "## Commands",
+    "## Layout",
+    "## C API",
+    "## Accuracy",
+    "## Ignored effects",
+)
+
+SKY_SOURCE = ROOT / "src" / "sky" / "sky.h"
+C_SUBSECTION_HEADING = "### The C port's worst error, per quantity"
+ACCURACY_C_HEADING = "### The worst error the host C harness measures, per quantity"
+DOUBLES_HEADING = "### The doubles used, one row per double declaration"
+DOUBLES_LINK = "docs/ACCURACY.md#the-doubles-used-one-row-per-double-declaration"
+
+# Entry points the C API section must name, and which `src/sky/sky.h` must declare, so
+# the README cannot advertise an API the header does not have.
+C_API_ENTRIES = (
+    "sky_time_build",
+    "skytime_jd_from_utc",
+    "skytime_julian_centuries",
+    "skytime_gmst_hours",
+    "skytime_lst_hours",
+    "sky_precession_matrix",
+    "sky_precess",
+    "sky_altaz_from_equatorial",
+    "sky_observer_horizon_basis",
+    "sky_sun_apparent_position",
+    "sky_sun_altitude",
+    "sky_moon_geocentric_position",
+    "sky_moon_phase_name",
+    "sky_heliocentric_state_vector",
+    "sky_geocentric_state_vector",
+    "sky_planet_geocentric_radec",
+    "sky_planet_altaz",
+    "sky_twilight_class",
+    "sky_twilight_class_at",
+)
+
+C_API_RANGES = (
+    "1900-01-01",
+    "2050-01-01",
+    "east-positive",
+    "latitude_degrees",
+    "longitude_degrees",
+    "finite",
+    "mercury",
+    "venus",
+    "mars",
+    "jupiter",
+    "saturn",
+    "uranus",
+    "neptune",
+    "pluto",
+)
 
 REQUIRED_OMISSIONS = (
     "refraction",
@@ -69,11 +140,26 @@ def _section(readme: str, heading: str) -> str:
     return rest if end < 0 else rest[:end]
 
 
+def _subsection(text: str, heading: str) -> str:
+    """A `###` section: it ends at the next heading of either level."""
+    start = text.index(heading)
+    rest = text[start + len(heading) :]
+    ends = [pos for pos in (rest.find("\n## "), rest.find("\n### ")) if pos >= 0]
+    return rest if not ends else rest[: min(ends)]
+
+
 def test_readme_documents_every_make_target(readme):
     targets = _make_targets()
     assert targets, "the Makefile exposes no target"
     for target in sorted(targets):
         assert f"make {target}" in readme, f"README does not document: make {target}"
+
+
+def test_readme_expected_target_names_are_the_makefile_targets(readme):
+    """The expected list carries the C gates, and the Makefile has exactly those."""
+    assert "test-c" in EXPECTED_MAKE_TARGETS
+    assert "cross" in EXPECTED_MAKE_TARGETS
+    assert set(EXPECTED_MAKE_TARGETS) == _make_targets()
 
 
 def test_readme_names_no_make_target_that_does_not_exist(readme):
@@ -103,6 +189,45 @@ def test_readme_maps_the_supporting_directories(readme):
     layout = _section(readme, "## Layout")
     for rel in REQUIRED_PATHS:
         assert rel in layout, f"layout table misses {rel}"
+
+
+def test_readme_maps_every_c_unit_and_harness(readme):
+    layout = _section(readme, "## Layout")
+    for path in sorted((ROOT / "src" / "sky").iterdir()):
+        assert path.name in layout, f"layout table misses src/sky/{path.name}"
+    for path in sorted((ROOT / "tests" / "c").iterdir()):
+        assert path.name in layout, f"layout table misses tests/c/{path.name}"
+
+
+def test_readme_documents_the_c_api_and_its_ranges(readme):
+    api = _section(readme, "## C API")
+    assert "src/sky/sky.h" in api
+    for name in C_API_ENTRIES:
+        assert name in api, f"C API section does not name {name}"
+    for phrase in C_API_RANGES:
+        assert phrase in api, f"C API section states no {phrase!r} range"
+
+
+def test_readme_c_api_names_no_entry_point_the_header_lacks():
+    header = SKY_SOURCE.read_text(encoding="utf-8")
+    for name in C_API_ENTRIES:
+        assert name in header, f"src/sky/sky.h declares no {name}"
+
+
+def test_readme_links_the_doubles_used_table_instead_of_repeating_it(readme):
+    accuracy = _section(readme, "## Accuracy")
+    assert DOUBLES_LINK in accuracy, "Accuracy section does not link the doubles table"
+    assert DOUBLES_HEADING in ACCURACY_PATH.read_text(encoding="utf-8")
+    assert "| `src/sky/" not in accuracy, "Accuracy section duplicates the doubles table"
+
+
+def test_readme_c_worst_errors_quote_the_measured_c_table(readme):
+    measured = _subsection(ACCURACY_PATH.read_text(encoding="utf-8"), ACCURACY_C_HEADING)
+    summary = _subsection(readme, C_SUBSECTION_HEADING)
+    numbers = NUMBER_RE.findall(summary)
+    assert len(numbers) >= 6, numbers
+    missing = [n for n in numbers if n not in measured]
+    assert not missing, f"C worst errors not in the ACCURACY.md C table: {missing}"
 
 
 def test_readme_documents_a_single_file_pytest_invocation(readme):

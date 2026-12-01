@@ -2,7 +2,7 @@
 
 Two separate guarantees are checked here.
 
-*The committed files are what they claim to be*: both JSONs parse, carry the
+*The committed files are what they claim to be*: all three JSONs parse, carry the
 schema integer, the tolerance maps and one record per instant; the 50 HRs really
 are the four named stars plus the catalog's brightest fill (ordered by
 ``(vmag, hr)``); the 20 instants really are 20 whole-second UTC instants including
@@ -21,14 +21,29 @@ The tolerance bands are checked against the numbers they band: each band on a
 float32 quantity has to be far above that quantity's own float32 resolution (see
 :func:`skymodel.precision.ulp32`), and every numeric field in a record has to have
 a band, so the C port is never left comparing a quantity with no stated margin.
+
+The site cross-check (``site_crosscheck.json``) is held to the same contract: 20
+instants at each of the two polar sites ``tests/test_twilight.py`` uses, every field
+already banded by ``model_outputs.json`` with no band added, RA and Dec identical
+between the two sites while the horizon frame flips, and one generated
+``SKY_SITE_XCHECK_*`` array per committed cross-check field.
+
+The generated header (``sky_vectors.h``) is checked for coverage rather than for
+looks: it exists under ``tests/vectors/`` and no ``.gitignore`` pattern ignores it; its
+five tolerance tables declare one band entry for every field the JSON header carries
+and no entry for a field the JSON does not carry, which also bands every cross-check
+field; and the calendar components it declares are exactly the 20 instants it declares
+jd values for, in the same order as the records.
 """
 
 from __future__ import annotations
 
+import inspect
 import itertools
 import json
 import math
 import re
+import shutil
 import subprocess
 import sys
 from datetime import timedelta
@@ -42,6 +57,8 @@ TOOLS = ROOT / "tools"
 VECTOR_DIR = ROOT / "tests" / "vectors"
 INSTANTS_PATH = VECTOR_DIR / "instants.json"
 MODEL_OUTPUTS_PATH = VECTOR_DIR / "model_outputs.json"
+CROSSCHECK_PATH = VECTOR_DIR / "site_crosscheck.json"
+C_HEADER_PATH = VECTOR_DIR / "sky_vectors.h"
 CATALOG_PATH = ROOT / "data" / "bsc5.dat.gz"
 GENERATOR = TOOLS / "generate_vectors.py"
 
@@ -139,12 +156,7 @@ def selected_stars():
 @pytest.fixture(scope="module")
 def fresh_texts(selected_stars):
     """Return the committed paths' texts as the model renders them right now."""
-    return {
-        INSTANTS_PATH: f"{vectors.render_json(vectors.build_instants_document(selected_stars))}\n",
-        MODEL_OUTPUTS_PATH: (
-            f"{vectors.render_json(vectors.build_model_outputs(selected_stars))}\n"
-        ),
-    }
+    return {path: f"{text}\n" for path, text in vectors.render_texts(selected_stars).items()}
 
 
 def test_both_vector_files_exist_and_parse():
@@ -634,7 +646,8 @@ def _fixed_decimal_tokens(text: str) -> list[str]:
 
 def test_committed_vectors_are_reproducible(tmp_path):
     """A regeneration into a scratch directory is byte-identical to the committed files."""
-    paths = (INSTANTS_PATH, MODEL_OUTPUTS_PATH)
+    json_paths = (INSTANTS_PATH, MODEL_OUTPUTS_PATH, CROSSCHECK_PATH)
+    paths = (*json_paths, C_HEADER_PATH)
     committed = {path: path.read_bytes() for path in paths}
 
     proc = _run_generator("--out-dir", str(tmp_path))
@@ -642,9 +655,11 @@ def test_committed_vectors_are_reproducible(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == [
         "instants.json",
         "model_outputs.json",
+        "site_crosscheck.json",
+        "sky_vectors.h",
     ], f"the regeneration wrote {sorted(p.name for p in tmp_path.iterdir())}"
 
-    for path in paths:
+    for path in json_paths:
         regenerated = (tmp_path / path.name).read_bytes()
         old_text = committed[path].decode("utf-8")
         new_text = regenerated.decode("utf-8")
@@ -655,12 +670,23 @@ def test_committed_vectors_are_reproducible(tmp_path):
             f"first differing line {line}:\n  committed:   {old}\n  regenerated: {new}"
         )
 
+    header_line, header_old, header_new = vectors.first_difference(
+        committed[C_HEADER_PATH].decode("utf-8"),
+        (tmp_path / C_HEADER_PATH.name).read_text(encoding="utf-8"),
+    )
+    assert (tmp_path / C_HEADER_PATH.name).read_bytes() == committed[C_HEADER_PATH], (
+        f"{C_HEADER_PATH.relative_to(ROOT)} is not reproducible: first differing line "
+        f"{header_line}:\n  committed:   {header_old}\n  regenerated: {header_new}"
+    )
+
     for path in paths:
         assert path.read_bytes() == committed[path], (
             f"{path.relative_to(ROOT)} was overwritten by a regeneration"
         )
     check = _run_generator("--check")
     assert check.returncode == 0, f"stdout:\n{check.stdout}\nstderr:\n{check.stderr}"
+    for name in ("instants.json", "model_outputs.json", "site_crosscheck.json", "sky_vectors.h"):
+        assert f"OK tests/vectors/{name}" in check.stdout, check.stdout
     for path in paths:
         assert path.read_bytes() == committed[path], (
             f"{path.relative_to(ROOT)} was overwritten by --check"
@@ -869,6 +895,743 @@ def test_vector_float_precision_is_fixed():
                 f"{path.relative_to(ROOT)}: {token} is not the canonical form of itself"
             )
         assert "-0.000000" not in text, f"{path.relative_to(ROOT)}: a signed zero was committed"
+
+
+# ---------------------------------------------------------------------------
+# EPIC-2 / US-3: the generated C header carries the same contract, and the
+# gate regenerates it.
+#
+# The header is parsed rather than eyeballed: every assertion here reads a
+# declaration out of the committed text and compares it with the committed JSON,
+# so a header that is stale, truncated, or hand-edited fails the same way a
+# drifted JSON file does.
+# ---------------------------------------------------------------------------
+
+#: A ``static const`` array declaration, i.e. its C type, name and declared length.
+C_ARRAY_RE = re.compile(
+    r"^static const (?P<kind>[A-Za-z_][A-Za-z0-9_ \*]*?)"
+    r" (?P<name>[A-Z0-9_]+)\[(?P<count>\d+)\] = \{$",
+    re.MULTILINE,
+)
+
+#: A C literal: a string literal or a decimal/exponent number.
+C_TOKEN_RE = re.compile(r'"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?')
+
+#: One entry of a generated tolerance table.
+C_TOLERANCE_ENTRY_RE = re.compile(r'^\s*\{"(?P<field>[^"]+)", (?P<value>[^,]+)\},$', re.MULTILINE)
+
+#: One entry of the instant table: the calendar components and the committed jd.
+C_INSTANT_ENTRY_RE = re.compile(
+    r"^\s*/\* (?P<instant>\S+) \*/ "
+    r"\{(?P<year>\d+), (?P<month>\d+), (?P<day>\d+), (?P<hour>\d+), (?P<minute>\d+), "
+    r"(?P<second>\d+), (?P<jd>[^,]+)\},$",
+    re.MULTILINE,
+)
+
+C_HEADER_TABLES = (
+    "SKY_TOLERANCES_DEGREES",
+    "SKY_TOLERANCES_HOURS",
+    "SKY_TOLERANCES_DAYS",
+    "SKY_TOLERANCES_RELATIVE",
+    "SKY_TOLERANCES_UNITLESS",
+)
+
+#: The number of instants every per-instant declaration in the header covers: the
+#: ``SkyInstant`` table, ``SKY_JD``, ``SKY_INSTANT_STRINGS`` and the 20 jd values the
+#: JSON records commit are all this long, or the header no longer mirrors the JSON.
+HEADER_INSTANT_COUNT = 20
+
+#: The probe a host C compiler is handed to show the header is valid C, not just
+#: plausible text: it touches every block the header declares, through the index
+#: macros the C tests are meant to use.
+C_COMPILE_PROBE = """
+#include "sky_vectors.h"
+
+static const double probe_numbers[] = {
+    SKY_JD[0],
+    SKY_GMST_HOURS[SKY_VECTORS_INSTANT_COUNT - 1],
+    SKY_LST_HOURS[3],
+    SKY_TWILIGHT_SUN_ALTITUDE_DEGREES[7],
+    SKY_SUN_AZIMUTH_DEGREES[2],
+    SKY_SUN_DISTANCE_AU[4],
+    SKY_MOON_PHASE_ANGLE_DEGREES[5],
+    SKY_MOON_ILLUMINATED_FRACTION[6],
+    SKY_MOON_DISTANCE_KM[9],
+    SKY_PLANETS_DISTANCE_AU[SKY_PLANET_INDEX(2, 3)],
+    SKY_PLANETS_ALTITUDE_DEGREES[SKY_PLANET_INDEX(19, 7)],
+    SKY_STARS_RA_HOURS[SKY_STAR_INDEX(1, SKY_VECTORS_STAR_COUNT - 1)],
+    SKY_STARS_VMAG[SKY_STAR_INDEX(0, 0)],
+    SKY_OBSERVER_LATITUDE_DEGREES,
+    SKY_OBSERVER_LST_OFFSET_HOURS,
+    SKY_SITE_XCHECK_ARCTIC_JD[1],
+    SKY_SITE_XCHECK_ANTARCTIC_SUN_ALTITUDE_DEGREES[7],
+    SKY_SITE_XCHECK_ARCTIC_MOON_PARALLAX_DEGREES[3],
+    SKY_SITE_XCHECK_ANTARCTIC_STARS_ALTITUDE_DEGREES[SKY_VECTORS_STAR_COUNT - 1],
+    SKY_SITE_XCHECK_ARCTIC_PLANETS_DISTANCE_AU[2 * SKY_VECTORS_PLANET_COUNT + 1],
+};
+static const int probe_counts[] = {
+    SKY_VECTORS_SCHEMA,
+    SKY_VECTORS_DECIMALS,
+    SKY_VECTORS_INSTANT_COUNT,
+    SKY_VECTORS_PLANET_COUNT,
+    SKY_VECTORS_STAR_COUNT,
+    SKY_INSTANTS[0].year,
+    SKY_INSTANTS[SKY_VECTORS_INSTANT_COUNT - 1].second,
+    SKY_STAR_INPUT_HRS[0],
+    sizeof(SKY_TOLERANCES_DEGREES) / sizeof(SkyTolerance),
+    SKY_SITE_XCHECK_SITE_COUNT,
+    SKY_SITE_XCHECK_INSTANT_COUNT,
+    sizeof(SKY_SITE_XCHECK_SITES) / sizeof(SkySite),
+    SKY_SITE_XCHECK_SITES[0].latitude_degrees > 0,
+    SKY_SITE_XCHECK_SITES[1].latitude_degrees < 0,
+};
+static const char *const probe_text[] = {
+    SKY_VECTORS_MODEL_VERSION,
+    SKY_VECTORS_GENERATED_BY,
+    SKY_REFERENCE_INSTANT,
+    SKY_OBSERVER_NAME,
+    SKY_PLANET_NAMES[0],
+    SKY_CATEGORICAL_FIELDS[0],
+    SKY_INSTANT_STRINGS[0],
+    SKY_TWILIGHT_CLASS[1],
+    SKY_MOON_PHASE_NAME[2],
+    SKY_STAR_INPUT_NAMES[0],
+    SKY_TOLERANCES_DEGREES[0].field,
+    SKY_SITE_XCHECK_TOLERANCES_FROM,
+    SKY_SITE_XCHECK_SITES[0].key,
+    SKY_SITE_XCHECK_ARCTIC_TWILIGHT_CLASS[1],
+};
+const void *const probe_all[] = {
+    probe_numbers,
+    probe_counts,
+    probe_text,
+    &SKY_INSTANTS[0],
+    &SKY_TOLERANCES_DAYS[0],
+};
+"""
+
+
+@pytest.fixture(scope="module")
+def header_text() -> str:
+    assert C_HEADER_PATH.is_file(), f"missing generated header: {C_HEADER_PATH.relative_to(ROOT)}"
+    return C_HEADER_PATH.read_text(encoding="utf-8")
+
+
+def _header_array(text: str, name: str) -> list[str]:
+    """Return the literals of the generated array *name*, as written in the header."""
+    match = C_ARRAY_RE.search(text)
+    while match is not None and match.group("name") != name:
+        match = C_ARRAY_RE.search(text, match.end())
+    assert match is not None, f"the generated header declares no array {name}"
+    body = text[match.end() : text.index("};", match.end())]
+    values = C_TOKEN_RE.findall(body)
+    declared = int(match.group("count"))
+    assert len(values) == declared, (
+        f"{name}: declares [{declared}] but carries {len(values)} literals"
+    )
+    return values
+
+
+def _header_table(text: str, name: str) -> dict[str, str]:
+    """Return the generated tolerance table *name* as ``{field path: literal}``."""
+    match = re.search(rf"^static const SkyTolerance {name}\[(\d+)\] = \{{$", text, re.MULTILINE)
+    assert match is not None, f"the generated header declares no tolerance table {name}"
+    body = text[match.end() : text.index("};", match.end())]
+    entries = {
+        found.group("field"): found.group("value")
+        for found in C_TOLERANCE_ENTRY_RE.finditer(body)
+    }
+    assert len(entries) == int(match.group(1)), (
+        f"{name}: declares {match.group(1)} bands but carries {len(entries)} entries"
+    )
+    return entries
+
+
+def _header_table_fields(header_text: str) -> dict[str, str]:
+    """Return every field constant the header's tolerance tables carry.
+
+    Keyed by the field path the band bands; the value is the table that declares it,
+    so a field banded twice shows up as a failure rather than a silent pick.
+    """
+    fields: dict[str, str] = {}
+    for name in C_HEADER_TABLES:
+        for field in _header_table(header_text, name):
+            assert field not in fields, (
+                f"{field} is banded in two header tables: {fields[field]} and {name}"
+            )
+            fields[field] = name
+    return fields
+
+
+def _committed_field_values(document: dict, block: str, field: str | None = None) -> list:
+    """Return *field* of *block* over every committed record, in committed order.
+
+    A block that is a bare scalar (``jd``, ``gmst_hours``, ``lst_hours``) is its own
+    field and is returned as it is.
+    """
+    values: list = []
+    for record in document["records"]:
+        contents = record[block]
+        if isinstance(contents, dict):
+            values.append(contents[field])
+        elif isinstance(contents, list):
+            values.extend(sample[field] for sample in contents)
+        else:
+            values.append(contents)
+    return values
+
+
+def _number_tokens(values) -> list[str]:
+    """Return the committed text of *values*, i.e. what the header has to echo."""
+    return [vectors.format_number(value) for value in values]
+
+
+def test_generated_header_exists_is_not_ignored_and_says_it_is_generated(header_text):
+    assert header_text.startswith("/* tests/vectors/sky_vectors.h")
+    assert "GENERATED FILE, DO NOT EDIT BY HAND" in header_text
+    assert "tools/generate_vectors.py" in header_text
+    assert header_text.endswith(("#endif /* SKY_VECTORS_H */\n", "#endif /* SKY_VECTORS_H */"))
+    assert header_text.count("#ifndef SKY_VECTORS_H") == 1
+    ignored = subprocess.run(
+        ["git", "check-ignore", str(C_HEADER_PATH.relative_to(ROOT))],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert ignored.returncode != 0, (
+        f"the generated header is ignored by .gitignore: {ignored.stdout}"
+    )
+
+
+def test_generated_header_compiles_as_c(tmp_path):
+    """A host C compiler accepts the header, including its index macros."""
+    if shutil.which("gcc") is None:
+        pytest.skip("no host C compiler here, so the header cannot be syntax-checked")
+    probe = tmp_path / "sky_vectors_probe.c"
+    probe.write_text(C_COMPILE_PROBE, encoding="utf-8")
+    proc = subprocess.run(
+        [
+            "gcc",
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-fsyntax-only",
+            f"-I{VECTOR_DIR}",
+            str(probe),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"gcc said:\n{proc.stderr}"
+
+
+def test_generated_header_echoes_the_model_it_was_generated_from(header_text):
+    import skymodel
+
+    assert f'#define SKY_VECTORS_MODEL_VERSION "{skymodel.__version__}"' in header_text
+    assert '#define SKY_VECTORS_GENERATED_BY "tools/generate_vectors.py"' in header_text
+    assert f"#define SKY_VECTORS_SCHEMA {vectors.SCHEMA_VERSION}" in header_text
+    assert f"#define SKY_VECTORS_DECIMALS {vectors.FLOAT_DECIMALS}" in header_text
+    assert f'#define SKY_REFERENCE_INSTANT "{vectors.REFERENCE_INSTANT}"' in header_text
+    assert "#define SKY_VECTORS_INSTANT_COUNT 20" in header_text
+    assert "#define SKY_VECTORS_PLANET_COUNT 8" in header_text
+    assert "#define SKY_VECTORS_STAR_COUNT 50" in header_text
+
+
+def test_generated_header_observer_block_is_beacon(header_text):
+    block = vectors.build_observer_block(observer.BEACON)
+    for key, value in block.items():
+        line = f"#define SKY_OBSERVER_{key.upper()} "
+        assert line in header_text, f"the header declares no observer constant {key}"
+        written = header_text.split(line, 1)[1].splitlines()[0]
+        expected = f'"{value}"' if isinstance(value, str) else vectors.format_number(value)
+        assert written == expected, (key, written, expected)
+
+
+def test_generated_header_declares_the_eight_planets_in_body_name_order(header_text):
+    names = [token.strip('"') for token in _header_array(header_text, "SKY_PLANET_NAMES")]
+    assert names == [name for name in planets.BODY_NAMES if name != "earth"]
+    assert len(names) == 8
+
+
+def test_generated_header_declares_every_categorical_field(header_text):
+    fields = [token.strip('"') for token in _header_array(header_text, "SKY_CATEGORICAL_FIELDS")]
+    assert fields == list(vectors.CATEGORICAL_FIELDS)
+    assert fields == _load(MODEL_OUTPUTS_PATH)["categorical_fields"]
+
+
+def test_generated_header_has_band_for_every_json_band(header_text, outputs_document):
+    pairs = (
+        ("tolerances_degrees", "SKY_TOLERANCES_DEGREES"),
+        ("tolerances_hours", "SKY_TOLERANCES_HOURS"),
+        ("tolerances_days", "SKY_TOLERANCES_DAYS"),
+        ("tolerances_relative", "SKY_TOLERANCES_RELATIVE"),
+        ("tolerances_unitless", "SKY_TOLERANCES_UNITLESS"),
+    )
+    for json_key, header_name in pairs:
+        table = _header_table(header_text, header_name)
+        committed = outputs_document[json_key]
+        assert sorted(table) == sorted(committed), json_key
+        for field, literal in table.items():
+            assert float(literal) == committed[field], (
+                f"{field}: header band {literal} vs the JSON band {committed[field]}"
+            )
+
+
+def test_generated_header_bands_match_the_generators_own_maps(header_text):
+    bands = vectors.tolerance_bands()
+    header_bands: dict[str, float] = {}
+    for name in C_HEADER_TABLES:
+        for field, literal in _header_table(header_text, name).items():
+            assert field not in header_bands, f"{field} is banded twice in the header"
+            header_bands[field] = float(literal)
+    assert header_bands == bands, sorted(set(header_bands) ^ set(bands))
+    assert len(header_bands) == len(bands)
+
+
+def test_generated_header_calendar_components_cover_exactly_20_instants(
+    header_text, instants_document, outputs_document
+):
+    entries = list(C_INSTANT_ENTRY_RE.finditer(header_text))
+    assert len(entries) == 20, f"the header declares {len(entries)} instants"
+    assert "static const SkyInstant SKY_INSTANTS[20]" in header_text
+    committed = [vectors.parse_instant(iso) for iso in instants_document["instants"]]
+    day_band = outputs_document["tolerances_days"]["jd"]
+    for found, moment, record in zip(entries, committed, outputs_document["records"], strict=True):
+        iso = found.group("instant")
+        assert iso == record["instant"] == vectors.format_instant(moment)
+        components = (
+            int(found.group("year")),
+            int(found.group("month")),
+            int(found.group("day")),
+            int(found.group("hour")),
+            int(found.group("minute")),
+            int(found.group("second")),
+        )
+        assert components == (
+            moment.year,
+            moment.month,
+            moment.day,
+            moment.hour,
+            moment.minute,
+            moment.second,
+        ), iso
+        literal = found.group("jd")
+        assert literal == vectors.format_number(record["jd"]), iso
+        assert abs(float(literal) - timeutils.julian_date_from_utc(moment)) <= day_band, iso
+
+
+def test_generated_header_calendar_count_equals_its_jd_count_and_20(
+    header_text, instants_document, outputs_document
+):
+    """Calendar components are declared for exactly the instants jd values are.
+
+    Four counts have to agree: the declared length of the ``SkyInstant`` table, the
+    number of calendar entries it carries, the declared length of ``SKY_JD``, and the
+    ``SKY_VECTORS_INSTANT_COUNT`` the C tests index by.  All four are the 20 jd values
+    the JSON records commit, in the same order.
+    """
+    table = re.search(
+        r"^static const SkyInstant SKY_INSTANTS\[(?P<count>\d+)\] = \{$",
+        header_text,
+        re.MULTILINE,
+    )
+    assert table is not None, "the header commits no SkyInstant table"
+    declared = re.search(r"#define SKY_VECTORS_INSTANT_COUNT (\d+)", header_text)
+    assert declared is not None, "the header declares no instant count"
+    calendar = list(C_INSTANT_ENTRY_RE.finditer(header_text))
+    jd_literals = _header_array(header_text, "SKY_JD")
+    records = outputs_document["records"]
+    counts = {
+        "SKY_INSTANTS declared": int(table.group("count")),
+        "SKY_VECTORS_INSTANT_COUNT": int(declared.group(1)),
+        "calendar entries": len(calendar),
+        "SKY_JD literals": len(jd_literals),
+        "committed jd values": len(records),
+        "committed instants": len(instants_document["instants"]),
+    }
+    assert all(count == HEADER_INSTANT_COUNT for count in counts.values()), counts
+    assert instants_document["instant_count"] == HEADER_INSTANT_COUNT
+
+    moments = [vectors.parse_instant(iso) for iso in instants_document["instants"]]
+    for found, jd_literal, record, moment in zip(
+        calendar, jd_literals, records, moments, strict=True
+    ):
+        iso = found.group("instant")
+        assert iso == record["instant"]
+        year, month, day = (int(found.group(name)) for name in ("year", "month", "day"))
+        hour, minute, second = (int(found.group(name)) for name in ("hour", "minute", "second"))
+        assert (year, month, day, hour, minute, second) == (
+            moment.year,
+            moment.month,
+            moment.day,
+            moment.hour,
+            moment.minute,
+            moment.second,
+        ), iso
+        assert 1900 <= year <= 2050 and 1 <= month <= 12 and 1 <= day <= 31, iso
+        assert hour <= 23 and minute <= 59 and second <= 59, iso
+        assert found.group("jd") == jd_literal == vectors.format_number(record["jd"]), iso
+
+
+def test_generated_header_instant_strings_match_the_committed_instants(
+    header_text, instants_document
+):
+    strings = [token.strip('"') for token in _header_array(header_text, "SKY_INSTANT_STRINGS")]
+    assert strings == instants_document["instants"]
+    assert len(strings) == 20
+
+
+def test_generated_header_star_inputs_match_the_committed_stars(header_text, selected_stars):
+    hrs = [int(token) for token in _header_array(header_text, "SKY_STAR_INPUT_HRS")]
+    assert hrs == [star.hr for star in selected_stars]
+    assert hrs == _load(INSTANTS_PATH)["star_hrs"]
+    assert len(hrs) == 50
+    for field, name in (("name", "SKY_STAR_INPUT_NAMES"),):
+        tokens = [token.strip('"') for token in _header_array(header_text, name)]
+        assert tokens == [getattr(star, field) for star in selected_stars], field
+    for field in ("ra_hours", "dec_degrees", "vmag"):
+        tokens = _header_array(header_text, vectors.STAR_INPUT_ARRAYS[field])
+        assert tokens == _number_tokens([getattr(star, field) for star in selected_stars]), field
+
+
+def test_generated_header_declares_every_committed_output_field(header_text, outputs_document):
+    """Every banded field path is a header array with one literal per instant and body."""
+    counts = {"planets": len(vectors.PLANET_NAMES), "stars": vectors.STAR_COUNT}
+    bands = vectors.tolerance_bands()
+    checked = 0
+    for path in sorted(bands):
+        block, _, rest = path.partition(".")
+        field = rest or None
+        expected = 20 * counts.get(block, 1)
+        literals = _header_array(header_text, vectors.c_identifier(path))
+        values = _committed_field_values(outputs_document, block, field)
+        assert len(literals) == len(values) == expected, (
+            f"{path}: {len(literals)} header literals vs {len(values)} committed values "
+            f"({expected} expected)"
+        )
+        assert literals == _number_tokens(values), path
+        checked += 1
+    assert checked == len(bands), "a committed band got no header array"
+
+
+def test_generated_header_strings_cover_the_variadic_categorical_fields(
+    header_text, outputs_document
+):
+    for block, field in (("twilight", "class"), ("moon", "phase_name")):
+        path = f"{block}.{field}"
+        literals = [
+            token.strip('"') for token in _header_array(header_text, vectors.c_identifier(path))
+        ]
+        assert literals == _committed_field_values(outputs_document, block, field), path
+        assert len(literals) == 20, path
+    for path, name in sorted(vectors.CATEGORICAL_ARRAYS.items()):
+        if path in ("twilight.class", "moon.phase_name"):
+            continue
+        assert name in header_text, f"{path} has no declaring array {name}"
+
+
+def test_generated_header_band_constants_cover_the_crosscheck_fields(
+    header_text, crosscheck_document, outputs_document
+):
+    """Coverage in both directions: the header bands exactly the JSON's fields, and
+    every cross-check field is banded by one of those header constants."""
+    table_of = _header_table_fields(header_text)
+    json_bands = _band_lookup(outputs_document)
+    assert sorted(table_of) == sorted(json_bands), sorted(set(table_of) ^ set(json_bands))
+    assert len(table_of) == len(json_bands) == len(vectors.tolerance_bands())
+
+    committed = _field_paths(outputs_document)
+    crosscheck_fields: set[str] = set()
+    for site in crosscheck_document["sites"]:
+        crosscheck_fields.update(_field_paths({"records": site["records"]}))
+    for site in crosscheck_document["sites"]:
+        fields = _field_paths({"records": site["records"]})
+        unbanded = sorted(fields - set(vectors.CATEGORICAL_FIELDS) - set(table_of))
+        assert not unbanded, f"{site['key']}: cross-check fields no band covers: {unbanded}"
+    orphans = sorted(set(table_of) - committed - crosscheck_fields)
+    assert not orphans, f"header band constants naming no committed field: {orphans}"
+
+
+def test_generated_header_is_regenerated_byte_for_byte(selected_stars, outputs_document):
+    """The committed header is what the generator writes, in process and byte for byte."""
+    committed = C_HEADER_PATH.read_bytes()
+    fresh = f"{vectors.render_c_header(selected_stars, vectors.INSTANTS, outputs_document)}\n"
+    assert fresh.encode("utf-8") == committed, vectors.first_difference(
+        committed.decode("utf-8"), fresh
+    )
+    rendered = vectors.render_texts(selected_stars)
+    assert C_HEADER_PATH in rendered, "the shared render path does not produce the header"
+    assert f"{rendered[C_HEADER_PATH]}\n".encode() == committed
+
+
+def test_generated_header_is_the_header_the_check_path_compares(fresh_texts):
+    """``--check`` compares the header too, and a one-token change is drift."""
+    assert C_HEADER_PATH in fresh_texts
+    tampered = dict(fresh_texts)
+    tampered[C_HEADER_PATH] = fresh_texts[C_HEADER_PATH].replace(
+        "SKY_LST_HOURS", "SKY_LST_HOURZ", 1
+    )
+    assert vectors.check(tampered) == 1, "a renamed header array passed the drift check"
+
+    original = C_HEADER_PATH.read_bytes()
+    try:
+        C_HEADER_PATH.write_bytes(original.replace(b"SKY_LST_HOURS", b"SKY_LST_HOURZ", 1))
+        proc = _run_generator("--check")
+        assert proc.returncode != 0, f"--check passed a tampered header:\n{proc.stdout}"
+        assert "DRIFT tests/vectors/sky_vectors.h" in proc.stdout, proc.stdout
+    finally:
+        C_HEADER_PATH.write_bytes(original)
+    assert C_HEADER_PATH.read_bytes() == original
+    after = _run_generator("--check")
+    assert after.returncode == 0, f"stdout:\n{after.stdout}\nstderr:\n{after.stderr}"
+
+
+def test_generator_refuses_a_committed_field_with_no_band(
+    monkeypatch, selected_stars, outputs_document
+):
+    """An unbanded field is a generator error, not a silent hole in the header."""
+    records = outputs_document["records"]
+    dropped = "sun.azimuth_degrees"
+    assert dropped in vectors.TOLERANCES_DEGREES
+    monkeypatch.delitem(vectors.TOLERANCES_DEGREES, dropped, raising=False)
+    bands = vectors.tolerance_bands()
+    assert dropped not in bands
+    with pytest.raises(RuntimeError, match="no tolerance band") as caught:
+        vectors.assert_tolerance_contract(records, where="the test records")
+    assert dropped in str(caught.value), str(caught.value)
+    with pytest.raises(RuntimeError, match="no tolerance band"):
+        vectors.render_c_header(selected_stars, vectors.INSTANTS, outputs_document)
+
+
+def test_generator_refuses_a_band_that_bands_nothing(monkeypatch, selected_stars, outputs_document):
+    """A band naming a field the records do not commit is also a generator error."""
+    records = outputs_document["records"]
+    bogus = "stars.not_a_committed_field"
+    monkeypatch.setitem(vectors.TOLERANCES_DEGREES, bogus, 5e-3)
+    with pytest.raises(RuntimeError, match="naming no committed field") as caught:
+        vectors.assert_tolerance_contract(records, where="the test records")
+    assert bogus in str(caught.value), str(caught.value)
+    with pytest.raises(RuntimeError, match="naming no committed field"):
+        vectors.render_c_header(selected_stars, vectors.INSTANTS, outputs_document)
+
+
+def test_generator_refuses_a_double_banded_field(monkeypatch, selected_stars, outputs_document):
+    """A field in two maps at once is a generator error: the C side would pick either."""
+    doubled = "sun.dec_degrees"
+    monkeypatch.setitem(vectors.TOLERANCES_HOURS, doubled, 4e-4)
+    with pytest.raises(RuntimeError, match="two tolerance maps") as caught:
+        vectors.assert_tolerance_contract(outputs_document["records"], where="the test records")
+    assert doubled in str(caught.value), str(caught.value)
+    with pytest.raises(RuntimeError, match="two tolerance maps"):
+        vectors.render_c_header(selected_stars, vectors.INSTANTS, outputs_document)
+
+
+def test_both_generators_run_the_tolerance_guard():
+    """The record builder and the header emitter both refuse an incomplete contract."""
+    for function in (vectors.build_model_outputs, vectors.render_c_header):
+        source = inspect.getsource(function)
+        assert "assert_tolerance_contract(" in source, function.__name__
+
+
+# ---------------------------------------------------------------------------
+# The site cross-check: the same contract at 78 N and 78 S (bead generate-crosscheck)
+# ---------------------------------------------------------------------------
+
+#: One ``SkySite`` entry of the generated cross-check site table.
+C_SITE_ENTRY_RE = re.compile(r"^\s*/\* (?P<key>\S+) \*/ \{(?P<entries>[^}]*)\},$", re.MULTILINE)
+
+CROSSCHECK_SITE_KEYS = tuple(key for key, _, _ in vectors.CROSSCHECK_SITES)
+
+#: The committed reference instant and the June-solstice instant of the fixed set.
+POLAR_NIGHT_INSTANT = "2026-11-29T03:00:00Z"
+MIDNIGHT_SUN_INSTANT = "1950-06-21T12:00:00Z"
+
+
+@pytest.fixture(scope="module")
+def crosscheck_document():
+    assert CROSSCHECK_PATH.is_file(), (
+        f"missing cross-check vectors: {CROSSCHECK_PATH.relative_to(ROOT)}"
+    )
+    return _load(CROSSCHECK_PATH)
+
+
+def _site(document: dict, key: str) -> dict:
+    sites = {site["key"]: site for site in document["sites"]}
+    assert key in sites, f"the cross-check commits no site {key}"
+    return sites[key]
+
+
+def _crosscheck_field_values(site: dict, block: str, field: str | None = None) -> list:
+    return _committed_field_values(site, block, field)
+
+
+def test_site_crosscheck_covers_both_polar_sites_and_every_instant(
+    crosscheck_document, instants_document
+):
+    """20 instants x 2 sites, on the sites tests/test_twilight.py uses for its poles."""
+    document = crosscheck_document
+    assert document["schema"] == vectors.SCHEMA_VERSION
+    assert document["model_version"] == vectors.skymodel.__version__
+    assert document["generated_by"] == "tools/generate_vectors.py"
+    assert document["instant_count"] == 20
+    assert document["counts"] == {"instants": 20, "planets": 8, "sites": 2, "stars": 50}
+    assert [site["key"] for site in document["sites"]] == list(CROSSCHECK_SITE_KEYS)
+    assert sorted(document) == list(document), "the cross-check document's keys are not sorted"
+
+    for key, _, site_observer in vectors.CROSSCHECK_SITES:
+        observer_block = _site(document, key)["observer"]
+        assert observer_block["name"], key
+        assert observer_block["name"] != observer.OBSERVER_NAME, key
+        assert observer_block["latitude_degrees"] == site_observer.latitude_degrees, key
+        assert observer_block["longitude_degrees"] == site_observer.longitude_degrees, key
+        assert observer_block["elevation_m"] == site_observer.elevation_m, key
+        assert abs(observer_block["latitude_degrees"]) == 78.0, key
+        assert observer_block["longitude_degrees"] == 15.0, key
+
+    for site in document["sites"]:
+        records = site["records"]
+        key = site["key"]
+        assert len(records) == 20, key
+        assert [record["instant"] for record in records] == instants_document["instants"], key
+        assert [sorted(record) for record in records] == [sorted(record) for record in records]
+        for record in records:
+            assert len(record["planets"]) == 8, key
+            assert [planet["name"] for planet in record["planets"]] == list(vectors.PLANET_NAMES)
+            assert len(record["stars"]) == 50, key
+            assert [star["hr"] for star in record["stars"]] == instants_document["star_hrs"], key
+
+
+def test_site_crosscheck_borrows_the_beacon_bands_and_adds_none(crosscheck_document):
+    """Every cross-check field is already banded by model_outputs.json; no new band."""
+    document = crosscheck_document
+    assert document["tolerances_from"] == "tests/vectors/model_outputs.json"
+    assert document["tolerance_basis"] == _load(MODEL_OUTPUTS_PATH)["tolerance_basis"]
+    bands = vectors.tolerance_bands()
+    for site in document["sites"]:
+        key = site["key"]
+        fields = _field_paths({"records": site["records"]})
+        categorical = set(vectors.CATEGORICAL_FIELDS)
+        assert fields - categorical <= set(bands), f"{key}: an unbanded cross-check field"
+        vectors.assert_crosscheck_contract(site["records"], where=f"the committed {key}")
+    assert not any(
+        name.startswith("tolerances_") and name != "tolerances_from" for name in document
+    ), "the cross-check document carries its own tolerance map"
+
+
+def test_site_crosscheck_moves_the_horizon_and_not_the_sky(crosscheck_document):
+    """Flipping the hemisphere flips the horizon frame; it must not move the sky."""
+    arctic = _site(crosscheck_document, "arctic")
+    antarctic = _site(crosscheck_document, "antarctic")
+    for first, second in zip(arctic["records"], antarctic["records"], strict=True):
+        instant = first["instant"]
+        for block in ("sun", "moon"):
+            for field in ("ra_hours", "dec_degrees"):
+                assert first[block][field] == second[block][field], (instant, block, field)
+        for block in ("planets", "stars"):
+            for left, right in zip(first[block], second[block], strict=True):
+                for field in ("ra_hours", "dec_degrees"):
+                    assert left[field] == right[field], (instant, block, left.get("name"), field)
+
+        flipped = [
+            (left["altitude_degrees"], right["altitude_degrees"])
+            for left, right in zip(first["planets"], second["planets"], strict=True)
+        ]
+        assert any(round(left, 3) != round(right, 3) for left, right in flipped), instant
+
+    arctic_moment = next(r for r in arctic["records"] if r["instant"] == POLAR_NIGHT_INSTANT)
+    antarctic_moment = next(
+        r for r in antarctic["records"] if r["instant"] == POLAR_NIGHT_INSTANT
+    )
+    assert arctic_moment["twilight"]["class"] == "night", POLAR_NIGHT_INSTANT
+    assert arctic_moment["sun"]["altitude_degrees"] < 0.0, POLAR_NIGHT_INSTANT
+    assert antarctic_moment["sun"]["altitude_degrees"] > 0.0, POLAR_NIGHT_INSTANT
+
+    arctic_summer = next(r for r in arctic["records"] if r["instant"] == MIDNIGHT_SUN_INSTANT)
+    antarctic_summer = next(
+        r for r in antarctic["records"] if r["instant"] == MIDNIGHT_SUN_INSTANT
+    )
+    assert arctic_summer["sun"]["altitude_degrees"] > 0.0, MIDNIGHT_SUN_INSTANT
+    assert antarctic_summer["sun"]["altitude_degrees"] < 0.0, MIDNIGHT_SUN_INSTANT
+
+
+def test_site_crosscheck_header_declares_both_sites(header_text, crosscheck_document):
+    """The header names the sites, their counts and the band map it borrows."""
+    prefix = vectors.CROSSCHECK_ARRAY_PREFIX
+    assert f"#define {prefix}_SITE_COUNT 2" in header_text
+    assert f"#define {prefix}_INSTANT_COUNT 20" in header_text
+    assert f'#define {prefix}_TOLERANCES_FROM "tests/vectors/model_outputs.json"' in header_text
+    assert "} SkySite;" in header_text, "the header commits no SkySite type"
+
+    match = re.search(
+        rf"^static const SkySite {vectors.CROSSCHECK_SITE_ARRAY}\[(?P<count>\d+)\] = \{{$",
+        header_text,
+        re.MULTILINE,
+    )
+    assert match is not None, "the header commits no cross-check site table"
+    assert int(match.group("count")) == 2, match.group("count")
+    body = header_text[match.end() : header_text.index("};", match.end())]
+    entries = list(C_SITE_ENTRY_RE.finditer(body))
+    assert len(entries) == 2, f"the site table carries {len(entries)} entries"
+    for entry, site in zip(entries, crosscheck_document["sites"], strict=True):
+        tokens = C_TOKEN_RE.findall(entry.group("entries"))
+        assert entry.group("key") == site["key"], entry.group("key")
+        assert tokens[0] == f'"{site["key"]}"', tokens
+        block = site["observer"]
+        numbers = (
+            block["latitude_degrees"],
+            block["longitude_degrees"],
+            block["elevation_m"],
+            block["lst_offset_hours"],
+        )
+        assert tokens[1:] == _number_tokens(numbers), site["key"]
+
+
+def test_site_crosscheck_header_arrays_match_the_committed_crosscheck(
+    header_text, crosscheck_document
+):
+    """Every cross-check array in the header is the committed JSON's own numbers."""
+    counts = {"planets": len(vectors.PLANET_NAMES), "stars": vectors.STAR_COUNT}
+    bands = set(vectors.tolerance_bands())
+    checked = 0
+    for site in crosscheck_document["sites"]:
+        key = site["key"]
+        fields = _field_paths({"records": site["records"]})
+        categorical = {path for path in fields if path in vectors.CATEGORICAL_FIELDS}
+        assert not (fields - categorical - bands), (key, "an unbanded cross-check field")
+        numeric = sorted(fields - categorical)
+        strings = sorted(categorical - vectors.CROSSCHECK_HEADER_SKIP)
+        skipped = sorted(categorical & vectors.CROSSCHECK_HEADER_SKIP)
+        assert numeric and strings and skipped, key
+        for path in numeric:
+            block, _, rest = path.partition(".")
+            literals = _header_array(header_text, vectors.crosscheck_identifier(key, path))
+            values = _crosscheck_field_values(site, block, rest or None)
+            expected = 20 * counts.get(block, 1)
+            assert len(literals) == len(values) == expected, (
+                f"{key} {path}: {len(literals)} header literals vs {len(values)} committed "
+                f"values ({expected} expected)"
+            )
+            assert literals == _number_tokens(values), (key, path)
+            checked += 1
+        for path in strings:
+            block, _, rest = path.partition(".")
+            literals = [
+                token.strip('"')
+                for token in _header_array(header_text, vectors.crosscheck_identifier(key, path))
+            ]
+            assert literals == _crosscheck_field_values(site, block, rest or None), (key, path)
+            checked += 1
+        for path in skipped:
+            name = vectors.crosscheck_identifier(key, path)
+            assert re.search(rf"{name}\[\d+\] = \{{", header_text) is None, (key, path)
+    assert checked == sum(
+        1
+        for site in crosscheck_document["sites"]
+        for path in _field_paths({"records": site["records"]})
+        if path not in vectors.CROSSCHECK_HEADER_SKIP
+    ), "a committed cross-check field got no header array"
 
 
 
