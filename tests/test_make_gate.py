@@ -1,13 +1,19 @@
 """Checks for the top-level Makefile gate chain.
 
 The Makefile has a frozen set of gate targets -- ``lint``, ``vectors``,
-``vectors-check``, ``test``, ``clean`` -- because the console (C) side of the
-build only appends a ``test-c`` target to ``test``. These tests pin:
+``vectors-check``, ``test``, ``test-c``, ``cross``, ``clean`` -- because the
+console (C) side of the build only appends a ``test-c`` target to ``test``.
+These tests pin:
 
 * the targets exist and are ``.PHONY``;
-* ``test`` runs lint, then the vector check, then pytest, in that order;
+* ``test`` runs lint, then the vector check, then pytest, then ``test-c``, in
+  that order, and its prerequisites are ``lint`` and ``vectors-check`` only;
 * the vector targets drive ``tools/generate_vectors.py``, with ``--check`` only
   on the checking one, and fail loudly if that generator is missing;
+* the C targets guard themselves: they reference the compiler probe, they fail
+  by name when a compiler path is absent, each recipe carries exactly one -O
+  flag (-O2) with no -ffast-math or -Ofast, and the cross link line uses -lm
+  and --no-undefined without any ROM link input;
 * no recipe reaches the network;
 * ``make clean`` deletes caches and build output but leaves ``tests/vectors``
   and its committed contents alone.
@@ -25,7 +31,18 @@ MAKEFILE = ROOT / "Makefile"
 VECTOR_DIR = ROOT / "tests" / "vectors"
 GENERATOR = "tools/generate_vectors.py"
 GEN_VAR = "VECTOR_GENERATOR"
-GATE_TARGETS = ("lint", "vectors", "vectors-check", "test", "clean")
+C_GATE_TARGETS = ("test-c", "cross")
+GATE_TARGETS = ("lint", "vectors", "vectors-check", "test", *C_GATE_TARGETS, "clean")
+
+# Flags the C gates must not compile with: -ffast-math and -Ofast move digits the
+# committed vector bands cannot absorb.  Only one optimization level is allowed
+# per recipe line, and it is the -O2 the library is built with.
+OPTIMIZATION_RE = re.compile(r"(?<![\w.])-O\S*")
+FORBIDDEN_C_FLAGS = ("-ffast-math", "-Ofast")
+REQUIRED_OPTIMIZATION = "-O2"
+
+# The cross gate links a plain ELF with the compiler driver: no ROM link input.
+ROM_LINK_TOKENS = ("-ldragon", "-ldragonsys", "-Tn64.ld")
 
 # Commands that would make a gate depend on the network or on installing things.
 NETWORK_TOKENS = (
@@ -105,6 +122,13 @@ def _dry_run(target):
     return proc.stdout
 
 
+def _run_make(*args):
+    _require_make()
+    return subprocess.run(
+        ["make", *args], cwd=ROOT, capture_output=True, text=True, env=_base_env()
+    )
+
+
 @pytest.mark.parametrize("target", GATE_TARGETS)
 def test_gate_target_is_declared_and_phony(target):
     declared = _declared_targets()
@@ -143,6 +167,89 @@ def test_test_target_keeps_pytest_as_its_own_recipe():
     """The C ticket appends test-c to this recipe, so pytest must live here."""
     recipe = "\n".join(_recipes()["test"])
     assert "-m pytest -q tests" in recipe, recipe
+
+
+def test_test_prerequisites_are_lint_and_vectors_check_only():
+    """test-c runs from the test recipe, never as a prerequisite of test."""
+    declared = _declared_targets()
+    assert declared["test"] == ["lint", "vectors-check"], declared["test"]
+
+
+def test_dry_run_of_test_prints_lint_vectors_pytest_then_test_c():
+    output = _dry_run("test")
+    steps = {
+        "lint": output.find("-m ruff check"),
+        "vectors-check": output.find("--check"),
+        "pytest": output.find("-m pytest -q tests"),
+        "test-c": re.search(r"\bmake\S* test-c\b", output),
+    }
+    assert steps["test-c"] is not None, f"make -n test never invokes test-c:\n{output}"
+    steps["test-c"] = steps["test-c"].start()
+    for name, position in steps.items():
+        assert position >= 0, f"make -n test does not run the {name} step:\n{output}"
+    order = (steps["lint"], steps["vectors-check"], steps["pytest"], steps["test-c"])
+    assert order == tuple(sorted(order)) and len(set(order)) == 4, (steps, output)
+
+
+@pytest.mark.parametrize("target", C_GATE_TARGETS)
+def test_console_gate_targets_extend_the_gate_names_without_entering_test(target):
+    declared = _declared_targets()
+    assert target in declared, f"the Makefile has no {target} target: {sorted(declared)}"
+    assert target in _phony_targets(), sorted(_phony_targets())
+    assert target not in declared["test"], declared["test"]
+
+
+@pytest.mark.parametrize(
+    "target,guard",
+    (("test-c", "CC_PROBE"), ("cross", "CROSS_PROBE")),
+)
+def test_c_gate_recipe_runs_its_compiler_guard_first(target, guard):
+    recipe = "\n".join(_recipes()[target])
+    assert f"$({guard})" in recipe, f"make {target} never runs $({guard}): {recipe}"
+
+
+def test_test_c_fails_by_name_when_the_host_compiler_is_absent():
+    proc = _run_make("test-c", "CC=/nonexistent/cc")
+    output = f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert proc.returncode != 0, f"make test-c passed with no compiler: {output}"
+    assert "/nonexistent/cc" in proc.stderr, f"the missing compiler is not named: {output}"
+    assert "Traceback" not in proc.stderr, proc.stderr
+
+
+def test_cross_fails_by_name_when_the_cross_compiler_is_absent():
+    proc = _run_make("cross", "N64_INST=/nonexistent-toolchain")
+    output = f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert proc.returncode != 0, f"make cross passed with no cross compiler: {output}"
+    assert "/nonexistent-toolchain/bin/mips64-elf-gcc" in proc.stderr, (
+        f"the missing cross compiler is not named: {output}"
+    )
+    assert "Traceback" not in proc.stderr, proc.stderr
+
+
+@pytest.mark.parametrize("target", C_GATE_TARGETS)
+def test_each_c_recipe_prints_exactly_one_optimization_flag(target):
+    output = _dry_run(target)
+    levels = []
+    for line in output.splitlines():
+        found = OPTIMIZATION_RE.findall(line)
+        assert len(found) <= 1, f"make {target} passes {found} on one command:\n{line}"
+        levels.extend(found)
+    assert levels, f"make {target} compiles with no -O flag:\n{output}"
+    wrong = sorted({flag for flag in levels if flag != REQUIRED_OPTIMIZATION})
+    assert not wrong, f"make {target} compiles with {wrong}, not exactly {REQUIRED_OPTIMIZATION}"
+    offenders = [flag for flag in FORBIDDEN_C_FLAGS if flag in output]
+    assert not offenders, f"make {target} would speed up the trig via {offenders}:\n{output}"
+
+
+def test_cross_link_line_uses_the_driver_with_the_math_library_and_no_rom_inputs():
+    lines = [line for line in _dry_run("cross").splitlines() if ".elf" in line]
+    assert lines, "make -n cross links no ELF:\nno link line found"
+    link = " ".join(lines)
+    assert "mips64-elf-gcc" in link, f"the link is not done by the compiler driver: {link}"
+    assert "-lm" in link, f"the cross link does not pull in libm: {link}"
+    assert "--no-undefined" in link, f"the cross link tolerates undefined symbols: {link}"
+    offenders = [token for token in ROM_LINK_TOKENS if token in link]
+    assert not offenders, f"ROM link inputs in the cross link line: {offenders}\n{link}"
 
 
 def test_vector_targets_drive_the_generator_and_only_one_checks():
