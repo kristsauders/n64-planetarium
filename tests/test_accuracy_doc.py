@@ -1,5 +1,5 @@
-"""Checks for docs/ACCURACY.md: the tolerance table, its measured-worst column, and
-the omissions it records.
+"""Checks for docs/ACCURACY.md: the tolerance table, its measured-worst column, the
+omissions it records and the doubles the C port keeps in double.
 
 The oracle test files each re-measure the worst values their own rows quote, so a
 number that goes stale already fails a test.  What those files cannot check is the
@@ -10,18 +10,29 @@ the summary table also appears in the section row it summarises, and that the
 ignored-effects, porting-contract and formula-source sections name the same things the
 code and the tests do.  That is what this file asserts.
 
+The doubles-used table is checked against ``src/sky/`` itself: every ``double``
+declaration in the library must have exactly one row naming its file, the function (or
+file scope, or struct) it sits in and the name it declares, and no row may name a
+declaration that is not there.  The C worst-error table is checked against the bands
+``tests/vectors/sky_vectors.h`` publishes, which is what ``make test-c`` compares
+against, so a C number written here has to be a number a band can pass.
+
 Run with: ``python3 -m pytest -q tests/test_accuracy_doc.py``.
 """
 
 from __future__ import annotations
 
 import re
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 ACCURACY_PATH = ROOT / "docs" / "ACCURACY.md"
 TESTS_DIR = ROOT / "tests"
 MODEL_DIR = ROOT / "src" / "skymodel"
+SKY_DIR = ROOT / "src" / "sky"
+MAKEFILE_PATH = ROOT / "Makefile"
+VECTORS_HEADER = TESTS_DIR / "vectors" / "sky_vectors.h"
 
 #: The columns the tolerance table has to have, in order.
 TABLE_HEADER: tuple[str, ...] = ("quantity", "tolerance", "measured worst", "oracle", "notes")
@@ -37,6 +48,32 @@ OMISSION_HEADER: tuple[str, ...] = (
 #: The header of the formula-sources table.
 SOURCE_HEADER: tuple[str, ...] = ("module", "source", "what was taken from it")
 
+#: The header of the doubles-used table, one row per double declaration in src/sky/.
+DOUBLES_HEADER: tuple[str, ...] = ("file", "function", "reason")
+
+#: The header of the table that records what the host C harness measures worst.
+C_WORST_HEADER: tuple[str, ...] = ("c field", "worst error", "band", "worst at")
+
+#: The cross flags the VR4300 gate compiles src/sky/ with (Makefile CROSS_FLAGS).
+CROSS_FLAGS_EXPECTED: tuple[str, ...] = (
+    "-march=vr4300",
+    "-mtune=vr4300",
+    "-mabi=o64",
+    "-std=c99",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-O2",
+)
+
+#: The twilight thresholds the porting contract lists as double sites by name.
+TWILIGHT_THRESHOLDS: tuple[str, ...] = (
+    "SKY_TWILIGHT_HORIZON_DEG",
+    "SKY_TWILIGHT_CIVIL_LIMIT",
+    "SKY_TWILIGHT_NAUTICAL_LIMIT",
+    "SKY_TWILIGHT_ASTRONOMICAL_LIMIT",
+)
+
 CELL_RE = re.compile(r"^\|(?P<body>.*)\|$")
 KEY_IN_PARENS_RE = re.compile(r"\(([a-z0-9]+(?:-[a-z0-9]+)*)\)")
 SECTION_ROW_RE = re.compile(r"^\|\s*`(?P<key>[a-z0-9-]+)`\s*\|")
@@ -47,6 +84,30 @@ CONSTANT_DEF_RE = re.compile(
     re.MULTILINE,
 )
 QUOTED_TOLERANCE_RE = re.compile(r"`(?P<name>TOL_[A-Z0-9_]+[A-Z])`\s*=\s*(?P<value>[-+0-9.eE]+)")
+
+#: A double *declaration* in the C library: the type word and the name it declares.
+#: A ``(double)x`` cast declares nothing and does not match.
+DOUBLES_DECLARATION_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:static\s+)?(?:const\s+)?double\s+\*?(?P<name>[A-Za-z_][A-Za-z0-9_]*)"
+)
+BLOCK_RE = re.compile(r"[{}]")
+DECLARATOR_RE = re.compile(r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\([^()]*\)")
+FUNCTION_OPEN_RE = re.compile(r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\([^()]*\)\s*$")
+STRUCT_OPEN_RE = re.compile(r"struct\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)[^{}()]*$")
+#: Words that look like a declarator but open a statement, never a function.
+C_KEYWORDS: frozenset[str] = frozenset(
+    {"if", "for", "while", "switch", "return", "sizeof", "do", "else"}
+)
+#: The label the doubles table uses for a declaration no function or struct owns.
+FILE_SCOPE_LABEL = "file scope"
+
+#: A doubles-used row's reason cell names the declaration it records, in backticks.
+ROW_NAME_RE = re.compile(r"^`(?P<name>[A-Za-z_][A-Za-z0-9_]*)`")
+#: A committed band in tests/vectors/sky_vectors.h: {"field", value}.
+BAND_ENTRY_RE = re.compile(r'\{\s*"(?P<field>[a-z_.]+)"\s*,\s*(?P<value>[-+0-9.eE]+)\s*\}')
+#: A Makefile simple variable assignment.
+MAKEFILE_VARIABLE_RE = re.compile(r"^(?P<name>[A-Z_]+)\s*:?=\s*(?P<value>.*?)\s*$", re.MULTILINE)
+VARIABLE_REF_RE = re.compile(r"\$\((?P<name>[A-Z_]+)\)")
 
 #: A measured cell that is one of these is a hole in the table rather than a number.
 PLACEHOLDER_WORDS: tuple[str, ...] = ("tbd", "todo", "n/a", "unknown", "guessed", "unmeasured")
@@ -430,4 +491,176 @@ def test_the_doc_says_which_tests_keep_it_honest() -> None:
         "tests/test_accuracy_doc.py",
     ):
         assert name in section, f"{name} is not named as a guard on the table"
+
+
+# ---------------------------------------------------------------------------
+# The doubles the C library actually keeps in double
+# ---------------------------------------------------------------------------
+
+
+def _without_comments(text: str) -> str:
+    """Comment bodies replaced by spaces, so offsets, lines and code survive."""
+    out: list[str] = []
+    index = 0
+    while index < len(text):
+        pair = text[index : index + 2]
+        if pair == "/*":
+            end = text.find("*/", index + 2)
+            end = len(text) if end < 0 else end + 2
+            out.append(re.sub(r"[^\n]", " ", text[index:end]))
+            index = end
+        elif pair == "//":
+            end = text.find("\n", index)
+            end = len(text) if end < 0 else end
+            out.append(" " * (end - index))
+            index = end
+        else:
+            out.append(text[index])
+            index += 1
+    return "".join(out)
+
+
+def _unit_of(text: str, position: int) -> str:
+    """The innermost function, struct or file scope a position sits in.
+
+    A function block starts on the line its declarator is written on, so the return
+    type and the parameters of a definition belong to the function they declare; a
+    prototype's return type stays at file scope, which is where a prototype sits.
+    """
+    blocks: list[tuple[int, str]] = []
+    for match in DECLARATOR_RE.finditer(text):
+        name = match.group("name")
+        if name not in C_KEYWORDS and match.start() <= position < match.end():
+            blocks.append((match.start(), name))
+    stack: list[tuple[int, str]] = []
+    boundary = 0
+    for match in BLOCK_RE.finditer(text):
+        head = text[boundary : match.start()]
+        if match.group(0) == "{":
+            function = FUNCTION_OPEN_RE.search(head)
+            struct = STRUCT_OPEN_RE.search(head)
+            if function is not None and function.group("name") not in C_KEYWORDS:
+                start = text.rfind("\n", 0, boundary + function.start("name")) + 1
+                stack.append((start, function.group("name")))
+            elif struct is not None:
+                start = text.rfind("\n", 0, boundary + struct.start("name")) + 1
+                stack.append((start, f"struct {struct.group('name')}"))
+            else:
+                stack.append((match.start(), stack[-1][1] if stack else ""))
+        elif stack:
+            start, label = stack.pop()
+            if label and start <= position < match.end():
+                blocks.append((start, label))
+        boundary = match.end()
+    if not blocks:
+        return FILE_SCOPE_LABEL
+    return max(blocks, key=lambda block: block[0])[1]
+
+
+def _double_declarations() -> Counter[tuple[str, str, str]]:
+    """``Counter{(file, function, declared name)}`` for every double in ``src/sky/``."""
+    found: Counter[tuple[str, str, str]] = Counter()
+    for path in sorted(SKY_DIR.glob("*.c")) + sorted(SKY_DIR.glob("*.h")):
+        text = _without_comments(path.read_text(encoding="utf-8"))
+        rel = path.relative_to(ROOT).as_posix()
+        for match in DOUBLES_DECLARATION_RE.finditer(text):
+            found[(rel, _unit_of(text, match.start()), match.group("name"))] += 1
+    return found
+
+
+def _doubles_rows() -> Counter[tuple[str, str, str]]:
+    """``Counter{(file, function, declared name)}`` for every doubles-used table row."""
+    found: Counter[tuple[str, str, str]] = Counter()
+    for cells in _table(DOUBLES_HEADER):
+        assert len(cells) == len(DOUBLES_HEADER), cells
+        name = ROW_NAME_RE.match(cells[2])
+        assert name is not None, f"a doubles-used row names no declaration: {cells}"
+        found[(cells[0].strip("`"), cells[1].strip("`"), name.group("name"))] += 1
+    return found
+
+
+def test_doubles_used_table_has_exactly_one_row_per_double_declaration() -> None:
+    """Every double declaration in src/sky/ has a row, and no row names a non-declaration."""
+    declarations = _double_declarations()
+    rows = _doubles_rows()
+    assert declarations, "src/sky/ declares no double, which the porting contract denies"
+    missing = sorted((declarations - rows).elements())
+    extra = sorted((rows - declarations).elements())
+    assert not missing, f"double declarations with no doubles-used row: {missing}"
+    assert not extra, f"doubles-used rows with no matching declaration: {extra}"
+    assert rows == declarations, (rows - declarations, declarations - rows)
+
+
+def test_doubles_used_table_covers_every_file_that_declares_a_double() -> None:
+    declarations = _double_declarations()
+    rows = _doubles_rows()
+    assert {key[0] for key in declarations.elements()} == {key[0] for key in rows.elements()}
+
+
+def test_twilight_thresholds_are_recorded_as_double_rows() -> None:
+    rows = _doubles_rows()
+    for name in TWILIGHT_THRESHOLDS:
+        matching = [key for key in rows.elements() if key[2] == name]
+        assert matching, f"{name} is not a row of the doubles-used table"
+        assert any("twilight.c" in key[0] for key in matching), name
+    section = _section("## The float32 / double porting contract")
+    assert "threshold" in section, "the porting contract does not name the twilight thresholds"
+
+
+def test_porting_contract_records_the_cross_flag_parity() -> None:
+    """The ROM must compile src/sky/ with the flags this repository already gates with."""
+    section = _section("## The float32 / double porting contract")
+    makefile = MAKEFILE_PATH.read_text(encoding="utf-8")
+    variables = {
+        match.group("name"): match.group("value")
+        for match in MAKEFILE_VARIABLE_RE.finditer(makefile)
+    }
+    assert "CROSS_FLAGS" in variables, "the Makefile publishes no CROSS_FLAGS"
+    flags = variables["CROSS_FLAGS"].split()
+    for _ in range(4):
+        expanded: list[str] = []
+        for token in flags:
+            referenced = VARIABLE_REF_RE.fullmatch(token)
+            if referenced is None:
+                expanded.append(token)
+            else:
+                expanded += variables.get(referenced.group("name"), "").split()
+        if expanded == flags:
+            break
+        flags = expanded
+    assert sorted(flags) == sorted(CROSS_FLAGS_EXPECTED), flags
+    missing = [flag for flag in CROSS_FLAGS_EXPECTED if flag not in section]
+    assert not missing, f"the porting contract does not record the cross flags: {missing}"
+    assert "CROSS_FLAGS" in section, "the porting contract does not name CROSS_FLAGS"
+
+
+def test_c_worst_errors_are_recorded_inside_the_committed_bands() -> None:
+    """The C worst errors written here are inside the bands make test-c compares against."""
+    bands = {
+        match.group("field"): float(match.group("value"))
+        for match in BAND_ENTRY_RE.finditer(VECTORS_HEADER.read_text(encoding="utf-8"))
+    }
+    assert bands, "tests/vectors/sky_vectors.h publishes no bands"
+    rows = _table(C_WORST_HEADER)
+    assert len(rows) >= len(bands), f"the C worst table has {len(rows)} rows for {len(bands)} bands"
+    recorded = {cells[0].strip("`"): cells for cells in rows}
+    for field, band in sorted(bands.items()):
+        assert field in recorded, f"the C worst table has no row for {field}"
+        cells = recorded[field]
+        assert _first_number(cells[2]) == band, (field, cells[2], band)
+        worst = _first_number(cells[1])
+        assert 0.0 <= worst <= band, (field, worst, band)
+        for word in PLACEHOLDER_WORDS:
+            assert word not in cells[1].lower(), (field, cells[1])
+
+
+def test_porting_contract_lists_the_doubles_it_keeps_double() -> None:
+    """The doubles-used table is inside the porting-contract section, under a title."""
+    text = _text()
+    start = text.index("## The float32 / double porting contract")
+    end = text.index("\n## ", start + 1)
+    section = text[start:end]
+    assert "### The doubles used" in section, "the porting contract has no doubles subsection"
+    assert text.index("| file | function | reason |") > start, "the doubles table is elsewhere"
+    assert len(_doubles_rows()) == len(_double_declarations())
 
