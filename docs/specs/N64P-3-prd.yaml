@@ -1,0 +1,439 @@
+schema_version: 1
+ticket_id: N64P-3
+artifact: prd
+status: approved
+source_interview:
+  content_sha256: 9c16776536d08a3758e5eea93ee15c60c068c3593983501b2cd9b949445f589a
+product:
+  problem_statement: >-
+    The repository has a validated Python sky model (src/skymodel/) and a portable float32 C sky library (src/sky/) but
+    nothing runs on the N64. Build order step 3 part 1 needs the first libdragon ROM: a compact binary catalog packed
+    from data/bsc5.dat.gz shipped in DragonFS, and a 320x240 pannable star field drawn with rdpq for one fixed
+    deep-night instant over Beacon, NY. No emulator is installed; correctness rests on make test and make rom.
+  target_users:
+    - Players running the ROM on EverDrive 64 hardware
+    - Developers building and loading the ROM in an emulator (ares, not yet installed)
+    - Coding agents extending the catalog or render layer in later build-order steps
+scope:
+  in_scope:
+    - 'Python packer tools/pack_catalog.py: BSC5 stars with vmag < 6.5 into a documented compact binary'
+    - Round-trip and behaviour tests for the packed format (tests/test_catalog_pack.py)
+    - Packed catalog in the ROM DragonFS image, loaded at start
+    - 'Portable C render layer (src/render/): alt/az-to-screen projection and magnitude-to-size/brightness'
+    - 'ROM program: 320x240 star field at 2026-11-29T03:00:00Z over Beacon via rdpq'
+    - Analog-stick panning of a fixed 90 x 67.5 deg gnomonic view (start azimuth 180, altitude 30)
+    - Frame time readout top-left via libdragon text functions
+    - Root make rom target delegating to rom/Makefile with n64.mk
+    - 'README: build instructions, format documentation, EverDrive 64 / emulator loading'
+  out_of_scope:
+    - Tinting stars by B-V on screen (packed but unused; later ticket)
+    - Zoom or adjustable field of view
+    - Constellation lines, time control, twilight, Moon, artwork, planets
+    - Emulator-based visual verification or installing ares
+    - Committing .z64, .dfs, .elf or build directories
+technical_requirements:
+  architecture_constraints:
+    - src/sky/ is frozen (tests/test_c_source_rules.py pins the file set); no new unit or libdragon include added there
+    - >-
+      New host-testable render code in src/render/ compiles on host (HOST_CFLAGS) and for VR4300 without libdragon
+      headers or ROM link flags
+    - >-
+      ROM code uses only libdragon APIs verified in /opt/libdragon-src/include: dfs_init, dfs_open, dfs_read, dfs_size,
+      display_init, display_get, display_show, display_get_delta_time, joypad_init, joypad_poll, joypad_get_inputs,
+      rdpq_init, rdpq_attach_clear, rdpq_detach_show, rdpq_set_mode_fill, rdpq_set_fill_color, rdpq_fill_rectangle,
+      rdpq_font_load_builtin(FONT_BUILTIN_DEBUG_MONO), rdpq_text_register_font, rdpq_text_printf; no invented APIs
+      (there is no rdpq_point). Decision: copy the draw and text pattern of
+      /opt/libdragon-src/examples/savedoodle/savedoodle.c
+    - >-
+      rom/Makefile mirrors /opt/libdragon-src/examples/rdpqdemo/Makefile: BUILD_DIR=build, include n64.mk, .dfs
+      prerequisite, N64_ROM_TITLE
+    - >-
+      Host gates must remain free of ROM link inputs (-ldragon, -ldragonsys, -Tn64.ld) as tests/test_make_gate.py
+      asserts
+    - >-
+      Decision: extend test-c to compile src/render/ units plus tests/c/render_main.c into a second harness, keeping the
+      frozen target names unchanged
+    - >-
+      Decision: sky maths computed once at startup into a static alt/az+magnitude array; per frame only re-projects and
+      draws
+  data_model:
+    - >-
+      Source: src/skymodel/catalog.py read_catalog/load_catalog returning StarRecord (hr, ra_hours, dec_degrees, vmag,
+      bv, pm_ra, pm_dec); position-less novae/galaxies skipped per existing _position_and_vmag_present behaviour
+    - 'Selection: vmag strictly less than 6.5, ordered by (vmag, hr) matching catalog.brightest'
+    - >-
+      Decision: stars.bin is a 16-byte header (4-byte magic 'N64P', uint16 version 1, uint16 record_size 16, uint32
+      record_count, uint32 cutoff_bits IEEE754 float32 of 6.5) followed by fixed 16-byte little-endian records: float32
+      ra_hours, float32 dec_degrees, float32 vmag, float32 bv
+    - 'Decision: blank BSC5 B-V encoded as quiet float32 NaN (0x7FC00000); detectable later, never read by ROM in part 1'
+    - >-
+      Packed float32 precision well within docs/ACCURACY.md's 0.05 deg star tolerance (TOL_STARS_DEG); packer asserts
+      every value is finite float32 (src/skymodel/precision.py f32/is_f32)
+    - >-
+      Decision: record_size in the header lets the ROM validate its expected struct size matches the file; record count
+      derived from data, never hand-written
+    - ROM-side C struct star_entry { float ra_hours, dec_degrees, vmag, bv } mirrors the binary layout directly
+  api_contracts:
+    - >-
+      pack_catalog(read_catalog result, limit_mag=6.5) -> bytes; pure, deterministic, no clock or network; CLI:
+      --out-dir, --limit-mag, --check (mirrors tools/generate_vectors.py --check convention)
+    - 'unpack_catalog(bytes) -> tuple of records: read-back half of the round-trip contract'
+    - >-
+      src/render/starfield.h: struct star_view { float azimuth_degrees, altitude_degrees }, struct star_screen { float
+      x, y, size, visible }, starfield_project(...), starfield_magnitude_scale(float vmag), starfield_apply_view(...);
+      azimuth wraps via skytime_normalize_deg (existing sky.h helper); look altitude clamped [0,90]
+    - >-
+      Gnomonic projection: 90 deg horizontal x 67.5 deg vertical on 320x240; star at the look direction maps to
+      (160,120); stars > 90 deg from centre or landing off-screen are not drawn
+    - 'Magnitude mapping: monotonic, 1-3 px, brighter = bigger and brighter; clamps at packed range endpoints'
+    - >-
+      Fixed instant: sky_time_build(2026, 11, 29, 3, 0, 0, &SKY_OBSERVER_BEACON, &t); the reference_instant already
+      pinned in tests/vectors/
+    - >-
+      DragonFS: stars.bin at DFS root path 'stars.bin'; ROM calls dfs_init(DFS_DEFAULT_LOCATION) then
+      dfs_open/dfs_size/dfs_read; N64_MKDFS_ROOT default 'filesystem' directory per n64.mk
+  security_constraints:
+    - No network access in any gate target (tests/test_make_gate.py NETWORK_TOKENS)
+    - No secrets in packer, ROM source, or packed binary
+  performance_constraints:
+    - >-
+      Console math single precision only: float, sky_sinf/sky_cosf/sky_asinf/sky_sqrtf from sky.h or math.h float
+      functions (atan2f, tanf); there is no sky_atan2f; no double in the per-frame path
+    - 60 fps target at 320x240; no optimisation beyond reaching it
+    - >-
+      Decision: stars.bin read into a single static array sized by header record_count; no dynamic allocation in the
+      frame loop
+  reliability_constraints:
+    - make test and make rom must both pass from a clean checkout (make clean then make test, make rom)
+    - Host gates must run on a machine with no MIPS toolchain; only make rom requires N64_INST
+    - Packing tool is byte-deterministic like tools/generate_vectors.py
+  error_handling_rules:
+    - >-
+      Packer: BSC5 rows without position or vmag skipped silently; truncated/malformed line or non-float32 value is a
+      hard failure naming the offending HR
+    - 'unpack_catalog: bad magic, unsupported version, or body length != record_count * record_size raises a named error'
+    - >-
+      ROM: dfs_init/dfs_open/dfs_read failure or zero record_count stops with a visible message instead of drawing
+      garbage
+    - >-
+      Projection: angular separation > 90 deg cull must run BEFORE the tangent computation to avoid unbounded
+      coordinates near the 90-degree limit; NaN or off-screen inputs produce no drawn point
+  tooling_assumptions:
+    - python3 3.11 with pytest, ruff as module; no venv needed
+    - 'Host C: gcc with HOST_CFLAGS = -std=c99 -Wall -Wextra -Werror -O2'
+    - 'ROM build: libdragon preview at N64_INST=/opt/libdragon (mips64-elf-gcc, n64.mk, mkdfs)'
+    - docs/ACCURACY.md records tolerance budgets; docs/PLAN.md records build order
+    - >-
+      Decision: root Makefile gains a rom target delegating to rom/Makefile after generating the packed catalog; rom is
+      excluded from test and documented in README.md and tests/test_readme.py
+epics:
+  - id: EPIC-1
+    title: 'Catalog packer: BSC5 to documented compact binary'
+    objective: >-
+      Produce a deterministic, documented, round-trippable packed catalog of BSC5 stars brighter than magnitude 6.5,
+      reusing existing BSC5 reader semantics.
+    implementation_steps:
+      - >-
+        Create tools/pack_catalog.py following tools/generate_vectors.py conventions (argparse --out-dir, --limit-mag,
+        --check, main() -> int, annotated)
+      - Import src/skymodel/catalog.py read_catalog; apply vmag < 6.5 cutoff and (vmag, hr) ordering
+      - Emit the 16-byte header and 16-byte records per data model; document format in docstring and README.md
+      - Create tests/test_catalog_pack.py with round-trip, determinism, and skip tests
+    user_stories:
+      - id: US-1
+        title: Packed catalog is deterministic, cut at magnitude 6.5, and skips position-less records
+        acceptance_criteria:
+          - Two packer runs produce byte-identical output
+          - Every packed record has vmag < 6.5; non-stellar entries absent without error
+          - Records ordered by (vmag, hr); file size equals 16 + record_count * 16
+          - Blank B-V packs as float32 NaN; record_size field in header matches 16
+        implementation_steps:
+          - Reuse load_catalog() so only StarRecord semantics decide skipping
+          - Sort by (vmag, hr) and struct.pack little-endian float32 fields
+          - Encode bv None as struct.pack of 0x7FC00000
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_catalog_pack.py
+      - id: US-2
+        title: Format round-trips back to original star fields
+        acceptance_criteria:
+          - >-
+            unpack_catalog reproduces ra_hours, dec_degrees, vmag and bv within float32 precision, inside
+            docs/ACCURACY.md 0.05 deg tolerance
+          - Bad magic, unsupported version, or length mismatch raises a named error
+          - A --check run detects any drift in generated bytes
+        implementation_steps:
+          - Implement unpack_catalog with explicit header validation before reading records
+          - Compare unpacked floats against precision.f32 of source values with stated tolerance
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_catalog_pack.py
+  - id: EPIC-2
+    title: 'Portable render layer: projection and magnitude mapping'
+    objective: >-
+      Host-testable float32-only C code turning packed alt/az stars into screen positions for the fixed 90 x 67.5 deg
+      gnomonic view, and mapping magnitude to point size and brightness.
+    implementation_steps:
+      - >-
+        Create src/render/starfield.h and starfield.c outside the frozen src/sky/ set, including only stddef, math,
+        assert, string, and sky.h
+      - >-
+        Implement starfield_project with gnomonic formula using sky_sinf/sky_cosf/sky_sqrtf and math.h atan2f/tanf; cull
+        separation > 90 deg before tangent to avoid unbounded coordinates
+      - >-
+        Implement starfield_apply_view using skytime_normalize_deg for azimuth wrapping and float clamp for altitude
+        [0,90]
+      - Extend test-c to compile src/render/ units and tests/c/render_main.c into a second harness binary
+    user_stories:
+      - id: US-3
+        title: Stars project onto 320x240 through the fixed gnomonic view
+        acceptance_criteria:
+          - Star at look direction (az 180, alt 30) projects to screen centre (160, 120)
+          - Screen spans 90 deg horizontal and 67.5 deg vertical within a stated angular tolerance
+          - Stars > 90 deg from centre or off-screen are reported not drawable
+          - Azimuth wraps through [0,360) via skytime_normalize_deg; look altitude clamped 0..90, not wrapped
+        implementation_steps:
+          - >-
+            Compute star unit vector in N/E/U frame from alt/az, rotate into look-direction frame, then x =
+            tan(theta_x)/tan(fov_x/2) and y likewise in float32
+          - Map [-1,1] normalised coords onto 0..319 and 0..239; return visible flag
+          - Use skytime_normalize_deg for azimuth wrap; explicit clamp for altitude
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test-c
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_render_harness_c.py
+      - id: US-4
+        title: Magnitude maps monotonically to point size and brightness within 1-3 px
+        acceptance_criteria:
+          - starfield_magnitude_scale is non-increasing as vmag increases; size confined to 1..3 px over packed range
+          - Brightness scales monotonically; clamps at both magnitude-range ends
+          - B-V field present in record is never consulted by the mapping in part 1
+        implementation_steps:
+          - >-
+            Linear clamp of vmag against packed min/max into 1..3 px plus a colour brightness scalar; breakpoints as
+            named constants in starfield.c
+          - tests/c/render_main.c asserts monotonicity, bounds, and endpoint clamps
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test-c
+  - id: EPIC-3
+    title: ROM build, DragonFS asset, and gate alignment
+    objective: >-
+      Build a .z64 whose DragonFS image carries stars.bin, from a clean checkout, without polluting host gates with ROM
+      link flags; document targets and format so later steps extend without guessing.
+    implementation_steps:
+      - >-
+        Create rom/Makefile: BUILD_DIR=build, include $(N64_INST)/include/n64.mk, rom.z64 depends on
+        $(BUILD_DIR)/rom.dfs, N64_ROM_TITLE="Star Field"
+      - Stage stars.bin under n64.mk's N64_MKDFS_ROOT default 'filesystem' directory so mkdfs includes it automatically
+      - 'Add root Makefile rom target: runs packer into rom/filesystem/stars.bin, then $(MAKE) -C rom; keep out of test'
+      - >-
+        Update tests/test_make_gate.py (rom target, no ROM flags in host recipes), tests/test_layout.py (rom/ and
+        src/render/ dirs), tests/test_readme.py (EXPECTED_MAKE_TARGETS); document format and commands in README.md
+    user_stories:
+      - id: US-5
+        title: make rom builds .z64 with packed catalog in its filesystem
+        acceptance_criteria:
+          - >-
+            After make clean, make rom completes with no errors; .z64 and .dfs exist under rom/build; no ROM artifact
+            tracked by git
+          - stars.bin is in the DFS image; header record_size matches ROM struct size, record_count > 0
+          - make test passes with no MIPS toolchain; no host recipe contains -ldragon, -ldragonsys, or -Tn64.ld
+          - README.md states make test and make rom, the format layout, and ROM loading on EverDrive 64 / emulator
+        implementation_steps:
+          - Root rom target depends on packer writing filesystem/stars.bin, then delegates to rom/Makefile
+          - Gate tests gain rom in target lists; GATE_TARGETS and test prerequisites stay unchanged
+          - Add README format table, rom target row, and Running the ROM section
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - clean
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - rom
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_make_gate.py
+                - tests/test_layout.py
+                - tests/test_readme.py
+  - id: EPIC-4
+    title: 'Console star field: fixed sky, stick panning, frame time'
+    objective: >-
+      Run the N64P-2 C core once for the fixed instant, draw visible packed stars as magnitude-sized rdpq points at
+      320x240, pan the 90 x 67.5 deg view with the analog stick, show frame time top-left.
+    implementation_steps:
+      - >-
+        rom/main.c: debug_init_usblog, dfs_init(DFS_DEFAULT_LOCATION), dfs_open('stars.bin'), validate header, read into
+        static array; sky_time_build(2026,11,29,3,0,0), sky_precess + sky_altaz_from_equatorial per star into a static
+        visible-star table (alt > 0 only)
+      - >-
+        Frame loop: joypad_poll, joypad_get_inputs, map stick_x/stick_y (JOYPAD_RANGE_N64_STICK_MAX 90) scaled by
+        display_get_delta_time to degrees/frame, accumulate into star_view, call starfield_apply_view
+      - >-
+        Draw (as savedoodle.c): rdpq_attach_clear(display_get(), NULL); rdpq_set_mode_fill(RGBA32(0,0,0,255)) once, then
+        per star rdpq_set_fill_color(grey level from brightness) and rdpq_fill_rectangle sized by
+        starfield_magnitude_scale; skip invisible/off-screen stars; finish with rdpq_detach_show()
+      - >-
+        Frame time: at start rdpq_text_register_font(FONT_ID, rdpq_font_load_builtin(FONT_BUILTIN_DEBUG_MONO)); each
+        frame rdpq_text_printf(NULL, FONT_ID, 8, 12, ...) top-left from display_get_delta_time, before rdpq_detach_show
+    user_stories:
+      - id: US-6
+        title: ROM loads the catalog and draws only stars above the horizon
+        acceptance_criteria:
+          - >-
+            ROM computes sky once at 2026-11-29T03:00:00Z over SKY_OBSERVER_BEACON; sky_time_build never called per
+            frame
+          - Every drawn star has altitude > 0; DFS failure reported on-screen instead of drawing uninitialised data
+          - ROM builds warning-free (-Wall -Werror); only APIs from /opt/libdragon-src/include used
+        implementation_steps:
+          - >-
+            Load via dfs_open/dfs_size/dfs_read; validate magic, version, record_size, record_count against dfs_size
+            before use
+          - Precompute visible subset (alt > 0) once into render table
+        verification:
+          required_commands:
+            - cwd: .
+              env:
+                N64_INST: /opt/libdragon
+              mode: process
+              program: make
+              args:
+                - rom
+      - id: US-7
+        title: Stick pans the fixed view; corner shows frame time
+        acceptance_criteria:
+          - Stick pans azimuth continuously wrapping [0,360) via skytime_normalize_deg; altitude clamped 0..90
+          - Field of view stays 90 x 67.5 deg; no stick input changes zoom
+          - Frame time drawn every frame top-left from display_get_delta_time; targets 60 fps
+        implementation_steps:
+          - >-
+            Scale stick axes as fraction of 90 * degrees-per-frame rate; accumulate into star_view, call
+            starfield_apply_view and starfield_project
+          - Register the built-in debug font before the loop; draw text after the stars, before rdpq_detach_show
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+            - cwd: .
+              env:
+                N64_INST: /opt/libdragon
+              mode: process
+              program: make
+              args:
+                - rom
+  - id: EPIC-5
+    title: Documentation and gate alignment
+    objective: >-
+      Make the new format, targets, and layout discoverable from the repository's gate-coupled documentation so later
+      build-order steps can implement tinting or constellations without guessing.
+    implementation_steps:
+      - >-
+        Document stars.bin byte layout, magnitude cutoff, (vmag,hr) ordering, B-V NaN convention in README.md Format
+        section and packer docstring
+      - Document make rom, EverDrive 64 copy, and emulator loading in README Commands section
+      - >-
+        Add src/render/, rom/ to README layout table; update tests/test_readme.py EXPECTED_MAKE_TARGETS and
+        REQUIRED_PATHS so pinned tables match the Makefile
+    user_stories:
+      - id: US-8
+        title: A clean checkout builds and runs from documented commands
+        acceptance_criteria:
+          - Every Makefile target appears in README.md and vice versa; tests/test_readme.py passes
+          - README states make test and make rom as completion commands; ROM not committed
+          - README records B-V packed but unused in part 1; visual verification awaits ares
+        implementation_steps:
+          - Extend README Commands gate table with rom row and add Running the ROM section
+          - 'Keep README claims verifiable: only state commands and files the Makefile and tests provide'
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_readme.py
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+risks:
+  - >-
+    docs/PLAN.md step 3 says 'checked with ares screenshots' while the ticket states no emulator is installed; visual
+    correctness stays unproven until ares is added.
+  - >-
+    No hardware or emulator: DFS path, rdpq mode, stick polarity, and text font are only proven to compile; a runtime
+    failure would not be caught by any gate in this ticket.
+  - >-
+    docs/PLAN.md names 'batched sized and tinted points' and a field of ~9,000 stars, while this ticket packs only vmag
+    < 6.5 and leaves B-V unused; the tension is unresolved but the ticket's cut governs part 1.
+  - >-
+    The packed format is implementer-chosen; a later ticket assuming a different layout may need a version bump; the
+    header version and record_size fields enable this.
+  - >-
+    stars.bin size is unknown until the packer runs; if it exceeds ROM memory budget the cutoff or record format must
+    change, which is a format-version decision.
+  - >-
+    Gate coupling is brittle: adding rom/ or src/render/ without coordinated updates to tests/test_readme.py,
+    test_layout.py, and test_make_gate.py will fail the suite.
+  - >-
+    Gnomonic projection near 90 deg separation approaches tan singularity; the separation cull must precede the tangent
+    to avoid huge coordinates at the view edge.
+approval:
+  approved_by: user
+  approved_at: '2026-12-01T15:47:40.800Z'

@@ -3,6 +3,8 @@
 The Makefile has a frozen set of gate targets -- ``lint``, ``vectors``,
 ``vectors-check``, ``test``, ``test-c``, ``cross``, ``clean`` -- because the
 console (C) side of the build only appends a ``test-c`` target to ``test``.
+The console build target ``rom`` is a target of this Makefile as well, but it stays
+outside that set on purpose: it needs the MIPS toolchain, and no gate waits for it.
 These tests pin:
 
 * the targets exist and are ``.PHONY``;
@@ -14,6 +16,13 @@ These tests pin:
   by name when a compiler path is absent, each recipe carries exactly one -O
   flag (-O2) with no -ffast-math or -Ofast, and the cross link line uses -lm
   and --no-undefined without any ROM link input;
+* ``test-c`` builds and runs both host harnesses -- the ``src/sky/`` vector harness and
+  the ``src/render/starfield.c`` render harness -- and passes only when both exit 0;
+* the console build target ``rom`` exists and is ``.PHONY``, and it is not a prerequisite
+  of ``test``: the host gates never reach the MIPS toolchain through it, and no host
+  recipe (``lint``, ``vectors``, ``vectors-check``, ``test``, ``test-c``, ``cross``,
+  ``clean``) names a ROM link input -- those live in n64.mk, which only rom/Makefile
+  includes;
 * no recipe reaches the network;
 * ``make clean`` deletes caches and build output but leaves ``tests/vectors``
   and its committed contents alone.
@@ -34,6 +43,15 @@ GEN_VAR = "VECTOR_GENERATOR"
 C_GATE_TARGETS = ("test-c", "cross")
 GATE_TARGETS = ("lint", "vectors", "vectors-check", "test", *C_GATE_TARGETS, "clean")
 
+# The console build target: it is a Makefile target, it is .PHONY, and it is not part of
+# the gate chain -- `test` never depends on it, so the host gates stay runnable with no
+# MIPS toolchain.  It is listed apart from GATE_TARGETS for exactly that reason.
+ROM_TARGETS = ("rom",)
+
+# Every recipe `make test` reaches, plus clean: the host side of the build.  None of
+# them may name a ROM link input; those belong to n64.mk, which only rom/ includes.
+HOST_RECIPE_TARGETS = ("lint", "vectors", "vectors-check", "test", *C_GATE_TARGETS, "clean")
+
 # Flags the C gates must not compile with: -ffast-math and -Ofast move digits the
 # committed vector bands cannot absorb.  Only one optimization level is allowed
 # per recipe line, and it is the -O2 the library is built with.
@@ -43,6 +61,11 @@ REQUIRED_OPTIMIZATION = "-O2"
 
 # The cross gate links a plain ELF with the compiler driver: no ROM link input.
 ROM_LINK_TOKENS = ("-ldragon", "-ldragonsys", "-Tn64.ld")
+
+# The two host harnesses `make test-c` links and runs, in the order it runs them, and
+# the one line each of them prints when every check it makes holds.
+HOST_HARNESSES = ("sky_harness", "render_harness")
+HARNESS_PASS = "result PASS"
 
 # Commands that would make a gate depend on the network or on installing things.
 NETWORK_TOKENS = (
@@ -129,7 +152,7 @@ def _run_make(*args):
     )
 
 
-@pytest.mark.parametrize("target", GATE_TARGETS)
+@pytest.mark.parametrize("target", GATE_TARGETS + ROM_TARGETS)
 def test_gate_target_is_declared_and_phony(target):
     declared = _declared_targets()
     assert target in declared, f"the Makefile has no {target} target: {sorted(declared)}"
@@ -147,7 +170,7 @@ def test_test_target_depends_on_lint_then_vectors_check():
 
 def test_phony_list_covers_the_frozen_gate_names():
     phony = _phony_targets()
-    for target in GATE_TARGETS:
+    for target in GATE_TARGETS + ROM_TARGETS:
         assert target in phony, sorted(phony)
 
 
@@ -197,6 +220,36 @@ def test_console_gate_targets_extend_the_gate_names_without_entering_test(target
     assert target in declared, f"the Makefile has no {target} target: {sorted(declared)}"
     assert target in _phony_targets(), sorted(_phony_targets())
     assert target not in declared["test"], declared["test"]
+
+
+@pytest.mark.parametrize("target", ROM_TARGETS)
+def test_rom_target_is_declared_phony_and_never_a_prerequisite_of_test(target):
+    """The console build target exists, but `test` must not reach it."""
+    declared = _declared_targets()
+    assert target in declared, f"the Makefile has no {target} target: {sorted(declared)}"
+    assert target in _phony_targets(), sorted(_phony_targets())
+    assert target not in declared["test"], declared["test"]
+
+
+@pytest.mark.parametrize("target", ROM_TARGETS)
+def test_no_gate_target_depends_on_the_rom_build_target(target):
+    """Nothing in the gate chain names rom, so the gates run without a MIPS toolchain."""
+    declared = _declared_targets()
+    for name in GATE_TARGETS:
+        assert target not in declared[name], f"{name} depends on {target}: {declared[name]}"
+
+
+@pytest.mark.parametrize("target", HOST_RECIPE_TARGETS)
+def test_no_host_recipe_names_rom_link_inputs(target):
+    """Host recipes stay plain host commands: -ldragon, -ldragonsys and -Tn64.ld do not
+    appear in them, because the ROM link belongs to n64.mk inside rom/Makefile."""
+    own_recipe = "\n".join(_recipes().get(target, []))
+    offenders = [token for token in ROM_LINK_TOKENS if token in own_recipe]
+    assert not offenders, f"the make {target} recipe names {offenders}:\n{own_recipe}"
+    output = _dry_run(target)
+    lines = [_unquoted(line) for line in output.splitlines()]
+    reached = [token for token in ROM_LINK_TOKENS for line in lines if token in line]
+    assert not reached, f"make {target} reaches ROM link inputs via {reached}:\n{output}"
 
 
 @pytest.mark.parametrize(
@@ -250,6 +303,47 @@ def test_cross_link_line_uses_the_driver_with_the_math_library_and_no_rom_inputs
     assert "--no-undefined" in link, f"the cross link tolerates undefined symbols: {link}"
     offenders = [token for token in ROM_LINK_TOKENS if token in link]
     assert not offenders, f"ROM link inputs in the cross link line: {offenders}\n{link}"
+
+
+@pytest.mark.parametrize("target", C_GATE_TARGETS)
+def test_no_c_gate_recipe_links_against_rom_inputs(target):
+    """Every host recipe stays a plain host link: -lm only, never the ROM link inputs."""
+    output = _dry_run(target)
+    lines = [_unquoted(line) for line in output.splitlines()]
+    offenders = [token for token in ROM_LINK_TOKENS for line in lines if token in line]
+    assert not offenders, f"make {target} links against ROM inputs via {offenders}:\n{output}"
+
+
+def test_test_c_builds_and_runs_both_host_harnesses():
+    """``make test-c`` links and runs the sky vector harness and then the render harness.
+
+    Each harness prints exactly one ``result PASS`` line and exits nonzero on any failed
+    check, and the recipe runs under ``set -e``, so a passing ``make test-c`` with two
+    ``result PASS`` lines in its output means both harnesses were built, both ran, and
+    both exited 0.
+    """
+    proc = _run_make("test-c")
+    output = f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert proc.returncode == 0, f"make test-c failed: {output}"
+
+    marks = {}
+    for harness in HOST_HARNESSES:
+        built = ROOT / "build" / "c" / harness
+        assert built.is_file(), f"make test-c never built {built}: {output}"
+        link = output.find(f"-o build/c/{harness} ")
+        run = output.find(f"test-c: build/c/{harness}\n")
+        assert link >= 0, f"make test-c never links build/c/{harness}: {output}"
+        assert run >= 0, f"make test-c never runs build/c/{harness}: {output}"
+        assert link < run, f"make test-c runs build/c/{harness} before linking it: {output}"
+        marks[harness] = (link, run)
+
+    sky_run = marks["sky_harness"][1]
+    render_link = marks["render_harness"][0]
+    assert sky_run < render_link, f"make test-c builds the render harness first:\n{output}"
+    passes = proc.stdout.count(HARNESS_PASS)
+    assert passes == len(HOST_HARNESSES), (
+        f"make test-c printed {passes} {HARNESS_PASS!r} lines, one per harness expected:\n{output}"
+    )
 
 
 def test_vector_targets_drive_the_generator_and_only_one_checks():
