@@ -13,7 +13,12 @@ Read `docs/PLAN.md` first: it is the plan, feature list and build order.
 - **Python:** `python3` 3.11 with `skyfield` 1.49, `numpy`, `pytest` and `ruff` installed system-wide. If a project venv is
   wanted, create it with `python3 -m venv --system-site-packages .venv` so those stay available offline.
 - **Host C compiler:** `gcc` / `make` for host-side unit tests of portable C code.
-- No emulator is installed yet; ROM work is checked by "it builds" until ares is added.
+- **ares emulator:** `/opt/ares/bin/ares` (on `PATH`), together with `Xvfb`, ImageMagick
+  (`import`/`compare`/`convert`) and `xwininfo`. `make smoke` builds the ROM and boots it in
+  ares under `Xvfb` headlessly, checks `build/smoke.png` with `tools/check_screenshot.py`, and
+  is the gate every ticket that touches the ROM must pass; it is deliberately not part of `make test`.
+  ares' N64 screen needs a Vulkan driver, so a run that logs `Vulkan init failed` is an
+  environment gap and exits 2 rather than blaming the ROM.
 
 ## Data (committed in `data/`, no network needed)
 
