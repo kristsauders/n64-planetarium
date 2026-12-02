@@ -157,11 +157,70 @@ echo "gate: $(VECTOR_GENERATOR) does not exist, so $(VECTOR_DIR) cannot be check
 echo "gate: the vector gates fail rather than passing without vectors to check." >&2; \
 exit 2; fi
 
+# The emulator smoke gate: build the ROM the way `rom` does, boot it in ares under
+# Xvfb with no audio, capture the emulated picture out of the ares window, scale it
+# back to the 320x240 the ROM renders and hand it to tools/check_screenshot.py.  It
+# is deliberately not a prerequisite of `test` and not a member of the host gate
+# chain: it needs ares, Xvfb, ImageMagick and xwininfo, which the host gates never
+# do.  Everything it writes stays under $(SMOKE_BUILD_DIR), which clean removes.
+#
+# The named constants are the tuning knobs the PRD (docs/specs/N64P-4-prd.yaml)
+# freezes: the ROM the smoke runs, the captured-and-cropped picture the checker
+# reads, and the three time bounds (window poll, fixed settle, hard wall-clock
+# ceiling).  SMOKE_DISPLAY is the Xvfb display the whole run uses.
+SMOKE_BUILD_DIR := build
+SMOKE_ROM := rom/rom.z64
+SMOKE_IMAGE := $(SMOKE_BUILD_DIR)/smoke.png
+SMOKE_ARES_LOG := $(SMOKE_BUILD_DIR)/ares_stdout.log
+SMOKE_CAPTURE := $(SMOKE_BUILD_DIR)/smoke_capture.png
+SMOKE_CROP := $(SMOKE_BUILD_DIR)/smoke_crop.png
+SMOKE_XVFB_LOG := $(SMOKE_BUILD_DIR)/xvfb_stdout.log
+SMOKE_WAIT_SECONDS := 20
+SMOKE_WINDOW_TIMEOUT_SECONDS := 30
+SMOKE_TIMEOUT_SECONDS := 90
+SMOKE_DISPLAY := :99
+SMOKE_TOOLS := ares Xvfb import convert xwininfo timeout
+
+# Shared guard for the smoke gate: every tool the recipe shells out to is probed with
+# command -v (the same voice CC_PROBE and RUFF_PROBE use), so a launcher that is
+# absent is named by its command name and the gate fails before Xvfb or ares start.
+# The list is exactly what the recipe runs: `import` grabs the screen, `convert` crops
+# and scales the grab (and is the checker's own fallback decode route), `timeout` bounds
+# each of those steps, `xwininfo` finds the render surface, `ares` and `Xvfb` are the
+# emulator and its display.  `compare` is not run here, so it is not required either.
+SMOKE_PROBE := missing=""; \
+for tool in $(SMOKE_TOOLS); do \
+command -v "$$tool" >/dev/null 2>&1 || missing="$$missing $$tool"; \
+done; \
+if [ -n "$$missing" ]; then \
+echo "gate: make smoke needs$${missing}, and command -v cannot find it on PATH." >&2; \
+echo "gate: install ares, Xvfb, ImageMagick (import and convert), coreutils timeout," >&2; \
+echo "gate: or make the launcher visible on PATH: make smoke PATH=/path/to/tools:$$PATH." >&2; \
+echo "gate: this gate fails rather than starting a partial smoke run." >&2; \
+exit 2; fi
+
+# The second smoke guard reads the emulator's own words.  ares presents the N64 picture
+# through paraLLEl-RDP, which needs a Vulkan driver; when it cannot get one it logs one of
+# these lines and then shows a black canvas whatever the ROM draws (observed with ares
+# 0aafd85 and no libvulkan.so.1 on PATH: "Vulkan init failed: No RDP rendering support",
+# and the known-good examples/rdpqdemo ROM captured just as black).  Naming that here keeps
+# an environment gap from being reported as a ROM that draws nothing, and exits 2, the code
+# the checker also uses for an unusable environment.
+SMOKE_RDP_FAILURE_PATTERN := No RDP rendering support|Vulkan init failed|Failed to create Vulkan instance|Found no Vulkan GPU
+SMOKE_RDP_GUARD := rdp_failure="$$(grep -E -m1 '$(SMOKE_RDP_FAILURE_PATTERN)' $(SMOKE_ARES_LOG) 2>/dev/null || true)"; \
+if [ -n "$$rdp_failure" ]; then \
+echo "gate: smoke: ares reported no RDP renderer, so the emulated picture is black whatever the ROM draws." >&2; \
+echo "gate: smoke: $(SMOKE_ARES_LOG) says: $$rdp_failure" >&2; \
+echo "gate: smoke: ares' N64 core renders through paraLLEl-RDP and needs a Vulkan driver" >&2; \
+echo "gate: smoke: (libvulkan.so.1 plus a Vulkan device, e.g. Mesa lavapipe); install one," >&2; \
+echo "gate: smoke: or run make smoke where ares can create a Vulkan device." >&2; \
+exit 2; fi
+
 # `test` must run lint, then the vector check, then pytest, in that order, even
 # under `make -j`; .NOTPARALLEL keeps every recipe in this file serialized.
 .NOTPARALLEL:
 
-.PHONY: lint lint-python typecheck vectors vectors-check test test-c cross rom clean
+.PHONY: lint lint-python typecheck vectors vectors-check test test-c cross rom smoke clean
 
 lint: lint-python
 
@@ -399,6 +458,86 @@ rom:
 	$(PYTHON) tools/pack_catalog.py --out-dir rom/filesystem; \
 	echo "rom: $(MAKE) -C rom"; \
 	$(MAKE) -C rom
+
+# The emulator smoke gate.  It reaches the console build exactly the way `rom` does
+# -- stage the packed catalog, then $(MAKE) -C rom -- and adds the capture pipeline
+# on top.  It is not a prerequisite of `test` and names no ROM link input; the only
+# thing it adds beyond `rom` is ares under Xvfb and the ImageMagick/xwininfo capture.
+#
+# The whole pipeline runs in one shell so a single trap can kill ares and Xvfb on
+# every exit path (build failure, window-not-found, timeout, checker failure): the
+# EXIT trap reaps both PIDs, and the INT and TERM traps reap them and then exit with
+# 130 and 143, so a signalled run never resumes the recipe and capture a dead emulator.
+#
+# $(SMOKE_TIMEOUT_SECONDS) is a real ceiling, not a checkpoint check: `remaining`
+# recomputes the time left after every phase, exits 2 once it is spent, and the four
+# steps that can block (import, the two converts, the checker) each run under
+# `timeout -k 5 <seconds left>` so no single one of them can hang the gate.
+#
+# The ares window is located by its title (ares names it after the ROM file basename,
+# "rom" for rom/rom.z64), and the crop is derived at runtime from xwininfo: the
+# render surface is the largest unnamed child of that window, so the menu and status
+# bars (named chrome, and the 10x10 class-ares helper) are excluded without any
+# hardcoded pixel offset or a fixed scale assumption.  The cropped rectangle is then
+# point-resized to the 320x240 the checker expects.
+smoke:
+	@set -e; \
+	$(SMOKE_PROBE); \
+	mkdir -p $(SMOKE_BUILD_DIR); \
+	ares_pid=""; xvfb_pid=""; \
+	cleanup() { \
+	if [ -n "$$ares_pid" ]; then kill "$$ares_pid" 2>/dev/null || true; fi; \
+	if [ -n "$$xvfb_pid" ]; then kill "$$xvfb_pid" 2>/dev/null || true; fi; \
+	}; \
+	trap cleanup EXIT; \
+	trap 'cleanup; exit 130' INT; \
+	trap 'cleanup; exit 143' TERM; \
+	start=$$(date +%s); \
+	echo "smoke: staging the catalog and building the ROM the way rom: does"; \
+	mkdir -p rom/filesystem; \
+	$(PYTHON) tools/pack_catalog.py --out-dir rom/filesystem; \
+	$(MAKE) -C rom; \
+	echo "smoke: Xvfb $(SMOKE_DISPLAY) -screen 0 1280x960x24"; \
+	Xvfb $(SMOKE_DISPLAY) -screen 0 1280x960x24 > $(SMOKE_XVFB_LOG) 2>&1 & \
+	xvfb_pid=$$!; \
+	ready=0; i=0; \
+	while [ $$i -lt $(SMOKE_WINDOW_TIMEOUT_SECONDS) ]; do \
+	if DISPLAY=$(SMOKE_DISPLAY) xwininfo -root >/dev/null 2>&1; then ready=1; break; fi; \
+	sleep 1; i=$$((i+1)); \
+	done; \
+	if [ $$ready -ne 1 ]; then echo "gate: smoke: Xvfb $(SMOKE_DISPLAY) never became ready within $(SMOKE_WINDOW_TIMEOUT_SECONDS) s." >&2; exit 2; fi; \
+	echo "smoke: DISPLAY=$(SMOKE_DISPLAY) ares --setting Audio/Driver=None $(SMOKE_ROM) (stdout -> $(SMOKE_ARES_LOG))"; \
+	DISPLAY=$(SMOKE_DISPLAY) ares --setting Audio/Driver=None $(SMOKE_ROM) > $(SMOKE_ARES_LOG) 2>&1 & \
+	ares_pid=$$!; \
+	rom_win=""; i=0; \
+	while [ $$i -lt $(SMOKE_WINDOW_TIMEOUT_SECONDS) ]; do \
+	rom_win=$$(DISPLAY=$(SMOKE_DISPLAY) xwininfo -root -tree 2>/dev/null | sed -n 's/^[[:space:]]*\(0x[0-9a-fA-F]*\) "rom":.*/\1/p' | head -n 1); \
+	if [ -n "$$rom_win" ]; then break; fi; \
+	sleep 1; i=$$((i+1)); \
+	done; \
+	if [ -z "$$rom_win" ]; then echo "gate: smoke: the ares window \"rom\" was not found within $(SMOKE_WINDOW_TIMEOUT_SECONDS) s." >&2; exit 2; fi; \
+	$(SMOKE_RDP_GUARD); \
+	remaining() { left=$$(( $(SMOKE_TIMEOUT_SECONDS) - ($$(date +%s) - start) )); if [ $$left -le 0 ]; then echo "gate: smoke: the run passed its $(SMOKE_TIMEOUT_SECONDS) s wall-clock ceiling before $$1." >&2; exit 2; fi; }; \
+	remaining the settle wait; \
+	crop=$$(DISPLAY=$(SMOKE_DISPLAY) xwininfo -id $$rom_win -children 2>/dev/null | awk '{ if (match($$0, /has no name/)==0) next; if (match($$0, /[0-9]+x[0-9]+[+-][0-9]+[+-][0-9]+/)==0) next; geo=substr($$0, RSTART, RLENGTH); split(geo, g, /[x+-]/); area=(g[1]+0)*(g[2]+0); if (area <= best) next; abs=$$NF; if (match(abs, /^[+-][0-9]+/)==0) next; ax=substr(abs, RSTART, RLENGTH); tail=substr(abs, RSTART+RLENGTH); if (match(tail, /^[+-][0-9]+/)==0) next; ay=substr(tail, RSTART, RLENGTH); best=area; crop=g[1] "x" g[2] ax ay } END { print crop }'); \
+	if [ -z "$$crop" ]; then echo "gate: smoke: xwininfo reported no render-surface geometry for $$rom_win." >&2; exit 2; fi; \
+	sleep $(SMOKE_WAIT_SECONDS); \
+	echo "smoke: import -window root -> $(SMOKE_CAPTURE); crop $$crop -> $(SMOKE_IMAGE)"; \
+	remaining capture; \
+	echo "smoke: the remaining steps are each bounded by timeout -k 5 $$left s"; \
+	rc=0; DISPLAY=$(SMOKE_DISPLAY) timeout -k 5 $$left import -window root $(SMOKE_CAPTURE) || rc=$$?; \
+	if [ $$rc -ne 0 ]; then echo "gate: smoke: the screen capture failed with exit $$rc (bounded to $$left s)." >&2; exit 2; fi; \
+	remaining crop; \
+	rc=0; timeout -k 5 $$left convert $(SMOKE_CAPTURE) -crop $$crop +repage $(SMOKE_CROP) || rc=$$?; \
+	if [ $$rc -ne 0 ]; then echo "gate: smoke: cropping the capture failed with exit $$rc (bounded to $$left s)." >&2; exit 2; fi; \
+	remaining resize; \
+	rc=0; timeout -k 5 $$left convert $(SMOKE_CROP) -filter point -resize 320x240! $(SMOKE_IMAGE) || rc=$$?; \
+	if [ $$rc -ne 0 ]; then echo "gate: smoke: scaling the crop to 320x240 failed with exit $$rc (bounded to $$left s)." >&2; exit 2; fi; \
+	remaining the screenshot checker; \
+	rc=0; timeout -k 5 $$left $(PYTHON) tools/check_screenshot.py --image $(SMOKE_IMAGE) || rc=$$?; \
+	if [ $$rc -eq 124 ] || [ $$rc -eq 137 ]; then echo "gate: smoke: the screenshot checker was killed by its $$left s bound." >&2; rc=2; fi; \
+	cleanup; \
+	exit $$rc
 
 clean:
 	rm -rf build .pytest_cache .ruff_cache

@@ -23,6 +23,11 @@ These tests pin:
   recipe (``lint``, ``vectors``, ``vectors-check``, ``test``, ``test-c``, ``cross``,
   ``clean``) names a ROM link input -- those live in n64.mk, which only rom/Makefile
   includes;
+* the emulator gate ``smoke`` (its own ``SMOKE_TARGETS`` list, kept apart from both
+  ``GATE_TARGETS`` and ``HOST_RECIPE_TARGETS``) is declared and ``.PHONY``, is no
+  prerequisite of ``test`` or of any gate target, and reaches the console build only
+  through ``$(MAKE) -C rom``; its own recipe names no ROM link input and no network
+  command -- the emulator tools it needs are probed on PATH, not fetched;
 * no recipe reaches the network;
 * ``make clean`` deletes caches and build output but leaves ``tests/vectors``
   and its committed contents alone.
@@ -51,6 +56,22 @@ ROM_TARGETS = ("rom",)
 # Every recipe `make test` reaches, plus clean: the host side of the build.  None of
 # them may name a ROM link input; those belong to n64.mk, which only rom/ includes.
 HOST_RECIPE_TARGETS = ("lint", "vectors", "vectors-check", "test", *C_GATE_TARGETS, "clean")
+
+# The emulator gate, listed apart from both sets above on purpose.  It is not part of the
+# gate chain -- `make test` passes with no emulator and no ROM -- and it is not a host
+# recipe either: it reaches the MIPS toolchain through `$(MAKE) -C rom` and then boots
+# the ROM in ares.  That is also why it is deliberately not run through
+# test_no_host_recipe_names_rom_link_inputs: a `make -n smoke` dry run recurses into
+# rom/Makefile, where n64.mk legitimately prints the ROM link inputs, so only its *own*
+# recipe can be judged against them.  The same holds for the network check: the tools
+# smoke shells out to (ares, Xvfb, import, xwininfo) are installed emulator and imaging
+# programs it probes with `command -v`, so the recipe is checked for fetch/install tokens
+# rather than the dry run, which is n64.mk's output as much as smoke's.
+SMOKE_TARGETS = ("smoke",)
+
+# What only the ROM link in n64.mk may name: a recipe that reached the console build any
+# other way than `$(MAKE) -C rom` would carry the MIPS toolchain into the host gates.
+CONSOLE_BUILD_TOKENS = ("n64.mk", "mips64-elf", "n64tool", "mksprite", "n64sym", "N64_INST")
 
 # Flags the C gates must not compile with: -ffast-math and -Ofast move digits the
 # committed vector bands cannot absorb.  Only one optimization level is allowed
@@ -252,6 +273,79 @@ def test_no_host_recipe_names_rom_link_inputs(target):
     assert not reached, f"make {target} reaches ROM link inputs via {reached}:\n{output}"
 
 
+@pytest.mark.parametrize("target", SMOKE_TARGETS)
+def test_smoke_target_is_declared_and_phony(target):
+    declared = _declared_targets()
+    assert target in declared, f"the Makefile has no {target} target: {sorted(declared)}"
+    assert target in _phony_targets(), f"{target} is not .PHONY: {sorted(_phony_targets())}"
+
+
+@pytest.mark.parametrize("target", SMOKE_TARGETS)
+def test_smoke_is_not_a_prerequisite_of_test(target):
+    """`make test` stays runnable with no emulator and no ROM, exactly as with `rom`."""
+    declared = _declared_targets()
+    assert target not in declared["test"], declared["test"]
+
+
+@pytest.mark.parametrize("target", SMOKE_TARGETS)
+def test_no_gate_target_depends_on_the_smoke_gate(target):
+    declared = _declared_targets()
+    for name in GATE_TARGETS:
+        assert target not in declared[name], f"{name} depends on {target}: {declared[name]}"
+
+
+@pytest.mark.parametrize("target", SMOKE_TARGETS)
+def test_smoke_keeps_its_own_list_apart_from_the_gate_and_host_recipe_lists(target):
+    """Folding smoke into GATE_TARGETS or HOST_RECIPE_TARGETS would make `make test`
+    need ares, Xvfb and a ROM build, which the host gates must never need."""
+    assert target not in GATE_TARGETS, (target, GATE_TARGETS)
+    assert target not in HOST_RECIPE_TARGETS, (target, HOST_RECIPE_TARGETS)
+    assert target not in ROM_TARGETS, (
+        "smoke is the emulator gate, not the console build target itself",
+        ROM_TARGETS,
+    )
+
+
+@pytest.mark.parametrize("target", SMOKE_TARGETS)
+def test_smoke_reaches_the_console_build_only_through_the_rom_submake(target):
+    """smoke builds the ROM the way `rom` does -- one `$(MAKE) -C rom` -- and its own
+    recipe stays free of the MIPS toolchain and of the ROM link inputs n64.mk owns."""
+    own = "\n".join(_recipes().get(target, []))
+    assert own, f"make {target} has no recipe"
+    assert "$(MAKE) -C rom" in own, f"make {target} never builds the ROM via $(MAKE) -C rom:\n{own}"
+    link_offenders = [token for token in ROM_LINK_TOKENS if token in own]
+    assert not link_offenders, (
+        f"the make {target} recipe names ROM link inputs {link_offenders}:\n{own}"
+    )
+    build_offenders = [token for token in CONSOLE_BUILD_TOKENS if token in own]
+    assert not build_offenders, (
+        f"the make {target} recipe reaches the console build directly via {build_offenders}:\n{own}"
+    )
+
+
+def _network_pattern(token: str) -> str:
+    """A bare command name is matched as a word, so `capture` is not `apt`."""
+    if re.fullmatch(r"[A-Za-z]+", token):
+        return rf"\b{re.escape(token)}\b"
+    return re.escape(token)
+
+
+@pytest.mark.parametrize("target", SMOKE_TARGETS)
+def test_smoke_recipe_reaches_no_network_and_probes_the_tools_it_needs(target):
+    """The emulator side is present-or-named, never fetched: the recipe runs the
+    $(SMOKE_PROBE) guard, and no fetch or package-manager token appears in it."""
+    own = "\n".join(_recipes().get(target, []))
+    assert own, f"make {target} has no recipe"
+    offenders = [
+        token
+        for token in NETWORK_TOKENS
+        for line in own.splitlines()
+        if re.search(_network_pattern(token), line)
+    ]
+    assert not offenders, f"make {target} would touch the network via {offenders}:\n{own}"
+    assert "$(SMOKE_PROBE)" in own, f"make {target} never probes its emulator tools:\n{own}"
+
+
 @pytest.mark.parametrize(
     "target,guard",
     (("test-c", "CC_PROBE"), ("cross", "CROSS_PROBE")),
@@ -379,7 +473,12 @@ def test_no_gate_reaches_the_network(target):
     _require_make()
     # The dry run covers the target and everything it depends on.
     lines = [_unquoted(line) for line in _dry_run(target).splitlines()]
-    offenders = [token for token in NETWORK_TOKENS for line in lines if token in line]
+    offenders = [
+        token
+        for token in NETWORK_TOKENS
+        for line in lines
+        if re.search(_network_pattern(token), line)
+    ]
     assert not offenders, f"make {target} would touch the network via {offenders}"
 
 

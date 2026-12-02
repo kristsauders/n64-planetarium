@@ -24,8 +24,13 @@ catalog data:
   those stars projects into the opening view, on the 320x240 screen, with a point size
   in the [1, 3] px band and a packed magnitude below the 6.5 cutoff;
 * the drawn stars' magnitudes sit inside the packed catalog's magnitude range, and at
-  least one drawn star lands near the view centre -- together these say the projection
-  ran over real packed records, not fabricated positions.
+   least one drawn star lands near the view centre -- together these say the projection
+   ran over real packed records, not fabricated positions;
+* the harness prints one `pipeline star <x>,<y>,<size>` line per drawn star, as many
+   lines as its own `drawn` count, and those lines reproduce the aggregate x/y/size
+   bounds it reports -- the per-star list is what the known-good screenshot fixture of
+   tests/test_screenshot_checker.py is built from and what MIN_LIT_PIXELS is calibrated
+   against.
 
 Run with `python3 -m pytest -q tests/test_catalog_render_pipeline.py` or as part of
 `make test`.  Only the host C compiler, the committed catalog and the src/ units are
@@ -90,9 +95,20 @@ PIPELINE_RE = re.compile(r"^pipeline (?P<key>[a-z_]+) (?P<value>\S+)$", re.MULTI
 CHECK_RE = re.compile(r"^pipeline check (?P<state>PASS|FAIL) (?P<detail>.*)$")
 RESULT_RE = re.compile(r"^result (?P<result>PASS|FAIL)$", re.MULTILINE)
 FAILURES_RE = re.compile(r"^pipeline failures (?P<failures>\d+)$", re.MULTILINE)
+# Counts every line the harness started as a per-star line, well-formed or not, so
+# STAR_RE cannot quietly drop a malformed one and still report the right count.
+STAR_LINE_RE = re.compile(r"^pipeline star ", re.MULTILINE)
+# The per-star line the harness prints once for every star it drew: `pipeline star
+# <x>,<y>,<size>` with all three printed `%.6f` and comma-joined, so the line still
+# matches PIPELINE_RE's single-token value while carrying the fixture's position and
+# point size.  Requiring the six printed decimals keeps a malformed line from parsing.
+STAR_RE = re.compile(
+    r"^pipeline star (?P<x>-?\d+\.\d{6}),(?P<y>-?\d+\.\d{6}),(?P<size>\d+\.\d{6})$",
+    re.MULTILINE,
+)
 
 INT_KEYS = {"version", "record_size", "record_count", "packed", "visible", "drawn",
-            "near_centre"}
+            "star_lines", "near_centre"}
 
 
 def _compiler() -> str:
@@ -144,6 +160,8 @@ def _values(stdout: str) -> dict[str, object]:
     for match in PIPELINE_RE.finditer(stdout):
         key = match["key"]
         raw = match["value"]
+        if key == "star":
+            continue
         if key in INT_KEYS:
             values[key] = int(raw)
         elif key == "magic":
@@ -151,6 +169,11 @@ def _values(stdout: str) -> dict[str, object]:
         else:
             values[key] = float(raw)
     return values
+
+
+def _stars(stdout: str) -> list[tuple[float, float, float]]:
+    """The per-star lines as (x, y, size) triples, in the order the harness drew them."""
+    return [(float(m["x"]), float(m["y"]), float(m["size"])) for m in STAR_RE.finditer(stdout)]
 
 
 def _checks(stdout: str) -> list[dict[str, str]]:
@@ -173,7 +196,8 @@ def pipeline(tmp_path_factory: pytest.TempPathFactory) -> dict[str, object]:
     run = _run(executable, stage / "stars.bin")
     assert run.returncode == 0, f"the pipeline harness failed:\n{run.stdout}\n{run.stderr}"
     assert not run.stderr.strip(), f"the pipeline harness writes stderr:\n{run.stderr}"
-    return {"stdout": run.stdout, "values": _values(run.stdout), "packed": packed}
+    return {"stdout": run.stdout, "values": _values(run.stdout), "stars": _stars(run.stdout),
+            "packed": packed}
 
 
 def test_pipeline_harness_compiles_and_runs(tmp_path: Path) -> None:
@@ -188,6 +212,10 @@ def test_pipeline_harness_compiles_and_runs(tmp_path: Path) -> None:
     assert RESULT_RE.search(run.stdout) is not None, run.stdout
     assert not FAILURES_RE.search(run.stdout), run.stdout
     assert not [c for c in _checks(run.stdout) if c["state"] == "FAIL"], run.stdout
+    values = _values(run.stdout)
+    assert len(_stars(run.stdout)) == int(values["drawn"]) == int(values["star_lines"]), (
+        run.stdout
+    )
 
 
 def _code_only(text: str) -> str:
@@ -216,6 +244,10 @@ def test_pipeline_harness_is_a_host_mirror_of_the_rom_pipeline() -> None:
         assert re.search(rf"\b{number}\b", text), f"the harness omits the instant {number}"
     assert re.search(r"\.azimuth_degrees = 180\.0f", text), "the harness view azimuth is not 180"
     assert re.search(r"\.altitude_degrees = 30\.0f", text), "the harness view altitude is not 30"
+    assert 'report("star", "%.6f,%.6f,%.6f"' in text, (
+        "the harness prints no per-star `pipeline star <x>,<y>,<size>` line, so STAR_RE and "
+        "the harness's own per-star format have drifted apart"
+    )
 
 
 def test_pipeline_reads_the_packer_bytes(pipeline: dict[str, object]) -> None:
@@ -299,3 +331,44 @@ def test_pipeline_stars_fill_the_view_centre(pipeline: dict[str, object]) -> Non
         f"the closest drawn star is {centre_min_dist} px from the centre, outside the "
         f"{CENTRE_WINDOW_PX} px window the harness counts"
     )
+
+
+def test_pipeline_reports_one_line_per_drawn_star(pipeline: dict[str, object]) -> None:
+    """The per-star output is the fixture source, so it is the drawn set exactly: one
+    well-formed `pipeline star <x>,<y>,<size>` line for each star the harness counted as
+    drawn, each of them on the screen and inside the point-size band, and their bounds
+    are the aggregate bounds the harness reported.
+
+    A count that differs from `drawn` would hand the screenshot fixture a star list that
+    is not the pipeline's, and a per-star bound that disagrees with x_min/x_max, y_min/
+    y_max or size_min/size_max would mean the lines and the aggregates came from
+    different stars.
+    """
+    stdout = pipeline["stdout"]
+    values = pipeline["values"]
+    stars = pipeline["stars"]
+    drawn = int(values["drawn"])
+    star_lines = int(values["star_lines"])
+
+    assert drawn > 0, "no star was drawn, so no per-star line was printed"
+    assert len(stars) == drawn, f"{len(stars)} pipeline star lines for {drawn} drawn stars"
+    assert star_lines == drawn, f"the harness reported {star_lines} star lines for {drawn} drawn"
+    assert len(STAR_LINE_RE.findall(stdout)) == len(stars), (
+        "a `pipeline star` line did not parse as <x>,<y>,<size>: "
+        f"{len(STAR_LINE_RE.findall(stdout))} lines, {len(stars)} parsed"
+    )
+
+    xs = [star[0] for star in stars]
+    ys = [star[1] for star in stars]
+    sizes = [star[2] for star in stars]
+
+    assert -TOL_PRINT <= min(xs) <= max(xs) <= SCREEN_MAX_X + TOL_PRINT, (min(xs), max(xs))
+    assert -TOL_PRINT <= min(ys) <= max(ys) <= SCREEN_MAX_Y + TOL_PRINT, (min(ys), max(ys))
+    assert SIZE_MIN_PX - TOL_PRINT <= min(sizes) <= max(sizes) <= SIZE_MAX_PX + TOL_PRINT, (
+        min(sizes),
+        max(sizes),
+    )
+    for name, group in (("x", xs), ("y", ys), ("size", sizes)):
+        bound = float(values[f"{name}_min"]), float(values[f"{name}_max"])
+        assert abs(min(group) - bound[0]) <= TOL_PRINT, (name, min(group), bound)
+        assert abs(max(group) - bound[1]) <= TOL_PRINT, (name, max(group), bound)
