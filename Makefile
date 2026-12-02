@@ -7,11 +7,16 @@
 #   make test          lint, then vectors-check, then python3 -m pytest -q tests,
 #                      then test-c
 #   make test-c        build tests/c/main.c against every src/sky/ unit with the
-#                      library's own flags and run the whole-library vector harness
+#                      library's own flags and run the whole-library vector harness,
+#                      then build tests/c/render_main.c against src/render/starfield.c
+#                      and the src/sky/ units it reaches and run the render harness
 #   make cross         compile every src/sky/ unit and a MIPS stub main written
 #                      into build/mips_stub.c with the VR4300 cross compiler, link
 #                      the stub ELF with -lm and --no-undefined and fail on any
 #                      symbol nm -u still reports
+#   make rom           stage the packed star catalog into rom/filesystem/stars.bin
+#                      with tools/pack_catalog.py, then build the console ROM by
+#                      delegating to rom/Makefile with $(MAKE) -C rom
 #   make clean         delete caches and build output; never touches tests/vectors/
 #
 # No target reaches the network: nothing here runs pip install, a skyfield data
@@ -34,12 +39,17 @@
 # test-c target to `test` rather than restructuring these, so keep `lint`,
 # `vectors`, `vectors-check`, `test` and `clean` as they are.
 #
-# ROM builds get their own Makefile in a later build-order step; this file only
-# covers the host-side gates that must pass before console work starts.
+# ROM builds get their own Makefile in rom/, which is the only Makefile in the
+# repository that includes n64.mk: the ROM link inputs and the console compile
+# flags stay inside that sub-make, so nothing in this file links against them.
+# `make rom` is the delegation target that reaches it -- it stages the packed
+# catalog the DragonFS image packs and then hands the build over.
 #
-# `make cross` is the only target that touches the MIPS toolchain, and nothing
+# `make cross` is the only host gate that touches the MIPS toolchain, and nothing
 # in `make test` depends on it: the host gates stay runnable on a machine with no
-# cross compiler, and cross says so out loud when the toolchain is missing.
+# cross compiler, and cross says so out loud when the toolchain is missing.  The
+# same is true of `make rom`: it needs $(N64_INST) and $(N64_INST)/include/n64.mk,
+# and it is deliberately not a prerequisite of `test`.
 
 PYTHON ?= python3
 
@@ -61,6 +71,17 @@ src/sky/moon.c src/sky/planets.c src/sky/twilight.c
 C_HARNESS_SOURCES := $(SKY_SRCS) tests/c/main.c
 C_BUILD_DIR := build/c
 C_HARNESS_OBJECTS := $(addprefix $(C_BUILD_DIR)/,$(addsuffix .o,$(notdir $(basename $(C_HARNESS_SOURCES)))))
+
+# The render harness gate: tests/c/render_main.c built against src/render/starfield.c
+# and the three src/sky/ units that link reaches from there -- coords.c for the trig
+# wrappers the projection uses, time.c for the angle normalization the look control
+# wraps through, observer.c for the horizon basis -- with the same host flags and the
+# same $(C_BUILD_DIR).  The sun, moon, planets and twilight units are not part of it:
+# the projection is pure geometry and calls none of them, so they stay out of the link.
+SRC_RENDER_SRCS := src/render/starfield.c
+RENDER_HARNESS_SOURCES := src/sky/coords.c src/sky/time.c src/sky/observer.c \
+$(SRC_RENDER_SRCS) tests/c/render_main.c
+RENDER_HARNESS_OBJECTS := $(addprefix $(C_BUILD_DIR)/,$(addsuffix .o,$(notdir $(basename $(RENDER_HARNESS_SOURCES)))))
 
 # Shared guard for the C gate: with no working host compiler nothing is compiled
 # and nothing is compared, so the gate says so instead of passing.  It probes
@@ -140,7 +161,7 @@ exit 2; fi
 # under `make -j`; .NOTPARALLEL keeps every recipe in this file serialized.
 .NOTPARALLEL:
 
-.PHONY: lint lint-python typecheck vectors vectors-check test test-c cross clean
+.PHONY: lint lint-python typecheck vectors vectors-check test test-c cross rom clean
 
 lint: lint-python
 
@@ -174,11 +195,21 @@ test: lint vectors-check
 	$(PYTHON) -m pytest -q tests
 	$(MAKE) test-c
 
-# The whole-library host harness: compile every src/sky/ unit and tests/c/main.c
-# with the library's own flags, link them into one program and run it.  It
-# compares every committed vector at Beacon and at the cross-check sites inside
-# the bands tests/vectors/sky_vectors.h publishes, prints its worst-error table
-# on success and on failure alike, and exits nonzero on any band violation.
+# The two host harnesses, built and run one after the other with the library's own
+# flags and no ROM link input on either line.
+#
+# First the whole-library sky harness: compile every src/sky/ unit and tests/c/main.c,
+# link them into build/c/sky_harness and run it.  It compares every committed vector at
+# Beacon and at the cross-check sites inside the bands tests/vectors/sky_vectors.h
+# publishes, prints its worst-error table on success and on failure alike, and exits
+# nonzero on any band violation.
+#
+# Then the render harness: compile the src/sky/ units src/render/starfield.c reaches,
+# that unit itself and tests/c/render_main.c, link them into build/c/render_harness and
+# run it.  It holds the gnomonic projection, the field of view, the off-screen rule and
+# the magnitude map to what src/render/starfield.h documents, and exits nonzero on any
+# failed check.  Its objects share $(C_BUILD_DIR) with the sky harness and are built
+# with the identical flags, so the two harnesses see the same compiled sky units.
 test-c:
 	@set -e; \
 	$(CC_PROBE); \
@@ -191,7 +222,16 @@ test-c:
 	echo "test-c: $(CC) $(HOST_CFLAGS) -o $(C_BUILD_DIR)/sky_harness $(C_HARNESS_OBJECTS) -lm"; \
 	$(CC) $(HOST_CFLAGS) -o $(C_BUILD_DIR)/sky_harness $(C_HARNESS_OBJECTS) -lm; \
 	echo "test-c: $(C_BUILD_DIR)/sky_harness"; \
-	$(C_BUILD_DIR)/sky_harness
+	$(C_BUILD_DIR)/sky_harness; \
+	for source in $(RENDER_HARNESS_SOURCES); do \
+	object=$(C_BUILD_DIR)/`basename $$source .c`.o; \
+	echo "test-c: $(CC) $(HOST_CFLAGS) -I . -c $$source -o $$object"; \
+	$(CC) $(HOST_CFLAGS) -I . -c $$source -o $$object; \
+	done; \
+	echo "test-c: $(CC) $(HOST_CFLAGS) -o $(C_BUILD_DIR)/render_harness $(RENDER_HARNESS_OBJECTS) -lm"; \
+	$(CC) $(HOST_CFLAGS) -o $(C_BUILD_DIR)/render_harness $(RENDER_HARNESS_OBJECTS) -lm; \
+	echo "test-c: $(C_BUILD_DIR)/render_harness"; \
+	$(C_BUILD_DIR)/render_harness
 
 # The cross gate: write the stub main, compile every src/sky/ unit and the stub
 # with $(CROSS_FLAGS) into $(CROSS_BUILD_DIR), link the ELF with the compiler
@@ -327,8 +367,43 @@ cross:
 	fi; \
 	echo "cross: $(CROSS_NM) -u $(CROSS_ELF) reports no undefined symbol."
 
+# The console build: stage the packed catalog into rom/filesystem/ first -- that
+# directory is rom/Makefile's N64_MKDFS_ROOT, so mkdfs packs stars.bin into the
+# DragonFS image rom/main.c opens -- and then hand the ROM build to rom/Makefile,
+# the only Makefile here that includes n64.mk.  The packer runs from this file
+# because the catalog is an input of the console build, never something rom/ can
+# produce: rom/Makefile stops with a message if stars.bin is not staged.
+#
+# The staging recipe is the dependency: `set -e` makes a packer failure stop the
+# target before the sub-make runs, so rom/ is never built against a missing or
+# stale catalog.  --out-dir names the directory the same way make vectors names
+# the vector directory for tools/generate_vectors.py.
+#
+# `rom` is not a prerequisite of `test` and no recipe here repeats a ROM link
+# input: -ldragon, -ldragonsys and -Tn64.ld belong to n64.mk inside rom/, and the
+# host gates stay runnable with no MIPS toolchain because nothing in `test`
+# reaches this target.  `rom` is the target that does need $(N64_INST).
+#
+# What a successful run leaves behind, per n64.mk's rules: the objects, the
+# linked ELF and the packed DragonFS image under rom/build/ (rom/build/rom.elf,
+# rom/build/rom.dfs), and the finished ROM where the sub-Makefile that asked for
+# it lives (rom/rom.z64) -- n64.mk's %.z64 rule builds it as
+# $(BUILD_DIR)/rom.z64.tmp and moves it out of $(BUILD_DIR).  The ROM outputs are
+# gitignored, `make clean` removes rom/build/, rom/filesystem/stars.bin and every
+# *.z64 the find below names, and the next `make rom` regenerates stars.bin from
+# data/bsc5.dat.gz byte for byte.
+rom:
+	@set -e; \
+	mkdir -p rom/filesystem; \
+	echo "rom: $(PYTHON) tools/pack_catalog.py --out-dir rom/filesystem"; \
+	$(PYTHON) tools/pack_catalog.py --out-dir rom/filesystem; \
+	echo "rom: $(MAKE) -C rom"; \
+	$(MAKE) -C rom
+
 clean:
 	rm -rf build .pytest_cache .ruff_cache
+	rm -rf rom/build
+	rm -f rom/filesystem/stars.bin
 	find . -type d -name '__pycache__' -prune -exec rm -rf '{}' +
 	find . -type f -name '*.pyc' -delete
 	find . -type f \( -name '*.o' -o -name '*.d' -o -name '*.z64' -o -name '*.v64' \
