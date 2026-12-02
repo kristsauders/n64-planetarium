@@ -77,6 +77,35 @@ struct star_screen {
     int visible;  /* 1 when drawable, 0 when culled or off-screen */
 };
 
+/* A unit direction in the site's local frame: north along the meridian, east
+ * along the horizon 90 degrees of azimuth from north, and up towards the
+ * zenith.  It is the frame src/sky/coords.c produces the packed alt/az in, so
+ * a star's direction can be computed once at startup and reused for every look
+ * direction (starfield_unit_vector builds one from an alt/az pair).  The three
+ * components are float32 and the vector is unit length. */
+struct star_unit_vector {
+    float north;
+    float east;
+    float up;
+};
+
+/* The look direction's screen basis plus the fixed view's half-extent
+ * tangents, built once per view by starfield_build_basis and reused for every
+ * star of that view.  forward/right/up are mutually perpendicular unit
+ * directions in the site frame: forward along the look alt/az, right
+ * horizontal 90 degrees of azimuth east of it (screen +x), and up 90 degrees
+ * further along the vertical great circle (towards the smaller screen rows).
+ * tan_half_fov_x and tan_half_fov_y are the tangents of the half fields of
+ * view of the fixed 90 x 67.5 degree view, the two numbers the tangent-plane
+ * mapping divides by, stored so the per-star path does no trig. */
+struct star_basis {
+    struct star_unit_vector forward;
+    struct star_unit_vector right;
+    struct star_unit_vector up;
+    float tan_half_fov_x; /* tangent of half the horizontal field of view */
+    float tan_half_fov_y; /* tangent of half the vertical field of view */
+};
+
 /* ---------------------------------------------------------------------------
  * Projection and view (src/render/starfield.c).
  * ------------------------------------------------------------------------- */
@@ -106,5 +135,46 @@ float starfield_magnitude_scale(float vmag);
  * caller-provided; nothing is allocated.
  * RANGE finite angles: daz, dalt and the current fields of view must be finite. */
 void starfield_apply_view(float daz, float dalt, struct star_view *view);
+
+/* ---------------------------------------------------------------------------
+ * Cached view basis and precomputed-vector projection (src/render/starfield.c).
+ *
+ * The same gnomonic maths as starfield_project, split so a ROM frame loop can
+ * do the trig once instead of once per star: starfield_unit_vector turns an
+ * alt/az pair into the site-frame direction, starfield_build_basis turns a
+ * look direction into the screen basis and the two half-field tangents, and
+ * starfield_project_vector maps a stored direction through that basis with
+ * three dot products, one forward-component cull and two divisions.
+ * ------------------------------------------------------------------------- */
+
+/* Writes the unit vector of the alt/az place into out.  Same frame and same
+ * convention as the vectors struct star_basis holds, so a startup table of
+ * these and one basis per view reproduce starfield_project.
+ * RANGE finite angles: altitude_degrees and azimuth_degrees must be finite;
+ * the ranges struct star_view states for an alt/az pair apply here too. */
+void starfield_unit_vector(float altitude_degrees, float azimuth_degrees,
+                           struct star_unit_vector *out);
+
+/* Fills out with the screen basis of the look direction in view and with the
+ * tangents of the fixed 90 x 67.5 degree half fields of view.  Built once per
+ * view; out is caller-provided and nothing is allocated.
+ * RANGE finite angles: every field of view must be finite; RANGE view azimuth /
+ * RANGE view altitude: view obeys the struct star_view ranges. */
+void starfield_build_basis(const struct star_view *view, struct star_basis *out);
+
+/* Projects a precomputed unit vector through a basis built from the same look
+ * direction, writing the same star_screen starfield_project would write for the
+ * star that vector points at: the view centre lands at (160, 120), a star
+ * higher above the look direction lands at a smaller row, and a star at or past
+ * the 90 degree asymptote (its forward component is not clearly positive, the
+ * band being the float32 rounding of the dot product that computes it) or one
+ * that lands off-screen is reported with visible == 0, x and y at 0 for the
+ * culled case.  out->size is left at the same point size starfield_project
+ * leaves it at, so starfield_magnitude_scale sizes it.
+ * RANGE finite angles: every field of vec, of basis and of out must be finite,
+ * and basis must be a basis starfield_build_basis produced. */
+void starfield_project_vector(const struct star_unit_vector *vec,
+                              const struct star_basis *basis,
+                              struct star_screen *out);
 
 #endif /* SKYFIELD_STARFIELD_H */

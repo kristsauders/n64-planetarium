@@ -1,0 +1,206 @@
+schema_version: 1
+ticket_id: N64P-9
+artifact: interview
+status: approved
+generated_by:
+  winner_model: local/strata-flashnext-b
+  generated_at: '2026-12-02T08:53:56.384Z'
+  canonicalization: server_normalized
+questions:
+  - id: Q01
+    phase: Foundation
+    prompt: >-
+      Which measurement decides Done for this ticket? README.md:89-94 already records that under Mesa lavapipe the
+      presented frame time settles at ~115 ms/frame (worst-frame readout 183.866 ms) while the first frame reads 16.715
+      ms, and the smoke gate reports no RDP renderer as an environment gap. If my host-independent tick/RDP measurement
+      (TICKS_READ/get_system_ticks around each stage plus rspq_wait for the draw) shows the ROM's own CPU + RDP work
+      fitting in 16.7 ms but the on-screen ares readout still cannot go below 16.7 ms because the software Vulkan RDP is
+      the bottleneck, is that 'done' with evidence and a README correction and no rendering change? And if the ticks
+      show the ROM genuinely over budget (say 25-40 ms) while the ares readout stays pinned near 115 ms, which number is
+      the acceptance criterion I must report against: the emulated tick total, or the ares wall-clock frame time the
+      ticket's Done-when names?
+    source: compiled
+    follow_up_round: null
+    answer_type: free_text
+    options: []
+    answer:
+      skipped: false
+      selected_option_ids: []
+      free_text: >-
+        Yes to the first case: if the ROM's own CPU + RDP work (measured in emulated ticks, host-independent) fits in
+        16.7 ms, that is done with evidence and a README correction, no rendering change. The acceptance number is the
+        emulated tick total per frame (CPU stages + RDP draw time), not ares' presented wall-clock frame time. If the
+        ticks show the ROM over budget, optimise until the tick total is <= 16.7 ms at the opening view and while
+        panning, and report both numbers (ticks and the on-screen readout) before and after. Also check whether the
+        on-screen readout itself (display_get_delta_time) is emulated time; explain the 16.7 ms first frame vs ~115 ms
+        later in README.
+      answered_by: user
+      answered_at: '2026-12-02T08:50:43.362Z'
+  - id: Q03
+    phase: Foundation
+    prompt: >-
+      If the accepted emulated tick measurement cannot reach <= 16.7 ms after the likely optimizations unless faint
+      stars are dropped or brightness fidelity is reduced, what should delivery prioritize?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: Preserve the current full star field and document the measured limit and best achievable frame time
+      - id: opt2
+        label: Prioritize <= 16.7 ms by reducing brightness levels only; do not drop visible stars
+      - id: opt3
+        label: Prioritize <= 16.7 ms by dropping faint stars first; keep brightness mapping unchanged
+      - id: opt4
+        label: >-
+          Prioritize <= 16.7 ms using the least visually damaging mix of reduced brightness levels and dropped faint
+          stars
+    answer:
+      skipped: false
+      selected_option_ids:
+        - opt2
+      free_text: >-
+        Reduce brightness levels only (8 grey levels is fine); never drop visible stars. If still over 16.7 ms after
+        that, stop and document the limit and best achievable time (opt1); a stable 30 fps is acceptable as the
+        fallback.
+      answered_by: user
+      answered_at: '2026-12-02T08:51:13.982Z'
+  - id: Q02
+    phase: Assembly
+    prompt: >-
+      Given that 8 grey levels are acceptable for brightness quantization, which authority wins for the existing star
+      brightness mapping and its associated test expectations: should the current per-star magnitude-to-grey map remain
+      untouched, or may the brightness mapping be changed to <= 8 quantized levels and the affected host harness
+      expectations plus smoke thresholds be regenerated/recalibrated as a recorded Decision?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: >-
+          Keep the existing per-star magnitude-to-grey expectations untouched; batching may only group stars that
+          already share the exact existing grey values
+      - id: opt2
+        label: >-
+          Change the brightness mapping to <= 8 quantized levels, update the host render harness expectations, and
+          recalibrate the smoke thresholds as a recorded Decision
+      - id: opt3
+        label: >-
+          Keep the original mapping where practical, but change it to <= 8 quantized levels only if required to meet the
+          16.7 ms tick target, with tests updated and thresholds recalibrated
+    answer:
+      skipped: false
+      selected_option_ids:
+        - opt3
+      free_text: >-
+        Only if measurement shows the per-star colour changes matter for the tick target: then quantise to <= 8 levels,
+        update the harness expectations and recalibrate smoke thresholds as a recorded Decision. Otherwise keep the
+        existing mapping.
+      answered_by: user
+      answered_at: '2026-12-02T08:51:40.413Z'
+  - id: FINAL_FREE_FORM
+    phase: Assembly
+    prompt: >-
+      Anything else to add before PRD generation? Please include any remaining constraints, preferred measurement
+      outputs, hardware-testing caveats, documentation expectations, or implementation limits that should be captured in
+      the PRD.
+    source: final_free_form
+    follow_up_round: null
+    answer_type: free_text
+    options: []
+    answer:
+      skipped: false
+      selected_option_ids: []
+      free_text: >-
+        Keep the debug timing output permanently but rate-limited (once a second) so it costs nothing measurable.
+        Measure at the opening view and while panning (simulate stick input for a fixed number of frames in a debug
+        build or via a compile-time flag; do not add new controls). Put a before/after table in README.md and the spec.
+        Use only libdragon APIs verified in /opt/libdragon-src/include. Keep make test, make rom and make smoke green;
+        the smoke picture must not change except for a recorded brightness quantisation Decision. Keep the PRD short.
+      answered_by: user
+      answered_at: '2026-12-02T08:51:57.932Z'
+  - id: CFU1
+    phase: Foundation
+    prompt: >-
+      The ticket states the operator will also test on real hardware and that docs/HARDWARE.md, if present, is
+      authoritative; no docs/HARDWARE.md exists in this repo (docs/ holds only PLAN.md, ACCURACY.md and the N64P-3 /
+      N64P-4 spec files), and the interview never says how hardware evidence interacts with the accepted emulated-tick
+      criterion. How should the PRD treat real-hardware measurement for N64P-9?
+    source: coverage_follow_up
+    follow_up_round: 1
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: >-
+          Emulated tick measurement alone decides Done; real-hardware testing is an operator follow-up recorded later in
+          docs/HARDWARE.md and is out of this ticket's scope
+      - id: opt2
+        label: >-
+          Emulated ticks decide Done, but the PRD must state that operator hardware results override it if they
+          contradict, and must create docs/HARDWARE.md with the procedure and format for the operator to fill in
+      - id: opt3
+        label: >-
+          Hardware confirmation is blocking: the ticket is not Done until the operator supplies hardware frame times,
+          and the PRD must define docs/HARDWARE.md and the measurement procedure up front
+      - id: opt4
+        label: >-
+          Ignore hardware entirely in this ticket: report only emulated ticks plus the ares on-screen readout in
+          README.md
+            and the spec
+    answer:
+      skipped: false
+      selected_option_ids:
+        - opt1
+      free_text: >-
+        Emulated ticks decide Done; hardware testing is an operator follow-up recorded later in docs/HARDWARE.md (the
+        operator writes it). Do not create docs/HARDWARE.md in this ticket.
+      answered_by: user
+      answered_at: '2026-12-02T08:53:56.383Z'
+follow_up_rounds:
+  - round_number: 1
+    source: coverage
+    question_ids:
+      - CFU1
+summary:
+  goals:
+    - Measure star-field per-stage cost using host-independent emulated CPU ticks and RDP draw time.
+    - Determine whether the ROM's own CPU plus RDP work is already within 16.7 ms per frame.
+    - >-
+      If the ROM is over the tick budget, reduce the biggest measured costs until the emulated tick total is <= 16.7 ms
+      at the opening view and while panning.
+    - Document before and after measurements, including both emulated tick totals and the ares on-screen frame readout.
+  constraints:
+    - The acceptance metric is the emulated tick total per frame, not ares presented wall-clock frame time.
+    - Use only libdragon APIs verified in /opt/libdragon-src/include.
+    - Keep make test, make rom and make smoke green.
+    - Keep debug timing output permanent but rate-limited once per second.
+    - >-
+      Measure at the opening view and while panning using a debug build or compile-time simulated stick input, without
+      adding new controls.
+    - Record before and after measurements in README.md and the relevant spec.
+    - Do not drop visible stars to meet the frame-time target.
+    - >-
+      Brightness quantization to <= 8 grey levels is acceptable only if measurement shows it is required to meet the
+      tick target.
+    - >-
+      If brightness quantization is used, update host harness expectations and recalibrate smoke thresholds as a
+      recorded Decision.
+    - >-
+      If the 16.7 ms tick target cannot be met after allowed optimizations, document the measured limit and best
+      achievable time; stable 30 fps is an acceptable fallback.
+  non_goals:
+    - Changing rendered output beyond a recorded brightness quantization decision.
+    - Dropping faint stars to meet 60 fps.
+    - Adding new user controls.
+    - >-
+      Treating ares software Vulkan wall-clock frame time as the primary acceptance criterion when host-independent tick
+      measurement is available.
+  final_free_form_answer: >-
+    Keep the debug timing output permanently but rate-limited (once a second) so it costs nothing measurable. Measure at
+    the opening view and while panning (simulate stick input for a fixed number of frames in a debug build or via a
+    compile-time flag; do not add new controls). Put a before/after table in README.md and the spec. Use only libdragon
+    APIs verified in /opt/libdragon-src/include. Keep make test, make rom and make smoke green; the smoke picture must
+    not change except for a recorded brightness quantisation Decision. Keep the PRD short.
+approval:
+  approved_by: user
+  approved_at: '2026-12-02T08:55:29.872Z'
