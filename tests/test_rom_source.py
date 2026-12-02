@@ -283,13 +283,23 @@ def test_the_stage_debugf_lines_report_the_three_startup_counts() -> None:
     """The three counters the N64P-4 spec keeps in the ROM permanently: how many
     records the catalog held, how many of them were above the horizon, and what the
     first presented frame was worth.  Each debugf must sit directly on the stage it
-    reports, so a stage that bails out leaves its line unprinted."""
+    reports, so a stage that bails out leaves its line unprinted.
+
+    The fourth line allowed here is the N64P-9 per-stage tick timing, which is
+    rate-limited to once per second by the gate the tests below pin; every other
+    frame stays quiet so the three startup counts are not buried in per-frame spam.
+    """
     body = _strip_c_comments(_main_body())
     flat = " ".join(body.split())
     calls = _debugf_calls(flat)
-    assert len(calls) == 3, (
-        f"rom/main.c logs {len(calls)} stage lines in main(); the frame loop must stay "
-        "quiet so the three startup counts are not buried in per-frame spam"
+    assert len(calls) == 4, (
+        f"rom/main.c logs {len(calls)} stage lines in main(); the only ones allowed are "
+        "the three startup counts and the rate-limited per-second stage timing line"
+    )
+    timing = [call for _, call in calls if "STAGE_LOG_TIMING" in call]
+    assert len(timing) == 1, (
+        f"rom/main.c has {len(timing)} timing lines: exactly the one the N64P-9 "
+        "measurement gate reads out of the ROM is allowed"
     )
 
     def stage_call(stage: str, macro: str, counter: str, before: str) -> None:
@@ -634,6 +644,434 @@ def test_no_star_rectangle_is_thinner_than_the_pixel_the_rdp_would_drop() -> Non
     )
     assert height >= max_y + size_min, (
         f"a star at the last visible row {max_y} with the smallest size {size_min} "
-        f"would be clamped from {max_y + size_min} to the {height} tall screen "
+        f"would be clamped from {max_x + size_min} to the {height} tall screen "
         "rom/main.c names, which is less than a pixel of dot"
     )
+
+
+# ---------------------------------------------------------------------------
+# The per-stage tick timing docs/specs/N64P-9-prd.yaml gates this ticket on: the
+# emulated CPU tick total per frame, not ares' wall-clock readout (that spec's
+# Decision from interview Q01, because ares stops emulated time while the host is
+# busy).  What is pinned here is the shape of the measurement -- which counter the
+# numbers come from, that the RDP is only synchronised on the frame that logs, and
+# that the log line is rate-limited so it cannot be what makes a frame slow -- and
+# the one documented shape of the line the US-2 tabulation reads out of
+# build/ares_stdout.log.
+# ---------------------------------------------------------------------------
+
+#: The stages the timing line names, in the order the line and STAGE_LOG_TIMING_FORMAT
+#: name them.  `proj` is the projection sub-stage of `cpu` that docs/specs/
+#: N64P-9-prd.yaml's stage list names: the look direction and the view-cache decision,
+#: measured separately because the idle-view cache ticket is judged on whether that
+#: stage's ticks fall when the view stops moving.
+STAGE_TIMING_STAGES = ("cpu", "proj", "rdp", "text", "total")
+
+#: The stage name the timing line carries, in the same "stage: ..." shape as the
+#: three startup lines above.
+STAGE_TIMING_NAME = "stage: frame timing"
+
+#: The smoke gate's copy of ares' stdout (Makefile's ``SMOKE_ARES_LOG``), where the
+#: timing line is meant to land.
+SMOKE_ARES_LOG = ROOT / "build" / "ares_stdout.log"
+
+#: What the timing must not reach for instead: rdpq.h's full sync (the alternative
+#: the PRD names, which the installed rspq.h rspq_wait makes unnecessary) and
+#: timer.h's TIMER objects, which install a CPU interrupt instead of reading the
+#: tick counter the PRD's constraint names.
+FORBIDDEN_TIMING_APIS = (
+    "rdpq_sync_full",
+    "rdpq_full_sync",
+    "TIMER_NEW",
+    "TIMER_READ",
+    "TIMER_CONTINUE",
+    "timer_init",
+    "timer_now",
+    "timer_ms",
+)
+
+
+def _stage_timing_format_literal() -> str:
+    """rom/main.c's own ``STAGE_LOG_TIMING_FORMAT`` string, read out of the macro
+    (its line continuations joined) rather than restated here: that macro is the
+    documented shape of the timing line, and the log test below matches a real
+    emulator line against it."""
+    match = re.search(r"#define\s+STAGE_LOG_TIMING_FORMAT((?:[^\n]*\\\n\s*)*[^\n]*)", _MAIN_C)
+    assert match is not None, "rom/main.c does not define STAGE_LOG_TIMING_FORMAT"
+    literals = re.findall(r'"([^"]*)"', match.group(1))
+    assert literals, f"STAGE_LOG_TIMING_FORMAT holds no string literal: {match.group(1)!r}"
+    return "".join(literals)
+
+
+def _brace_block(text: str, brace: int) -> str:
+    """The ``{ ... }`` block whose ``{`` is at ``brace``, braces matched."""
+    depth = 0
+    for index in range(brace, len(text)):
+        if text[index] == "{":
+            depth += 1
+        elif text[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[brace : index + 1]
+    raise AssertionError("the frame loop does not close its braces")
+
+
+def _measure_branches(text: str) -> list[str]:
+    """Every ``if (measure) { ... }`` branch of the frame loop: the only place the
+    synchronising rspq_wait and the timing line may sit."""
+    return [
+        _brace_block(text, text.index("{", match.start()))
+        for match in re.finditer(r"if\s*\(\s*measure\s*\)\s*\{", text)
+    ]
+
+
+def _stage_timing_line_pattern() -> re.Pattern[str]:
+    """A pattern for one log line in the shape STAGE_LOG_TIMING_FORMAT documents."""
+    literal = _stage_timing_format_literal()
+    assert literal.endswith("\\n"), "the timing line does not end the line it logs"
+    for stage in STAGE_TIMING_STAGES:
+        assert f"{stage}_ticks=" in literal, f"the timing format names no {stage}_ticks"
+        assert f"{stage}_ms=" in literal, f"the timing format names no {stage}_ms"
+    assert "delta_ms=" in literal, "the timing format does not report display_get_delta_time"
+
+    parts: list[str] = []
+    rest = literal[: -len("\\n")]
+    while rest:
+        conversion = re.match(r"%[-+ #0-9.]*[a-zA-Z]+", rest)
+        if conversion is None:
+            parts.append(re.escape(rest[0]))
+            rest = rest[1:]
+            continue
+        token = conversion.group(0)
+        if token == "%s":
+            parts.append(re.escape(STAGE_TIMING_NAME))
+        elif token in ("%ld", "%d"):
+            parts.append(r"-?\d+")
+        elif token == "%.3f":
+            parts.append(r"-?\d+\.\d{3}")
+        else:
+            pytest.fail(f"the timing format uses the undocumented conversion {token!r}")
+        rest = rest[len(token) :]
+    return re.compile("".join(parts))
+
+
+def test_the_timing_line_is_gated_to_one_second_of_cpu_ticks() -> None:
+    """The gate is a tick comparison against the stored last-log tick, made before the
+    frame's work, and the measuring frame moves it to its own start tick.  That is what
+    keeps the line at one per second: debugf writes over the emulator channel, so a line
+    per frame would both bury the startup counts and put its own cost inside the numbers
+    the line reports.
+    """
+    main_at = _MAIN_C.index("int main(void)")
+    gate_tick = re.search(r"^static\s+uint32_t\s+g_tick_last_timing_log;", _MAIN_C, re.M)
+    assert gate_tick is not None, "rom/main.c keeps no file-scope last-log tick"
+    assert gate_tick.start() < main_at, "the last-log tick is a local of main()"
+
+    loop = _frame_loop()
+    assert re.search(
+        r"measure\s*=\s*TICKS_SINCE\s*\(\s*g_tick_last_timing_log\s*\)\s*>=\s*"
+        r"TICKS_PER_SECOND\s*;",
+        loop,
+    ), (
+        "the frame loop does not decide to measure by comparing TICKS_SINCE of the stored "
+        "last-log tick with TICKS_PER_SECOND, so the timing line is not rate-limited to "
+        "one per second of CPU ticks"
+    )
+    assert loop.index("measure =") < loop.index("starfield_apply_view"), (
+        "the once-per-second decision is made after the frame's work, so the measured "
+        "stages cannot be the ones the gate chose to measure"
+    )
+
+    logged = [branch for branch in _measure_branches(loop) if "STAGE_LOG_TIMING" in branch]
+    assert len(logged) == 1, (
+        f"the frame loop logs the timing line in {len(logged)} places; exactly one "
+        "rate-limited line per second is allowed"
+    )
+    branch = logged[0]
+    assert re.search(r"debugf\s*\(\s*STAGE_LOG_TIMING_FORMAT\s*,", branch), (
+        "the timing debugf is not the documented STAGE_LOG_TIMING_FORMAT line"
+    )
+    assert re.search(r"g_tick_last_timing_log\s*=\s*frame_tick\s*;", branch), (
+        "the measuring frame does not move the gate to its own start tick, so the "
+        "one-second window would drift with the log's own cost inside it"
+    )
+    assert branch.index("debugf(") < branch.index("g_tick_last_timing_log = frame_tick;"), (
+        "the gate is moved before the line is logged, so the next window starts before "
+        "this line was written"
+    )
+
+
+def test_the_rdp_stage_is_synchronised_only_on_the_measurement_frame() -> None:
+    """rspq_wait drains the RSP queue and waits for the RDP to finish drawing, which is
+    the only way to time the RDP stage at all -- and the only way to make the frame loop
+    serialise CPU and RDP.  It is therefore called exactly once in the program, inside the
+    measurement branch, between the star rectangles and the text.
+    """
+    body = _strip_c_comments(_main_body())
+    loop = _frame_loop()
+    calls = re.findall(r"\brspq_wait\s*\(\s*\)", body)
+    assert len(calls) == 1, (
+        f"rom/main.c calls rspq_wait {len(calls)} times: the steady-state frame path must "
+        "not synchronise RSP and RDP at all"
+    )
+
+    branches = _measure_branches(loop)
+    inside = [branch for branch in branches if "rspq_wait" in branch]
+    assert len(inside) == 1, "rspq_wait is not inside an if (measure) branch"
+    assert re.search(r"g_ticks_rdp\s*=\s*TICKS_SINCE\s*\(\s*cpu_end_tick\s*\)\s*;", inside[0]), (
+        "the measurement frame does not read the rdp stage as the ticks the RDP took after "
+        "the CPU stage ended"
+    )
+    assert loop.index("draw_stars();") < loop.index("rspq_wait") < loop.index("rdpq_text_printf"), (
+        "rspq_wait does not sit between the star rectangles and the text, so it does not "
+        "bound the star-draw stage"
+    )
+
+
+def test_the_stage_ticks_come_from_the_n64sys_tick_api() -> None:
+    """Every stage number is a TICKS_READ / TICKS_SINCE / TICKS_DISTANCE difference and
+    every millisecond is TICKS_TO_MS: the tick counter of n64sys.h, not timer.h's TIMER
+    objects (which install a CPU interrupt, changing what is being measured) and not
+    rdpq_sync_full (the alternative the PRD names, unnecessary because rspq_wait is in
+    the installed rspq.h).
+    """
+    loop = _frame_loop()
+    for tick in ("frame_tick", "proj_tick", "cpu_end_tick", "text_tick"):
+        assert re.search(rf"\b{tick}\s*=\s*TICKS_READ\s*\(\s*\)\s*;", loop), (
+            f"rom/main.c takes no TICKS_READ for the {tick} stage bound"
+        )
+    for stage in STAGE_TIMING_STAGES:
+        assert re.search(rf"g_ticks_{stage}\s*=\s*TICKS_(SINCE|DISTANCE)\s*\(", loop), (
+            f"rom/main.c does not measure the {stage} stage as a tick distance"
+        )
+
+    flat = " ".join(loop.split())
+    timing_call = _debugf_calls(flat)[0][1]
+    assert len(re.findall(r"TICKS_TO_MS\s*\(", timing_call)) == len(STAGE_TIMING_STAGES), (
+        "the timing line reports a stage in milliseconds without TICKS_TO_MS"
+    )
+
+    stripped = _strip_c_comments(_MAIN_C)
+    for name in FORBIDDEN_TIMING_APIS:
+        assert re.search(rf"\b{re.escape(name)}\b", stripped) is None, (
+            f"rom/main.c measures with {name}, which is not the n64sys.h tick API the "
+            "N64P-9 PRD's API constraint names"
+        )
+
+
+def test_the_tick_bookkeeping_is_file_scope_static() -> None:
+    """The frame loop allocates nothing (docs/specs/N64P-9-prd.yaml's architecture
+    constraint), so the gate tick and the last measured stage ticks are statics at file
+    scope, declared before main() rather than locals rebuilt every frame."""
+    main_at = _MAIN_C.index("int main(void)")
+    for name in ("g_tick_last_timing_log", *(f"g_ticks_{stage}" for stage in STAGE_TIMING_STAGES)):
+        declaration = re.search(rf"^static\s+(?:uint32_t|int32_t)\s+{name};", _MAIN_C, re.M)
+        assert declaration is not None, f"rom/main.c declares no file-scope static {name}"
+        assert declaration.start() < main_at, f"{name} is declared inside main()"
+        assert re.search(rf"(uint32_t|int32_t)\s+{name};", _MAIN_C[main_at:]) is None, (
+            f"{name} is also a local of main(), which would restart the gate every frame"
+        )
+
+
+def test_the_timing_format_documents_every_stage_with_ticks_and_milliseconds() -> None:
+    """The line is the only place the measurement surfaces (the PRD's api_contracts:
+    stage timing is exposed as debug log lines, not as an API), so its shape is the
+    contract the US-2 tabulation reads -- and it is read out of the ROM's own macro."""
+    pattern = _stage_timing_line_pattern()
+    sample = (
+        "stage: frame timing: cpu_ticks=1234 cpu_ms=0 proj_ticks=432 proj_ms=0 "
+        "rdp_ticks=4321 rdp_ms=0 text_ticks=567 text_ms=0 total_ticks=6122 total_ms=0 "
+        "delta_ms=16.674"
+    )
+    assert pattern.fullmatch(sample) is not None, (
+        f"the documented timing line no longer matches the shape {pattern.pattern!r}"
+    )
+
+
+@pytest.mark.skipif(not SMOKE_ARES_LOG.is_file(),
+                    reason=f"{SMOKE_ARES_LOG} is only written by make smoke")
+def test_the_smoke_log_carries_the_documented_stage_timing_line() -> None:
+    """What make smoke leaves behind is the evidence this ticket gates on: a line per
+    second of the five stage tick totals, in the shape STAGE_LOG_TIMING_FORMAT documents.
+    A log without the catalog line is a run that never reached the ROM's own stage log,
+    so it says nothing about the ROM and this test skips instead of blaming the ROM.
+    """
+    text = SMOKE_ARES_LOG.read_text(encoding="utf-8", errors="replace")
+    if "stage: catalog loaded" not in text:
+        pytest.skip(f"{SMOKE_ARES_LOG} carries no ROM stage log line to judge")
+
+    pattern = _stage_timing_line_pattern()
+    lines = [line for line in text.splitlines() if pattern.search(line)]
+    assert lines, (
+        f"make smoke logged no stage timing line in the shape {pattern.pattern!r} to "
+        f"{SMOKE_ARES_LOG}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The idle-view redraw cache (docs/specs/N64P-9-prd.yaml's data_model: a star_screen
+# cache and the star_view stamp it was built for).
+#
+# What the ticket's acceptance criteria turn into source rules: the cache holds one
+# slot per kept star; it is reused exactly when the look direction did not move (which
+# is why the comparison is the stamp rather than a stick reading, and why it can be
+# exact float equality -- starfield_apply_view leaves both fields bit-identical for a
+# delta of 0.0f inside the ranges it enforces); a look direction that did move, or that
+# a wrap or a clamp rewrote, rebuilds the cache in the same frame it moved; and the
+# drawing reads positions out of the cache, so a frame that reuses it projects nothing.
+# ---------------------------------------------------------------------------
+
+def _view_cache_body() -> str:
+    """The body of view_cache_refresh(), comments stripped: the cache decision."""
+    start = _MAIN_C.index("static void view_cache_refresh(void)")
+    stop = _MAIN_C.index("static void draw_stars(void)")
+    return _strip_c_comments(_MAIN_C[start:stop])
+
+
+def test_the_view_cache_is_a_file_scope_table_and_stamp() -> None:
+    """One cached screen slot per catalog record, plus the look direction those slots
+    were computed for, all at file scope: the frame loop allocates nothing, so a cache
+    that lived in a local of the loop would be rebuilt empty every frame."""
+    main_at = _MAIN_C.index("int main(void)")
+
+    table = re.search(
+        r"^static\s+struct\s+star_screen\s+g_star_screen\s*\[\s*STARS_MAX_RECORDS\s*\]"
+        r"\s*__attribute__\(\(aligned\(8\)\)\);",
+        _MAIN_C,
+        re.M,
+    )
+    assert table is not None, (
+        "rom/main.c keeps no aligned file-scope star_screen table sized STARS_MAX_RECORDS, "
+        "so it has no room for a cached position per kept star"
+    )
+    assert table.start() < main_at, "the screen cache is a local of main()"
+    assert "g_stars[STARS_MAX_RECORDS]" in _MAIN_C, (
+        "the cache is not the same size as the catalog table it parallels, so a kept star "
+        "can fall outside the cache"
+    )
+
+    for name, declaration in (("g_view_stamp", r"struct star_view"),
+                              ("g_view_cache_valid", r"int")):
+        match = re.search(rf"^static\s+{declaration}\s+{name};", _MAIN_C, re.M)
+        assert match is not None, f"rom/main.c declares no file-scope {name}"
+        assert match.start() < main_at, f"{name} is declared inside main()"
+        assert re.search(rf"{declaration}\s+{name};", _MAIN_C[main_at:]) is None, (
+            f"{name} is also a local of main(), which would reset the cache every frame"
+        )
+
+
+def test_the_view_cache_is_reused_only_when_the_stamped_view_is_unchanged() -> None:
+    """The decision is the stamp, not a stick reading, and it is exact equality.
+
+    Comparing the view against the stamp is what makes the cases the ticket names land
+    on the right side: a stick inside its deadzone reaches starfield_apply_view as
+    0.0f and leaves both fields of g_view bit-identical, so the frame reuses the cache;
+    a stick outside it, a wrap of azimuth past 360 and a clamp at 0 or 90 each rewrite
+    at least one field, so those frames rebuild.  A reading of the stick delta instead
+    would reuse the cache for a frame the clamp rewrote and rebuild it for a look
+    direction the cache already held.
+    """
+    body = _view_cache_body()
+
+    assert re.search(r"static\s+void\s+view_cache_refresh\s*\(\s*void\s*\)", _MAIN_C), (
+        "view_cache_refresh takes a parameter, so the frame's cache decision is made from "
+        "something other than the view and the stamp"
+    )
+    assert re.search(
+        r"if\s*\(\s*g_view_cache_valid\s*&&\s*g_view\.azimuth_degrees\s*==\s*"
+        r"g_view_stamp\.azimuth_degrees\s*&&\s*g_view\.altitude_degrees\s*==\s*"
+        r"g_view_stamp\.altitude_degrees\s*\)\s*\{\s*return;\s*\}",
+        body,
+    ), (
+        "the cache decision is not exact equality against both fields of the stamped view, "
+        "guarded by the validity flag"
+    )
+    assert re.search(r"starfield_build_basis\s*\(\s*&g_view,\s*&g_basis\s*\)\s*;", body), (
+        "a cache miss does not rebuild the frame's basis from the view it looks at"
+    )
+    assert re.search(
+        r"starfield_project_vector\s*\(\s*&g_star_draw\[i\]\.vector,\s*&g_basis,\s*"
+        r"&g_star_screen\[i\]\s*\)\s*;",
+        body,
+    ), (
+        "a cache miss does not re-project every kept star's startup unit vector into the "
+        "cache slot of the same index"
+    )
+    assert re.search(r"g_view_stamp\s*=\s*g_view;", body), (
+        "a rebuilt cache does not record the view it was rebuilt for"
+    )
+    assert re.search(r"g_view_cache_valid\s*=\s*1;", body), (
+        "a rebuilt cache does not mark itself valid, so the next frame cannot reuse it"
+    )
+
+    assert body.index("return;") < body.index("starfield_build_basis"), (
+        "the reuse path is not the early exit: a reused cache still rebuilds"
+    )
+    assert (body.index("starfield_project_vector") < body.index("g_view_stamp = g_view;")
+            < body.index("g_view_cache_valid = 1;")), (
+        "the stamp is moved before the field is re-projected, so a frame can reuse a cache "
+        "of a view it did not project"
+    )
+    for trig in ("sinf", "cosf", "tanf", "atanf", "atan2f"):
+        assert re.search(rf"\b{trig}\s*\(", body) is None, (
+            f"view_cache_refresh reaches {trig}: the per-frame trig belongs in "
+            "starfield_build_basis, not in the cache decision"
+        )
+    for allocator in ("malloc", "calloc", "realloc", "free"):
+        assert re.search(rf"\b{allocator}\s*\(", body) is None, (
+            f"view_cache_refresh allocates with {allocator}; the cache is static storage"
+        )
+
+
+def test_the_frame_loop_projects_through_the_cache_before_it_draws() -> None:
+    """The frame asks the cache for its positions and times the projection stage, and it
+    still attaches, sets fill mode, draws and shows every frame: the cache changes what
+    the projection step costs, not what the frame hands the RDP."""
+    loop = _frame_loop()
+
+    assert loop.index("starfield_apply_view") < loop.index("view_cache_refresh();"), (
+        "the frame asks the cache for positions before it moved the look direction, so it "
+        "draws the previous frame's field"
+    )
+    assert loop.index("view_cache_refresh();") < loop.index("proj_tick = TICKS_READ();"), (
+        "the projection stage is not timed up to and including the cache decision"
+    )
+    assert re.search(r"proj_tick\s*=\s*TICKS_READ\s*\(\s*\)\s*;", loop), (
+        "rom/main.c takes no TICKS_READ for the projection stage bound"
+    )
+    assert re.search(r"g_ticks_proj\s*=\s*TICKS_DISTANCE\s*\(\s*frame_tick,\s*proj_tick\s*\)\s*;",
+                     loop), (
+        "the projection stage is not the tick distance from the frame's start to its "
+        "projection bound"
+    )
+    assert loop.index("proj_tick = TICKS_READ();") < loop.index("rdpq_attach_clear"), (
+        "the projection stage is measured after the frame was attached to the surface, so "
+        "it includes the drawing it is meant to be timed against"
+    )
+    for order in ("rdpq_attach_clear", "rdpq_set_mode_fill", "draw_stars();",
+                  "rdpq_text_printf", "rdpq_detach_show"):
+        assert order in loop, f"the frame loop no longer reaches {order}"
+    for call in ("starfield_project_vector", "starfield_build_basis", "starfield_project"):
+        assert re.search(rf"\b{call}\s*\(", loop) is None, (
+            f"the frame loop reaches {call} directly, so the projection no longer goes "
+            "through the view cache"
+        )
+
+
+def test_draw_stars_draws_from_the_cache_and_projects_nothing() -> None:
+    """The steady-state star loop reads cached positions and the startup size: no
+    projection call, no trig, no per-frame maths of its own."""
+    body = _draw_stars_body()
+
+    assert re.search(r"const\s+struct\s+star_screen\s+screen\s*=\s*g_star_screen\[i\];", body), (
+        "draw_stars no longer reads the screen position out of the view cache"
+    )
+    assert re.search(r"size\s*=\s*g_star_draw\[i\]\.size;", body), (
+        "draw_stars no longer takes the point size from the startup draw table"
+    )
+    for call in ("starfield_project", "starfield_project_vector", "starfield_build_basis",
+                 "view_cache_refresh"):
+        assert re.search(rf"\b{call}\s*\(", body) is None, (
+            f"draw_stars reaches {call}, so a frame that reused the cache still projects "
+            "the field"
+        )

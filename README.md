@@ -86,12 +86,24 @@ ROM did. With a Vulkan driver present (`libvulkan.so.1` plus Mesa's lavapipe sof
 the unmodified N64P-3 ROM draws the star field and the frame-time readout, so the gate now
 names that missing driver and exits 2 rather than blaming the ROM.
 
-One measurement to record, not to fix here: under lavapipe the ROM presents far slower than
-the 60 Hz target — the on-screen readout settles at **183.866 ms** for the worst frame within
-each 60-frame window after the first 60 frames, and 360 frames fit into the 45 s of a headless
-run (~115 ms/frame, ~8 fps), while the first frame is 16.715 ms. That is the software Vulkan
-device spending ~159 ms compiling its compute shaders (`[WARN]: Stalled compile (compute, ...)`
-lines in `build/ares_stdout.log`), not the frame budget of `rom/main.c`.
+One measurement, now settled rather than just recorded. What N64P-3 recorded was that under lavapipe the ROM
+presents far slower than the 60 Hz target: the on-screen readout settled at **183.866 ms** for the steady frames of
+the opening view (and ~115 ms/frame over 360 frames in the 45 s of a headless run), while the first frame read
+**16.715 ms**, and it attributed that to the software Vulkan device spending ~159 ms compiling its compute shaders
+(`[WARN]: Stalled compile (compute, ...)` lines in `build/ares_stdout.log`). N64P-9 measures it with
+host-independent COP0 `COUNT` ticks instead, and the attribution is **corrected**: the ~115 ms was the **ROM's own
+projection maths**, not lavapipe. The before frame cost 8,073,455 ticks (172 ms) per frame, all of it in one
+`cpu` window; that window is now split, and the same 4161-star projection costs 783,936 .. 819,823 ticks when a
+frame rebuilds it and 577 .. 790 when the view cache reuses it, while the fill rectangles behind it (796 at the
+opening view; a moving view fills its own count) cost 247,666 .. 253,290 (5 ms) at rest and while panning. lavapipe's host-side compiles are real and unchanged —
+165,329.661 us (opening) and 176,198.946 us (pan) in the after runs against 154,692 us and 149,022 us in the
+before ones — and they own the **first frames**: the first timing line of those runs reads `delta_ms=26.001` and
+`delta_ms=56.223`. A host cost that does not move while the ROM's tick total drops 29x (8,073,455 → 276,115) is
+not what the 172 ms was measuring. The first-frame 16.715 ms is also not a cost measurement: `delta_ms` is
+`display_get_delta_time`, a whole number of ares' nominal ~16.715 ms VI intervals (libdragon `src/display.c:177`),
+seeded at one interval on the first presented frame — the reason both the 8,088,352-tick before frame and the
+284,109-tick after frame print `stage: first frame presented: delta_ms=16.715`. The tables are below, and the
+evidence behind them is in [docs/specs/N64P-9-measurements.md](docs/specs/N64P-9-measurements.md).
 
 `make rom` is the only target here that needs the N64 toolchain (`N64_INST`, default
 `/opt/libdragon`), because it is the one that reaches `rom/Makefile` — the only Makefile
@@ -226,7 +238,96 @@ screen is gated by the emulator gate `make smoke`, which boots this same `rom/ro
 ares under `Xvfb` and hands the captured frame to `tools/check_screenshot.py`. That gate is
 deliberately separate from `make test`: `smoke` is not a prerequisite of `test`, so the host
 gates stay runnable where an emulator cannot run while the screen is still checked where one
-can. It passes on the current ROM. No gate asserts how fast it runs.
+can. It passes on the current ROM. No gate asserts how fast it runs; the frame-time tables in
+`### Frame time before and after (N64P-9)` are reported measurements, not a gate.
+
+`rom/Makefile` also takes a build-time measurement input, `SIMULATED_PAN_FRAMES` (its own
+default `0`): `make rom SIMULATED_PAN_FRAMES=120` builds a ROM in which the first 120 frames
+move the look direction by `0.5°` of azimuth and `0.1°` of altitude per frame instead of
+whatever the stick says, which is how the frame loop is measured while panning without
+shipping a control for it (docs/specs/N64P-9-prd.yaml US-7). Pass it to `make smoke` the
+same way to get it under the emulator: `build/ares_stdout.log` then carries a
+`stage: simulated pan: frames=<int> az_delta_deg=<float> alt_delta_deg=<float> az_deg=<float>
+alt_deg=<float>` line on each measurement frame, and the deltas are `frames * 0.5` and
+`frames * 0.1` exactly. A build of the default `0` compiles none of that code: the branch,
+the counters, the line and its macros all sit inside `#if SIMULATED_PAN_FRAMES > 0`, and
+`make rom` writes the same program it wrote before the define existed.
+
+### Frame time before and after (N64P-9)
+
+Measured by `make smoke` on this worktree: the default build (opening view, azimuth 180 / altitude 30, 21
+`stage: frame timing:` lines) and `SIMULATED_PAN_FRAMES=120` (22 lines: 4 inside the simulated pan, 18 with the
+view at rest again). Before = HEAD `470d910` (no cached basis, no view cache), after = HEAD `1df7c1f` (cached
+basis + idle-view cache; the grey-quantisation epic was skipped, so nothing drawn changed). Ticks are raw COP0
+`COUNT` distances and are host-speed independent; ms is those ticks through `TICKS_TO_MS` (46,875 ticks/ms).
+`cpu` is the window from before `starfield_apply_view` to after `draw_stars` and therefore **contains** `proj`;
+the draw queue on its own is `cpu − proj`. Values are medians; every table's min .. max range and both runs' full
+stage lines are in [docs/specs/N64P-9-measurements.md](docs/specs/N64P-9-measurements.md), which these tables are
+copies of.
+
+Opening view, steady frames:
+
+| stage | before ticks | before ms | after ticks | after ms |
+| --- | --- | --- | --- | --- |
+| projection+draw-queue (cpu) | 8049557 | 171 | 252715 | 5 |
+| — projection (proj) | not split before | — | 680 | 0 |
+| — draw-queue (cpu − proj) | not split before | — | 252099 | 5 |
+| star-draw (rdp drain) | 11343 | 0 | 11265 | 0 |
+| text | 11545 | 0 | 11507 | 0 |
+| **total** | **8073455** | **172** | **276115** | **5** |
+
+Panning, frames with the view moving (before, every pan frame re-projected the field, so this is the before
+counterpart of the after rebuilt-frame median):
+
+| stage | before ticks | before ms | after ticks | after ms |
+| --- | --- | --- | --- | --- |
+| projection+draw-queue (cpu) | 7245980 | 154 | 1050063 | 22 |
+| — projection (proj) | not split before | — | 800043 | 17 |
+| — draw-queue (cpu − proj) | not split before | — | 250020 | 5 |
+| star-draw (rdp drain) | 13052 | 0 | 11064 | 0 |
+| text | 11495 | 0 | 12491 | 0 |
+| **total** | **7269906** | **155** | **1074466** | **22** |
+
+Panning run, frames at rest after the 120 simulated frames (the before run has no such frames — it re-projected
+every frame, which is why its column is the same before numbers):
+
+| stage | before ticks | before ms | after ticks | after ms |
+| --- | --- | --- | --- | --- |
+| projection+draw-queue (cpu) | 7245980 | 154 | 263415 | 5 |
+| — projection (proj) | not split before | — | 0 | 0 |
+| — draw-queue (cpu − proj) | not split before | — | 262971 | 5 |
+| star-draw (rdp drain) | 13052 | 0 | 14869 | 0 |
+| text | 11495 | 0 | 11520 | 0 |
+| **total** | **7269906** | **155** | **291431** | **6** |
+
+The ares wall-clock readout (`delta_ms`, the number in the top-left corner) beside those totals, reported only and
+gating nothing:
+
+| readout | before | after |
+| --- | --- | --- |
+| opening view, first presented frame | 16.715 | 16.715 |
+| opening view, steady frames | 183.866 (11 VI intervals; one outlier 187.413) | 16.715 on 20 of 21 lines (first timing line 26.001) |
+| panning, first measured frame | 16.715 | 56.223 |
+| panning, view-moving frames | 16.715 on every measured frame | 33.430 on 3 of 4 lines |
+| panning, frames at rest after the simulated pan | — | 16.715 on 17 of 18 lines (one 16.723) |
+
+**The acceptance metric is the emulated tick total, not the readout** (docs/specs/N64P-9-interview.yaml Q01). At
+`TICKS_PER_SECOND / 60` = 781,250 ticks per 60 fps frame (16.7 ms), and 1,562,500 ticks for the 30 fps fallback
+docs/specs/N64P-9-interview.yaml Q03 accepts:
+
+| frame kind | after total ticks | 60 fps budget | 30 fps fallback |
+| --- | --- | --- | --- |
+| opening view at rest | 269346 .. 290012 (median 276115, 5.9 ms) | under | under |
+| at rest after the simulated pan | 283171 .. 301052 (median 291431, 6.2 ms) | under | under |
+| view moving (projection rebuilt) | 1074391 .. 1101269 (median 1074466, 22.9 ms) | **over** | under |
+
+So 16.7 ms is reached on every steady-state frame and **not** reached on a frame that rebuilds the projection: that
+rebuild alone is 783,936 .. 819,823 ticks, above the 781,250-tick budget. The limit hit there is the ROM's own CPU
+math for the projection rebuild (the per-kept-star dot products, the forward-component cull and the two gnomonic
+divisions), on top of the ~250k-tick draw-queue stage, which is host-side RDP (`rdpq_fill_rectangle` queueing
+against paraLLEl-RDP) rather than CPU math. The **measured best** on a moving view is **1,074,391 ticks
+(22.92 ms)** — over 60 fps, inside the 30 fps fallback, and 6.8x better than the 7,269,906-tick before pan median.
+The on-screen frame-time readout in the ROM is unchanged by this ticket.
 
 ### Emulator smoke test
 
@@ -363,13 +464,13 @@ depends on: the same catalog always gives the same bytes.
 | `src/render/` | the console render layer directory: `starfield.h` and `starfield.c` below, `src/sky/` units on its link reach, and the units `make test-c` builds into `build/c/render_harness` and `make rom` compiles for the VR4300 |
 | `src/render/starfield.h` | the render layer's public header: the packed catalog record, the `star_view` look direction, the `star_screen` result and the fixed 90 x 67.5 degree view on the 320x240 screen |
 | `src/render/starfield.c` | the gnomonic projection (`starfield_project`), the magnitude-to-point-size map (`starfield_magnitude_scale`, 1..3 px over the packed vmag range) and the analog-stick look control (`starfield_apply_view`); plain C99 on `<math.h>` and `src/sky/sky.h`, every angle, coordinate, magnitude and size float32 |
-| `rom/` | the console program: `rom/main.c` (DragonFS catalog load with header validation, the one fixed night at Beacon, the stick-panned frame loop), `rom/Makefile` (the only Makefile that includes `n64.mk`; `N64_MKDFS_ROOT := filesystem`), `rom/filesystem/stars.bin` and `rom/rom.z64` as staged and built output — never committed, `make clean` removes them |
+| `rom/` | the console program: `rom/main.c` (DragonFS catalog load with header validation, the one fixed night at Beacon, the stick-panned frame loop and the `SIMULATED_PAN_FRAMES` measurement branch), `rom/Makefile` (the only Makefile that includes `n64.mk`; `N64_MKDFS_ROOT := filesystem`, `SIMULATED_PAN_FRAMES ?= 0`), `rom/filesystem/stars.bin` and `rom/rom.z64` as staged and built output — never committed, `make clean` removes them |
 | `tools/generate_vectors.py` | writes `tests/vectors/`: byte-deterministic, host-independent, model called exactly the way the C port will call it |
 | `tools/pack_catalog.py` | writes `stars.bin` from the catalog module's own `StarRecord`s: the cut at `vmag < 6.5`, the `(vmag, hr)` order, the 16-byte header and records of [the format section](#starsbin-format), and `--check` for byte drift |
 | `tools/check_screenshot.py` | the checker `make smoke` runs on `build/smoke.png`: a stdlib PNG reader plus the three named-threshold rules (the 320x240 size, `MIN_LIT_PIXELS` lit pixels outside `TEXT_REGION_EXCLUDE`, and a black sky within `MAX_NONBLACK_FRACTION`); exits 0 on a pass, 1 on a threshold violation, 2 on an unusable input |
 | `tests/` | the pytest suite; `tests/oracle.py` is the Skyfield + DE421 oracle handle that every oracle test goes through |
 | `tests/vectors/` | the committed float32 vector contract (`instants.json`, `model_outputs.json`, `site_crosscheck.json` for the 78 N / 78 S cross-check) plus the generated C header `sky_vectors.h` the C port diffs against |
-| `tests/c/` | the host C harnesses: `main.c` (the whole `src/sky/` path at once) and `render_main.c` (the projection, look control and magnitude map of `src/render/starfield.c`), both of which `make test-c` builds and runs, plus the harnesses the pytest gates compile and run — per-unit `time_main.c`, `coords_main.c`, `sun_main.c`, `twilight_main.c`, `moon_main.c`, `planets_main.c`, `starfield_main.c`, and the end-to-end `pipeline_main.c` (the packed `stars.bin` through the fixed-instant sky core into the opening-view projection) |
+| `tests/c/` | the host C harnesses: `main.c` (the whole `src/sky/` path at once) and `render_main.c` (the projection, look control and magnitude map of `src/render/starfield.c`), both of which `make test-c` builds and runs, plus the harnesses the pytest gates compile and run — per-unit `time_main.c`, `coords_main.c`, `sun_main.c`, `twilight_main.c`, `moon_main.c`, `planets_main.c`, `starfield_main.c`, the end-to-end `pipeline_main.c` (the packed `stars.bin` through the fixed-instant sky core into the opening-view projection), and the N64P-9 cost gate `n64p9_cost_main.c` (the cached unit-vector/basis path against `starfield_project` at the opening view and the views a pan walks it through) |
 | `tests/test_screenshot_checker.py` | the gate over `tools/check_screenshot.py`: `classify_pixels` on in-memory RGB arrays and `check_image`/`main` on PNGs written into `build/screenshot_fixtures/` by its own stdlib writer — the drawn field it must accept and the four refusals (all black, too few lit, mostly white, text only inside `TEXT_REGION_EXCLUDE`), each with its exit code, plus the calibration pin of `MIN_LIT_PIXELS` to the pipeline harness's drawn-star count; no PNG fixture is committed |
 | `data/` | `de421.bsp` (JPL DE421, 1900–2050), `bsc5.dat.gz` and its format description `bsc5-readme.txt`; see `data/README.md` |
 | `docs/` | `docs/PLAN.md` (plan, features, build order) and `docs/ACCURACY.md` (budgets and measured worst errors) |
