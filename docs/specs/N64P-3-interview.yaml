@@ -1,0 +1,162 @@
+schema_version: 1
+ticket_id: N64P-3
+artifact: interview
+status: approved
+generated_by:
+  winner_model: local/strata-flashnext-b
+  generated_at: '2026-12-01T15:30:45.417Z'
+  canonicalization: server_normalized
+questions:
+  - id: Q01
+    phase: Foundation
+    prompt: >-
+      The ticket packs the colour index (B-V) but describes drawing only size/brightness from magnitude, while PLAN.md's
+      feature table names "Batched sized and tinted points through rdpq" as the eventual goal. For this part 1, must
+      stars actually be tinted by B-V on screen (with a rule for BSC5 entries whose B-V is blank), or is the colour
+      index packed into the catalog now purely for a later rendering step and left unused by the ROM?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: 'Tint on screen now: map B-V to a visible star colour, with a defined rule for blank/missing B-V entries'
+      - id: opt2
+        label: Pack B-V now but leave it unused by the ROM; size/brightness from magnitude only in part 1
+    answer:
+      skipped: false
+      selected_option_ids:
+        - opt2
+      free_text: >-
+        Pack B-V now but leave it unused by the ROM in part 1; size and brightness come from magnitude only. Keep the
+        part-1 rendering minimal; tinting is a later ticket.
+      answered_by: user
+      answered_at: '2026-12-01T15:29:06.408Z'
+  - id: Q02
+    phase: Foundation
+    prompt: >-
+      Which fixed date and time should the ROM compute the sky for? The committed reference_instant
+      (2026-11-29T03:00:00Z, confirmed deep night over Beacon) is already exercised by the C harness; a midday instant
+      like 2026-03-20 would show a blank sky. Should the ROM reuse reference_instant, or do you want a different instant
+      chosen for visual interest?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: Reuse reference_instant 2026-11-29T03:00:00Z (already validated as deep night over Beacon)
+      - id: opt2
+        label: A winter evening instant chosen for visual interest (e.g. Orion high)
+      - id: opt3
+        label: A summer evening instant chosen for visual interest (e.g. Milky Way band high)
+    answer:
+      skipped: false
+      selected_option_ids:
+        - opt1
+      free_text: Reuse reference_instant 2026-11-29T03:00:00Z (already validated as deep night over Beacon).
+      answered_by: user
+      answered_at: '2026-12-01T15:29:06.408Z'
+  - id: Q03
+    phase: Assembly
+    prompt: >-
+      What field of view should the 320x240 view cover — how many degrees of azimuth and altitude span the screen (the
+      zoom level)? E.g. a 90deg-wide x 60deg-tall region centered on the current look direction, or a wider/narrower
+      slice. These numbers set the projection (alt/az -> screen) unit-test expectations.
+    source: compiled
+    follow_up_round: null
+    answer_type: free_text
+    options: []
+    answer:
+      skipped: false
+      selected_option_ids: []
+      free_text: >-
+        90 degrees horizontal by 67.5 degrees vertical (4:3, square pixels), using a gnomonic (rectilinear) projection
+        centred on the look direction: stars more than 90 degrees from the centre, or outside the screen, are not drawn.
+        Start looking south (azimuth 180) at altitude 30. Fixed field of view in part 1 (no zoom).
+      answered_by: user
+      answered_at: '2026-12-01T15:29:46.828Z'
+  - id: Q03b
+    phase: Assembly
+    prompt: >-
+      (Q03, second half) When the analog stick pans altitude, should it be clamped between the horizon (alt 0) and the
+      zenith (alt 90), or also allowed below the horizon? Azimuth is assumed to wrap freely through 0-360.
+    source: prompt_follow_up
+    follow_up_round: 1
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: Clamp altitude to the horizon-to-zenith range (alt 0 to 90)
+      - id: opt2
+        label: Allow panning below the horizon too (sub-horizon look angles permitted)
+    answer:
+      skipped: false
+      selected_option_ids:
+        - opt1
+      free_text: Clamp the look-direction altitude to 0..90 (horizon to zenith); azimuth wraps freely through 0-360.
+      answered_by: user
+      answered_at: '2026-12-01T15:29:46.828Z'
+  - id: FINAL
+    phase: Assembly
+    prompt: >-
+      Anything else to add before PRD generation? (e.g. frame-rate target, DFS catalog filename/size expectations,
+      brightness/point-size mapping preferences, frame-rate readout corner/text method, or constraints you want
+      recorded). The next step is the interview coverage check - it may still create targeted follow-up questions if it
+      finds gaps - and there is still an interview approval step before PRD drafting begins.
+    source: final_free_form
+    follow_up_round: null
+    answer_type: free_text
+    options: []
+    answer:
+      skipped: false
+      selected_option_ids: []
+      free_text: >-
+        Keep it simple and close to the libdragon examples; no emulator yet, so correctness rests on make test and make
+        rom. Recompute the sky once at start (fixed instant); per frame only re-project and draw. Target 60 fps but do
+        not optimise beyond that now. Magnitude to point size/brightness: a simple monotonic mapping (brighter = bigger
+        and brighter, e.g. 1-3 px), unit-tested. Frame-time readout: top-left corner with libdragon's text or debug
+        functions. Catalog filename and exact binary layout are yours to choose; document them.
+      answered_by: user
+      answered_at: '2026-12-01T15:30:12.966Z'
+follow_up_rounds:
+  - round_number: 1
+    source: prom4
+    question_ids:
+      - Q03b
+summary:
+  goals:
+    - >-
+      Build the first N64 ROM with libdragon that packs data/bsc5.dat.gz stars brighter than magnitude 6.5 (position,
+      magnitude, colour index) into a documented compact binary, places it in the ROM DFS, and loads it at start
+    - >-
+      Compute the fixed-instant sky over Beacon with the N64P-2 C core and draw visible stars (altitude above 0) as rdpq
+      points whose size/brightness follow magnitude
+    - >-
+      Pan the view with the analog stick over a fixed 90 x 67.5 degree gnomonic (rectilinear) field centred on the look
+      direction (start azimuth 180, altitude 30)
+    - >-
+      Keep projection (alt/az to screen) and magnitude-to-brightness/size in portable C with host unit tests in make
+      test
+    - >-
+      Show frame time in the top-left corner via libdragon text/debug functions; make rom builds the .z64; README
+      documents building and loading on EverDrive 64/emulator
+  constraints:
+    - Console math in single precision (float, sinf, cosf)
+    - 'No emulator installed: correctness rests on make test and make rom passing from a clean checkout'
+    - 320x240, target 60 fps but no optimisation beyond that in part 1
+    - Recompute the sky once at start for the fixed instant; per frame only re-project and draw
+    - Rendering kept simple and close to the libdragon examples (rdpqdemo) for likely real-hardware success
+    - >-
+      ROM (.z64) and build directories not committed; packed catalog binary layout/filename chosen by implementer but
+      documented
+  non_goals:
+    - Tinting stars by B-V in part 1 (colour index is packed but left unused; tinting is a later ticket)
+    - Zooming (field of view is fixed in part 1)
+    - Constellation lines, time speed-up/rewind, twilight gradient, moon phases, artwork (later build-order steps)
+  final_free_form_answer: >-
+    Keep it simple and close to the libdragon examples; no emulator yet, so correctness rests on make test and make rom.
+    Recompute the sky once at start (fixed instant); per frame only re-project and draw. Target 60 fps but do not
+    optimise beyond that now. Magnitude to point size/brightness: a simple monotonic mapping (brighter = bigger and
+    brighter, e.g. 1-3 px), unit-tested. Frame-time readout: top-left corner with libdragon's text or debug functions.
+    Catalog filename and exact binary layout are yours to choose; document them.
+approval:
+  approved_by: user
+  approved_at: '2026-12-01T15:34:30.750Z'

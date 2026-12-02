@@ -28,7 +28,7 @@ Run them from the repository root; there is no install step.
 | command | what it actually runs |
 | --- | --- |
 | `make test` | `make lint`, then `make vectors-check`, then `python3 -m pytest -q tests`, then `make test-c` — the whole host-side gate, serialized even under `make -j` |
-| `make test-c` | compiles every `src/sky/` unit plus `tests/c/main.c` with the library's own flags (`-std=c99 -Wall -Wextra -Werror -O2`), links them into `build/c/sky_harness` and runs it: every committed vector at Beacon and at both cross-check sites, inside the bands the generated header publishes. `make test-c CC=/path/to/cc` picks the compiler |
+| `make test-c` | compiles every `src/sky/` unit plus `tests/c/main.c` with the library's own flags (`-std=c99 -Wall -Wextra -Werror -O2`), links them into `build/c/sky_harness` and runs it: every committed vector at Beacon and at both cross-check sites, inside the bands the generated header publishes; then compiles `src/render/starfield.c` with the `src/sky/` units it reaches (`coords.c`, `time.c`, `observer.c`) plus `tests/c/render_main.c`, links them into `build/c/render_harness` and runs it. `make test-c CC=/path/to/cc` picks the compiler |
 | `make cross` | writes the MIPS stub main into `build/mips_stub.c`, compiles every `src/sky/` unit and that stub with `$(N64_INST)/bin/mips64-elf-gcc` (`-march=vr4300 -mtune=vr4300 -mabi=o64 -std=c99 -Wall -Wextra -Werror -O2`) into `build/mips/`, links `build/mips/mips_stub.elf` with `-lm` and `-Wl,--no-undefined`, and fails if `mips64-elf-nm -u` still reports an undefined symbol. `make cross N64_INST=/path/to/libdragon` or `CROSS_CC=`/`CROSS_NM=` picks the toolchain |
 | `make lint` | alias of `make lint-python`: `python3 -m ruff check src tools tests` with the config in [pyproject.toml](pyproject.toml) |
 | `make typecheck` | `python3 -m compileall -q src tools tests conftest.py`, then `python3 -m ruff check --select ANN src tools` |
@@ -66,6 +66,26 @@ what can be checked here — that every Python file compiles, and that the `src/
 `tools/` APIs carry annotations. A real type checker replaces this target when one
 becomes available; the other gates do not change.
 
+### Console target
+
+| command | what it actually runs |
+| --- | --- |
+| `make rom` | `python3 tools/pack_catalog.py --out-dir rom/filesystem` — stage the packed star catalog into the directory `rom/Makefile` names as its DragonFS root — then `make -C rom`, which compiles `rom/main.c` plus the `src/sky/` and `src/render/` units with the libdragon flags, links `rom/build/rom.elf`, packs `rom/build/rom.dfs` from `rom/filesystem/` with `mkdfs`, and assembles `rom/rom.z64` with `n64tool` |
+
+`make rom` is the only target here that needs the N64 toolchain (`N64_INST`, default
+`/opt/libdragon`), because it is the one that reaches `rom/Makefile` — the only Makefile
+in the repository that includes `n64.mk`. That is where the console compile flags and the
+ROM link inputs (`-ldragon`, `-ldragonsys`, `-Tn64.ld`) apply; none of them appears in a
+host recipe in the root `Makefile`, so `make test` still passes on a machine with no MIPS
+toolchain: `rom` is not a prerequisite of `test`. The catalog is staged by the root target
+and never produced by `rom/`, which stops with a message naming `rom/filesystem/stars.bin`
+if it is missing. `make clean` removes `rom/build/` and `rom/filesystem/stars.bin`, and no
+ROM output is committed.
+
+`make test` and `make rom` together are the completion commands of this repository: the
+first is the host gate every change must pass, the second is the ROM build the console
+steps are done when they produce.
+
 ### Running one test file
 
 The suite is plain pytest over the repository, so a single file (or a single
@@ -82,6 +102,7 @@ python3 -m pytest -q tests/test_sky_twilight_c.py
 python3 -m pytest -q tests/test_sky_moon_c.py
 python3 -m pytest -q tests/test_sky_planets_c.py
 python3 -m pytest -q tests/test_sky_harness_c.py
+python3 -m pytest -q tests/test_render_starfield_c.py
 ```
 
 `conftest.py` at the repository root puts `src/` and `tests/` on `sys.path` and
@@ -119,7 +140,32 @@ the whole `src/sky/` path at once: every committed field at Beacon and at both
 cross-check sites, each measured against the band the generated header publishes for
 it, with a worst-error table printed and written to `build/worst_errors.txt` on a pass
 and on a failure alike.  `tests/test_sky_harness_c.py` is its gate and `make test-c` is
-its command.
+its command.  `tests/test_render_starfield_c.py` does it for the first render unit,
+`src/render/starfield.c`, through `tests/c/starfield_main.c`: the 90 x 67.5 degree gnomonic
+projection on the 320x240 screen, the star at the look direction landing at (160, 120), the
+cull of every star past the 90 degree asymptote (invisible, and with finite small coordinates
+rather than a tangent-plane number), the off-screen bound rule, and the analog-stick look
+control wrapping azimuth into [0, 360) and clamping altitude into [0, 90], and the
+magnitude map: `starfield_magnitude_scale` giving 3 px at vmag 0.0 and 1 px at vmag 6.5,
+clamping every magnitude outside that packed range onto the end it is past, strictly
+decreasing over a 0.0 .. 6.5 sweep, and never leaving [1, 3] px.  It has no
+committed vector column yet — `tests/vectors/` describes the sky, not the screen — so the
+gate re-derives every printed position from its own double-precision tangent-plane oracle
+and every printed size from a double-precision two-point interpolation, and compares in
+ float32 terms.  `make test-c` also builds `src/render/starfield.c` together with
+the `src/sky/` units its link reaches — `coords.c`, `time.c` and `observer.c` — and
+`tests/c/render_main.c` into `build/c/render_harness` and runs it, so the render unit is
+compiled and checked by `make test` on the library's own flags without needing pytest.
+
+Beyond the unit level, `tests/test_catalog_render_pipeline.py` compiles
+`tests/c/pipeline_main.c` with the same units and runs the whole part-1 frame pipeline on
+real bytes: it loads the `stars.bin` that `tools/pack_catalog.py` writes, computes the
+one fixed night at Beacon with the `src/sky/` core, keeps the stars above the horizon, and
+projects them through the opening view (azimuth 180, altitude 30) onto the 320 x 240 screen
+with `starfield_project`.  It is the gate that ties the packer's layout, the fixed-instant
+horizon filter and the projection together — the ROM's own pipeline, which no emulator runs
+here — and it runs under `make test`, or on its own with
+`python3 -m pytest -q tests/test_catalog_render_pipeline.py`.
 
 ### Vectors
 
@@ -146,6 +192,89 @@ own, and the header mirrors it with a `SkySite` table and one
 `SKY_SITE_XCHECK_<SITE>_<FIELD>` array per committed field.  The generator refuses to
 write a record set with a field that has no band and no categorical entry.
 
+## Running the ROM
+
+`make rom` writes `rom/rom.z64`: a big-endian N64 ROM titled "Star Field" whose
+DragonFS image carries the packed star catalog at the DFS root. No emulator is
+installed on this machine, so the ROM half of the project is gated by "it builds"
+(`make rom`, the only target that needs `N64_INST`) and by the host gates over the
+code linked into it (`make test-c` for `src/sky/` and `src/render/`, `make cross` for
+the VR4300 compile and link). No gate here asserts what the screen looks like or how
+fast it runs.
+
+To see it on a real console or in an emulator, copy or load the one file it produces:
+
+- **EverDrive 64 (X7, the hardware this project targets):** copy `rom/rom.z64` onto
+  the EverDrive's SD card exactly as any other N64 ROM is copied, then boot it from
+  the EverDrive menu. The catalog travels inside the `.z64` — `rom/main.c` does
+  `dfs_init(DFS_DEFAULT_LOCATION)` and `dfs_open("stars.bin")`, so the card holds
+  that single file and no companion data next to it.
+- **ares:** load `rom/rom.z64` as a normal N64 ROM. This is the intended path for a
+  person who has ares; it is not a gate on this machine, which has none.
+
+What it draws: the one fixed instant `2026-11-29T03:00:00Z` over `SKY_OBSERVER_BEACON`
+(docs/specs/N64P-3-prd.yaml fixes it), computed once at boot by `sky_time_build`,
+precessed and put on Beacon's horizon per catalog record, then shown through the fixed
+90 x 67.5 degree gnomonic view of `src/render/starfield.h` on the 320x240 screen,
+panned by the port 1 analog stick (`starfield_apply_view`, altitude clamped to
+`[0, 90]`). Each visible star is a filled rectangle whose size comes from
+`starfield_magnitude_scale` (1..3 px over the packed vmag range); the frame time is
+printed in the top-left corner. B-V is in every record and is not consulted by any of
+that in part 1.
+
+If the catalog is not in the image, or its header is not what the format says, the ROM
+does not draw a broken sky: `catalog_load` in `rom/main.c` checks the magic, the version,
+the record size against its own `struct star_entry`, the count against the file length and
+the `STARS_MAX_RECORDS` capacity, and stops with an on-screen message naming which of
+those failed.
+
+## stars.bin format
+
+`tools/pack_catalog.py` writes `stars.bin` (into `build/` by default, into
+`rom/filesystem/` under `make rom`). It is a 16-byte header followed by fixed 16-byte
+records, all fields little-endian, i.e. the byte order the VR4300's own reader has to
+byte-assemble on its big-endian o64 ABI.
+
+Header, 16 bytes:
+
+| bytes | type | field |
+| --- | --- | --- |
+| 0-3 | `char[4]` | magic `N64P` |
+| 4-5 | `u16` | format version, `1` |
+| 6-7 | `u16` | record size, `16` |
+| 8-11 | `u32` | record count |
+| 12-15 | `u32` | magnitude cutoff as IEEE-754 binary32 bits (`6.5` → `0x40D00000`) |
+
+Record, 16 bytes — the mirror of `struct star_entry` in `src/render/starfield.h`:
+
+| bytes | type | field |
+| --- | --- | --- |
+| 0-3 | `f32` | J2000 right ascension, hours (`ra_hours`) |
+| 4-7 | `f32` | J2000 declination, degrees (`dec_degrees`) |
+| 8-11 | `f32` | visual magnitude (`vmag`) |
+| 12-15 | `f32` | B-V colour index (`bv`), or the quiet NaN `0x7FC00000` when BSC5 leaves B-V blank |
+
+What the packer puts in those records:
+
+- **Magnitude cutoff:** only records with `vmag` strictly less than the cutoff are
+  packed (`--limit-mag`, default `6.5`), so a star at exactly the cutoff is out, and the
+  cutoff that was applied is written into the header as float32 bits.
+- **Ordering:** records are sorted by `(vmag, hr)` — the same total order
+  `skymodel.catalog.brightest` commits — not by the order the BSC5 lines were read in.
+- **Selection first, cut second:** the position-less BSC5 rows (the 14 novae and
+  extragalactic entries `catalog.py` skips) are already gone before the magnitude cut,
+  and the record count is counted from the data rather than written by hand.
+- **Blank B-V is a value, not a missing field:** it is written as the quiet NaN
+  `0x7FC00000`, which `unpack_catalog` reads back as `None` and the ROM never touches.
+- **B-V is packed and unused in part 1:** it is in the file so a later tinting step can
+  use it; no part of the current star field reads it.
+- **Every number is float32:** a catalog value that is not a finite float32 is a hard
+  pack failure naming its HR, so no NaN position reaches the console.
+
+`python3 tools/pack_catalog.py --check --out-dir DIR` regenerates the blob in memory and
+fails on any byte of drift against the file already there, which is what `make rom`
+depends on: the same catalog always gives the same bytes.
+
 ## Layout
 
 | path | responsibility |
@@ -169,10 +298,15 @@ write a record set with a field that has no band and no categorical entry.
 | `src/sky/moon.c` | the truncated Meeus ch. 47 Moon on the same 34 DE421-fitted rows: geocentric place, distance, parallax, phase angle, illuminated fraction, mean age, phase names |
 | `src/sky/planets.c` | the committed `SKY_PLANET_ELEMENTS` table (`value + rate · T`, the eight bodies), the float32 Kepler solve, and the heliocentric/geocentric state and place |
 | `src/sky/twilight.c` | the `double` ladder thresholds (`−0.8333`, `−6`, `−12`, `−18` deg) and `sky_twilight_class` / `sky_twilight_class_at` |
+| `src/render/` | the console render layer directory: `starfield.h` and `starfield.c` below, `src/sky/` units on its link reach, and the units `make test-c` builds into `build/c/render_harness` and `make rom` compiles for the VR4300 |
+| `src/render/starfield.h` | the render layer's public header: the packed catalog record, the `star_view` look direction, the `star_screen` result and the fixed 90 x 67.5 degree view on the 320x240 screen |
+| `src/render/starfield.c` | the gnomonic projection (`starfield_project`), the magnitude-to-point-size map (`starfield_magnitude_scale`, 1..3 px over the packed vmag range) and the analog-stick look control (`starfield_apply_view`); plain C99 on `<math.h>` and `src/sky/sky.h`, every angle, coordinate, magnitude and size float32 |
+| `rom/` | the console program: `rom/main.c` (DragonFS catalog load with header validation, the one fixed night at Beacon, the stick-panned frame loop), `rom/Makefile` (the only Makefile that includes `n64.mk`; `N64_MKDFS_ROOT := filesystem`), `rom/filesystem/stars.bin` and `rom/rom.z64` as staged and built output — never committed, `make clean` removes them |
 | `tools/generate_vectors.py` | writes `tests/vectors/`: byte-deterministic, host-independent, model called exactly the way the C port will call it |
+| `tools/pack_catalog.py` | writes `stars.bin` from the catalog module's own `StarRecord`s: the cut at `vmag < 6.5`, the `(vmag, hr)` order, the 16-byte header and records of [the format section](#starsbin-format), and `--check` for byte drift |
 | `tests/` | the pytest suite; `tests/oracle.py` is the Skyfield + DE421 oracle handle that every oracle test goes through |
 | `tests/vectors/` | the committed float32 vector contract (`instants.json`, `model_outputs.json`, `site_crosscheck.json` for the 78 N / 78 S cross-check) plus the generated C header `sky_vectors.h` the C port diffs against |
-| `tests/c/` | the host C harnesses: `main.c` (the whole `src/sky/` path at once, which `make test-c` builds and runs) plus one per-unit harness the pytest gates compile and run — `time_main.c`, `coords_main.c`, `sun_main.c`, `twilight_main.c`, `moon_main.c`, `planets_main.c` |
+| `tests/c/` | the host C harnesses: `main.c` (the whole `src/sky/` path at once) and `render_main.c` (the projection, look control and magnitude map of `src/render/starfield.c`), both of which `make test-c` builds and runs, plus the harnesses the pytest gates compile and run — per-unit `time_main.c`, `coords_main.c`, `sun_main.c`, `twilight_main.c`, `moon_main.c`, `planets_main.c`, `starfield_main.c`, and the end-to-end `pipeline_main.c` (the packed `stars.bin` through the fixed-instant sky core into the opening-view projection) |
 | `data/` | `de421.bsp` (JPL DE421, 1900–2050), `bsc5.dat.gz` and its format description `bsc5-readme.txt`; see `data/README.md` |
 | `docs/` | `docs/PLAN.md` (plan, features, build order) and `docs/ACCURACY.md` (budgets and measured worst errors) |
 

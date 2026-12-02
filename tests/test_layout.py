@@ -16,6 +16,8 @@ REQUIRED_DIRS = (
     "tools",
     "src/skymodel",
     "src/sky",
+    "src/render",
+    "rom",
     "tests",
     "tests/c",
     "tests/vectors",
@@ -23,13 +25,12 @@ REQUIRED_DIRS = (
 )
 
 
-def _git_check_ignore(path):
-    return subprocess.run(
-        ["git", "check-ignore", "-q", str(path)],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-    )
+def _git_check_ignore(path, no_index=False):
+    argv = ["git", "check-ignore", "-q"]
+    if no_index:
+        argv.append("--no-index")
+    argv.append(str(path))
+    return subprocess.run(argv, cwd=ROOT, capture_output=True, text=True)
 
 
 def _require_git():
@@ -84,9 +85,37 @@ def test_build_and_bytecode_artifacts_stay_ignored():
         ROOT / ".venv" / "bin" / "python",
         ROOT / "build" / "main.o",
         ROOT / "build" / "main.d",
+        ROOT / "rom" / "build" / "rom.elf",
+        ROOT / "rom" / "build" / "rom.dfs",
+        ROOT / "rom" / "build" / "rom.z64.tmp",
+        ROOT / "rom" / "rom.z64",
     )
     for path in ignored:
         proc = _git_check_ignore(path)
+        assert proc.returncode == 0, f"should be ignored: {path.relative_to(ROOT)}"
+
+
+def test_staged_rom_catalog_is_build_output_not_an_input():
+    """``make rom`` stages rom/filesystem/stars.bin with tools/pack_catalog.py and
+    ``make clean`` deletes it, so the whole staging directory is .gitignore territory:
+    the packed catalog is regenerated from data/bsc5.dat.gz byte for byte, and a ROM
+    build from a clean checkout is a clean build.
+
+    The check runs with --no-index on purpose: a copy of stars.bin was committed by an
+    earlier step of this ticket, and the index is not what decides whether a *newly
+    generated* stars.bin lands in git -- the ignore rule is, and git lets a tracked path
+    win over an ignore rule.  What this pins is the rule: an untracked
+    rom/filesystem/stars.bin -- the one `make rom` writes on any machine that has just
+    run `make clean` -- is ignored, and so is everything else the staging directory
+    holds.
+    """
+    _require_git()
+    staged = (
+        ROOT / "rom" / "filesystem" / "stars.bin",
+        ROOT / "rom" / "filesystem" / "any_generated_asset.bin",
+    )
+    for path in staged:
+        proc = _git_check_ignore(path, no_index=True)
         assert proc.returncode == 0, f"should be ignored: {path.relative_to(ROOT)}"
 
 
@@ -94,6 +123,7 @@ def test_build_and_bytecode_artifacts_stay_ignored():
     "pattern",
     (
         "build/",
+        "rom/filesystem/",
         "*.z64",
         "*.v64",
         "*.n64",

@@ -1,5 +1,11 @@
 # N64 build outputs
 build/
+# rom/build/ is matched by the build/ line above: it is where rom/Makefile puts
+# rom.elf, rom.dfs and the n64tool scratch it moves rom.z64 out of.
+# rom/filesystem/ is the DragonFS root the root `rom` target stages with
+# tools/pack_catalog.py: stars.bin there is generated from data/bsc5.dat.gz by
+# `make rom` and deleted by `make clean`, so it is build output, never an input.
+rom/filesystem/
 *.z64
 *.v64
 *.n64
