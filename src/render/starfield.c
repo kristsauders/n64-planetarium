@@ -43,6 +43,20 @@
  * screen's top edge is the high-altitude edge of the field, and a star higher
  * in the sky than the look direction always gets a smaller row than it.
  *
+ * The cached path (starfield_unit_vector, starfield_build_basis and
+ * starfield_project_vector) is the same maths split around the trig: the star's
+ * unit vector and the look direction's triad are computed once (at startup and
+ * once per view), the two half-field tangents are stored in the basis, and the
+ * per-star work is then three dot products, a cull on the forward component
+ * alone, and the two tangent-plane divisions -- no sine, no tangent, no atan2
+ * and no square root per star.  The cull is equivalent because the forward
+ * component is cos(separation) on an orthonormal basis with a unit star vector,
+ * which is exactly where step 3 culls, once the component is compared against
+ * the float32 rounding band of the dot product that builds it (a star aimed at
+ * the asymptote never produces an exact 0 there); the divisions use the same
+ * float32 expressions, so the two paths report the same star_screen.
+ * starfield_project stays the reference the harnesses compare it against.
+ *
  * The magnitude layer (starfield_magnitude_scale) is a linear map, not a photometric
  * one: the packed vmag range is clamped onto [STARFIELD_MAG_DIM, STARFIELD_MAG_BRIGHT]
  * and walked as one float32 fraction from one breakpoint to the other, which sizes
@@ -96,28 +110,42 @@
 /* The bound src/render/starfield.h names STARFIELD_RANGE_ALTITUDE_DEGREES. */
 #define STARFIELD_RANGE_ALTITUDE_DEGREES 90.0f
 
-/* A unit direction in the site's local frame: north, east, up. */
-struct enu {
-    float north;
-    float east;
-    float up;
-};
+/* The forward-component band starfield_project_vector culls inside.  The
+ * forward component is cos(separation), so the 90 degree asymptote sits at
+ * forward_component == 0; a star aimed at the asymptote reaches it as a number
+ * of the order of the float32 rounding of the three sinf/cosf products and the
+ * dot product that built it (a few times 1e-7 at most), never as an exact 0.
+ * STARFIELD_CULL_DEGREES on the reference path culls that star because
+ * atan2f of the transverse magnitude over such a component is pi/2 there, and
+ * this band is the same decision taken on the component itself: inside it the
+ * tangent-plane coordinate is at least 1e6 px from the screen centre, so every
+ * star it culls is far off the 320x240 screen and the two paths report the same
+ * invisible, zeroed record. */
+#define STARFIELD_CULL_FORWARD_EPSILON 1e-6f
 
-static float enu_dot(const struct enu *a, const struct enu *b)
+/* A unit direction in the site's local frame: north, east, up.  It is the
+ * struct src/render/starfield.h exposes as struct star_unit_vector; the private
+ * name is kept so the maths below reads as it always did, and one struct serves
+ * both the internal triad and the public basis, with no cast between them. */
+typedef struct star_unit_vector enu;
+
+static float enu_dot(const enu *a, const enu *b)
 {
     return a->north * b->north + a->east * b->east + a->up * b->up;
 }
 
-/* The unit vector of an alt/az place: the inverse of what src/sky/coords.c
- * builds the alt/az out of, so the frame used here is the frame the star was
- * produced in. */
-static void star_unit_vector(float altitude_degrees, float azimuth_degrees,
-                             struct enu *out)
+void starfield_unit_vector(float altitude_degrees, float azimuth_degrees,
+                           struct star_unit_vector *out)
 {
     const float altitude_radians = sky_deg_to_rad(altitude_degrees);
     const float azimuth_radians = sky_deg_to_rad(azimuth_degrees);
     const float cos_altitude = sky_cosf(altitude_radians);
 
+    assert(out != NULL);
+
+    /* The unit vector of an alt/az place: the inverse of what src/sky/coords.c
+     * builds the alt/az out of, so the frame used here is the frame the star was
+     * produced in. */
     out->north = cos_altitude * sky_cosf(azimuth_radians);
     out->east = cos_altitude * sky_sinf(azimuth_radians);
     out->up = sky_sinf(altitude_radians);
@@ -129,7 +157,7 @@ static void star_unit_vector(float altitude_degrees, float azimuth_degrees,
  * are mutually perpendicular for every look altitude in [0, 90], and right is
  * horizontal, which is what keeps the horizon level on the screen. */
 static void look_basis(float altitude_degrees, float azimuth_degrees,
-                       struct enu *forward, struct enu *right, struct enu *up)
+                       enu *forward, enu *right, enu *up)
 {
     const float altitude_radians = sky_deg_to_rad(altitude_degrees);
     const float azimuth_radians = sky_deg_to_rad(azimuth_degrees);
@@ -154,10 +182,10 @@ static void look_basis(float altitude_degrees, float azimuth_degrees,
 void starfield_project(const struct sky_altaz *star,
                        const struct star_view *view, struct star_screen *out)
 {
-    struct enu star_vector;
-    struct enu forward;
-    struct enu right;
-    struct enu up;
+    enu star_vector;
+    enu forward;
+    enu right;
+    enu up;
     float forward_component;
     float right_component;
     float up_component;
@@ -170,7 +198,7 @@ void starfield_project(const struct sky_altaz *star,
     assert(view != NULL);
     assert(out != NULL);
 
-    star_unit_vector(star->altitude_degrees, star->azimuth_degrees, &star_vector);
+    starfield_unit_vector(star->altitude_degrees, star->azimuth_degrees, &star_vector);
     look_basis(view->altitude_degrees, view->azimuth_degrees, &forward, &right, &up);
 
     forward_component = enu_dot(&star_vector, &forward);
@@ -214,6 +242,70 @@ void starfield_project(const struct sky_altaz *star,
     /* A NaN comparison is false, so an out-of-range or non-finite coordinate --
      * only reachable from input outside the documented ranges -- lands in the
      * invisible branch rather than being drawn at a garbage pixel. */
+    out->visible = (out->x >= 0.0f && out->x <= STARFIELD_SCREEN_MAX_X
+                    && out->y >= 0.0f && out->y <= STARFIELD_SCREEN_MAX_Y) ? 1 : 0;
+}
+
+void starfield_build_basis(const struct star_view *view, struct star_basis *out)
+{
+    assert(view != NULL);
+    assert(out != NULL);
+
+    look_basis(view->altitude_degrees, view->azimuth_degrees, &out->forward,
+               &out->right, &out->up);
+
+    /* The two tangents of the fixed 90 x 67.5 degree view, stated once here
+     * rather than per star: they are the same float32 expressions
+     * starfield_project evaluates on every call, which is why the cached path
+     * and the reference path land on the same pixel. */
+    out->tan_half_fov_x = tanf(sky_deg_to_rad(STARFIELD_FOV_X_DEGREES * 0.5f));
+    out->tan_half_fov_y = tanf(sky_deg_to_rad(STARFIELD_FOV_Y_DEGREES * 0.5f));
+}
+
+void starfield_project_vector(const struct star_unit_vector *vec,
+                              const struct star_basis *basis,
+                              struct star_screen *out)
+{
+    float forward_component;
+    float right_component;
+    float up_component;
+
+    assert(vec != NULL);
+    assert(basis != NULL);
+    assert(out != NULL);
+
+    forward_component = enu_dot(vec, &basis->forward);
+    right_component = enu_dot(vec, &basis->right);
+    up_component = enu_dot(vec, &basis->up);
+
+    out->size = STARFIELD_SIZE_MIN;
+
+    /* The cull on the forward component alone: on an orthonormal basis with a
+     * unit star vector the forward component is cos(separation), so it is not
+     * clearly positive exactly when the separation reaches the 90 degree
+     * asymptote starfield_project culls at.  A star on the asymptote or past it
+     * has no finite tangent-plane coordinate, so no division is done at all: x
+     * and y stay 0 and the record stays finite, exactly as starfield_project
+     * leaves it.  The band is the float32 rounding of the dot product that
+     * builds the component, which is what makes the two paths agree on the
+     * exactly-90 degree cases (STARFIELD_CULL_FORWARD_EPSILON). */
+    if (forward_component <= STARFIELD_CULL_FORWARD_EPSILON) {
+        out->x = 0.0f;
+        out->y = 0.0f;
+        out->visible = 0;
+        return;
+    }
+
+    out->x = STARFIELD_SCREEN_HALF_WIDTH
+             + (right_component / forward_component)
+               * (STARFIELD_SCREEN_HALF_WIDTH / basis->tan_half_fov_x);
+    /* The vertical term is subtracted for the same reason starfield_project
+     * subtracts it: screen rows grow downward, so the up component moves a star
+     * towards row 0. */
+    out->y = STARFIELD_SCREEN_HALF_HEIGHT
+             - (up_component / forward_component)
+               * (STARFIELD_SCREEN_HALF_HEIGHT / basis->tan_half_fov_y);
+
     out->visible = (out->x >= 0.0f && out->x <= STARFIELD_SCREEN_MAX_X
                     && out->y >= 0.0f && out->y <= STARFIELD_SCREEN_MAX_Y) ? 1 : 0;
 }

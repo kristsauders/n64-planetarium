@@ -32,7 +32,7 @@ SPECS_README = SPECS_DIR / "README.md"
 TICKET_ARTIFACTS = ROOT / ".ticket"
 
 # The recorded tickets: the index rows and the spec copies must move together.
-RECORDED_TICKETS = ("N64P-3", "N64P-4")
+RECORDED_TICKETS = ("N64P-3", "N64P-4", "N64P-9")
 
 # The one-sentence summary each index row carries, as approved for that ticket.
 EXPECTED_SUMMARY = {
@@ -40,6 +40,19 @@ EXPECTED_SUMMARY = {
         "Adds an automated ares/Xvfb/ImageMagick screenshot smoke gate and fixes "
         "the all-black first ROM picture."
     ),
+    "N64P-9": (
+        "Measures per-stage frame cost (projection, star drawing, text, total) in "
+        "emulated CPU ticks with RDP sync, then cuts projection and draw cost via "
+        "precomputed star vectors, a cull before division, cached redraws when the "
+        "view is idle, and conditional brightness batching toward 60 fps."
+    ),
+}
+
+# The title each index row carries for its ticket.
+EXPECTED_TITLE = {
+    "N64P-3": "First ROM: packed star catalog and a pannable star field",
+    "N64P-4": "Emulator smoke test (ares screenshot) and hardware fixes",
+    "N64P-9": "60 fps star field: measure and cut per-frame cost",
 }
 
 # SHA-256 of every committed spec copy, taken from the `.ticket/` artifacts at
@@ -49,6 +62,8 @@ RECORDED_SHA256 = {
     "N64P-3-interview.yaml": "9c16776536d08a3758e5eea93ee15c60c068c3593983501b2cd9b949445f589a",
     "N64P-4-prd.yaml": "11e2b6dff3ef8a27bda091d4db9029bd112ba62a184de7f1b5f99ad38bf50019",
     "N64P-4-interview.yaml": "04e55df48d2cdb7d833da0d1a04d99012549317cac28dd652e57fdffeadd3254",
+    "N64P-9-prd.yaml": "b92bbe9c26d13c69e16421dc3b91995af2af45c2f730b92c158702f5addcd1fc",
+    "N64P-9-interview.yaml": "86b837881960b6d2384f93d181a6f44b5d0c00021ecd238a0c2b739f00f459aa",
 }
 
 TICKET_ID_RE = re.compile(r"N64P-\d+")
@@ -83,6 +98,23 @@ def test_specs_readme_n64p4_row_carries_the_approved_summary() -> None:
     assert cells[2] == EXPECTED_SUMMARY["N64P-4"], cells
 
 
+def test_specs_readme_n64p9_row_is_present_and_approved() -> None:
+    """The acceptance criterion itself: grep -q '^| N64P-9 |' docs/specs/README.md."""
+    text = SPECS_README.read_text(encoding="utf-8")
+    assert any(line.startswith("| N64P-9 |") for line in text.splitlines()), text
+    cells = _index_rows()["N64P-9"]
+    assert cells[1] == EXPECTED_TITLE["N64P-9"], cells
+    assert cells[2] == EXPECTED_SUMMARY["N64P-9"], cells
+
+
+def test_adding_a_row_leaves_the_earlier_rows_untouched() -> None:
+    rows = _index_rows()
+    for ticket, title in EXPECTED_TITLE.items():
+        assert rows[ticket][1] == title, rows[ticket]
+    for ticket, summary in EXPECTED_SUMMARY.items():
+        assert rows[ticket][2] == summary, rows[ticket]
+
+
 def test_every_indexed_ticket_has_both_spec_copies() -> None:
     for ticket in _index_rows():
         for suffix in ("prd.yaml", "interview.yaml"):
@@ -111,21 +143,32 @@ def test_spec_copy_is_plain_text(name: str) -> None:
     assert len(text.splitlines()) > 10, f"{name} is too short to be the {name} record"
 
 
+def _artifact_ticket(source: Path) -> str | None:
+    """The ticket a `.ticket/` artifact declares, so a present artifact is never
+    byte-compared against another ticket's copy."""
+    for line in source.read_text(encoding="utf-8").splitlines():
+        match = re.match(r"^ticket_id:\s*(\S+)\s*$", line)
+        if match:
+            return match.group(1)
+    return None
+
+
 def test_spec_copies_are_identical_to_the_ticket_artifacts_while_present() -> None:
     """The acceptance criterion itself: cmp .ticket/<artifact> docs/specs/<copy>."""
     checked = 0
-    for artifact, copy_name in (
-        ("prd.yaml", "N64P-4-prd.yaml"),
-        ("interview.yaml", "N64P-4-interview.yaml"),
-    ):
-        source = TICKET_ARTIFACTS / artifact
-        if not source.is_file():
-            continue
-        copy = SPECS_DIR / copy_name
-        assert copy.read_bytes() == source.read_bytes(), (
-            f"{copy} differs from {source}: the copy must be byte-identical."
-        )
-        checked += 1
+    for ticket in RECORDED_TICKETS:
+        for artifact, copy_name in (
+            ("prd.yaml", f"{ticket}-prd.yaml"),
+            ("interview.yaml", f"{ticket}-interview.yaml"),
+        ):
+            source = TICKET_ARTIFACTS / artifact
+            if not source.is_file() or _artifact_ticket(source) != ticket:
+                continue
+            copy = SPECS_DIR / copy_name
+            assert copy.read_bytes() == source.read_bytes(), (
+                f"{copy} differs from {source}: the copy must be byte-identical."
+            )
+            checked += 1
     assert checked, (
         "neither .ticket/prd.yaml nor .ticket/interview.yaml is present, so no "
         "byte-comparison ran; the digest gate above is what stands in for it."

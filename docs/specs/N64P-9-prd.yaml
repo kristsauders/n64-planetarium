@@ -1,0 +1,483 @@
+schema_version: 1
+ticket_id: N64P-9
+artifact: prd
+status: approved
+source_interview:
+  content_sha256: 86b837881960b6d2384f93d181a6f44b5d0c00021ecd238a0c2b739f00f459aa
+product:
+  problem_statement: >-
+    The N64P-3 star field ROM shows ~115-184 ms per frame in ares while its target is 60 fps (<= 16.7 ms/frame). The
+    README attributes this to lavapipe Vulkan shader compile, but that is unproven: ares pauses emulated time while the
+    host is busy, and the first frame reads 16.7 ms. This ticket decides the question with host-independent emulated CPU
+    ticks and RDP sync, then cuts the ROM's own biggest costs if the ticks prove them, and reports before/after numbers.
+  target_users:
+    - Developer maintaining the star field ROM and its frame budget
+    - Operator validating frame rate on real N64 hardware
+    - Future tickets building rendering on a measured cost baseline
+scope:
+  in_scope:
+    - >-
+      Per-stage ROM timing (projection, star drawing, text, total) measured with libdragon hardware ticks and rspq_wait
+      or rdpq_sync_full, logged with debugf once per second, permanently
+    - Before/after measurement records in docs/specs and a before/after table in README.md
+    - >-
+      Correcting or confirming the README lavapipe attribution with tick evidence, including why the first frame reads
+      16.7 ms and later frames ~115 ms
+    - >-
+      Projection cost reduction: precompute each star's unit vector once at startup; per frame build the 3x3 view basis
+      once; per star only dot products, a cheap forward-component cull before any division, and two divisions for the
+      gnomonic projection
+    - >-
+      View-idle redraw: when the stick is in the deadzone and the view stamp is unchanged, reuse cached screen positions
+      instead of re-projecting
+    - >-
+      Conditional brightness batching: quantise grey to <= 8 levels, sort stars by level once at startup, change
+      rdpq_set_fill_color only on level change — only if measurement shows per-star colour changes matter
+    - >-
+      Host tests for every new projection/cache path compared against the existing one within a stated tolerance,
+      keeping make test, make test-c, make rom and make smoke green
+    - >-
+      Compile-time simulated stick input (fixed frame count) so the panning case is measurable before and after
+      optimization without new controls
+  out_of_scope:
+    - Dropping visible/faint stars to reach the frame target
+    - New user controls or UI changes
+    - >-
+      Changing ares settings, smoke pipeline constants, or screenshot checker thresholds beyond a recorded
+      brightness-quantisation Decision
+    - Creating docs/HARDWARE.md or performing real-hardware measurement (operator follow-up, CFU1)
+    - Fixing lavapipe/ares host-side shader compile cost
+technical_requirements:
+  architecture_constraints:
+    - >-
+      Acceptance metric is the emulated tick total per frame (CPU stage ticks + RDP draw ticks), host-speed independent;
+      ares wall-clock frame time is reported, never gates. Decision: from interview Q01; ares stops emulated time while
+      the host is busy, so its readout is not a CPU measurement.
+    - >-
+      Console math stays single precision (float, sinf/cosf/tanf/atan2f via src/sky/coords.c wrappers); no double in
+      per-frame paths.
+    - >-
+      Only libdragon APIs verified in /opt/libdragon-src/include: TICKS_READ, TICKS_SINCE, TICKS_TO_MS, get_system_ticks
+      (n64sys.h:226/244/278/342), rspq_wait (rspq.h:713), rdpq_sync_full (rdpq.h:1437), debugf (debug.h:216),
+      display_get_delta_time (display.h:466). No new API may be invented.
+    - >-
+      src/render/starfield.c keeps its include allow-list (stddef.h, math.h, assert.h, src/sky/sky.h,
+      src/render/starfield.h) and stays libdragon/ROM-free.
+    - >-
+      main() frame loop keeps its pinned token order: rdpq_attach_clear, rdpq_set_mode_fill, draw_stars(),
+      rdpq_text_printf, rdpq_detach_show (tests/test_rom_source.py:502).
+    - 'Frame loop allocates nothing: new tables are static arrays alongside g_stars/g_sky_stars (rom/main.c:71,130).'
+    - >-
+      No per-frame debugf spam: stage timing lines rate-limited to one per second via tick comparisons so their cost is
+      not measurable. rom/Makefile must keep debugf live (it is a no-op only when compiled out, debug.h:237-238).
+    - >-
+      Preserve N64P-4 gate wiring: make test keeps only lint+vectors-check prerequisites; smoke stays separate; ROM
+      build only via $(MAKE) -C rom; no ROM link input in root recipes.
+  data_model:
+    - >-
+      Startup precompute, after sky_precompute(): per kept star its unit vector in the site north/east/up frame
+      (star_unit_vector, src/render/starfield.c:114), its vmag, point size, and grey level, in static arrays sized
+      STARS_MAX_RECORDS.
+    - >-
+      Startup sort by grey level so the draw loop visits stars level by level and changes the fill colour at most once
+      per level.
+    - 'Per frame: one 3x3 view basis (forward/right/up) built once from star_view, reused for every star.'
+    - >-
+      Draw cache: static screen position/size/visible array plus a view-identity stamp (azimuth, altitude); cache
+      recomputed only when the stamp changes.
+    - >-
+      Decision: brightness quantisation, if needed, uses <= 8 grey levels spanning STARS_GREY_MIN..STARS_GREY_MAX
+      (rom/main.c:105-106); starfield_magnitude_scale's 1..3 px size mapping stays unchanged.
+  api_contracts:
+    - >-
+      starfield_project, starfield_magnitude_scale and starfield_apply_view keep their declared contracts in
+      src/render/starfield.h (centre at (160,120), visible 0 for > 90 deg separation or off-screen, x/y 0 for culled,
+      never NaN/inf, size 1..3 px).
+    - >-
+      New host-testable entry points (names finalised in code, contract fixed here): build the view basis once from a
+      star_view; project one precomputed unit vector through that basis into star_screen with the same cull,
+      screen-mapping and visible rules as starfield_project.
+    - >-
+      New paths must be reachable from tests/c/render_main.c and tests/c/pipeline_main.c so the host gates exercise the
+      same code the ROM runs.
+    - Stage timing exposed only as debug log lines, not as a new API.
+  security_constraints:
+    - >-
+      No new failure path may bypass fail()'s on-screen report contract; measurement code must not add silent error
+      swallowing.
+    - No target reaches the network; nothing downloads or fetches (Makefile network-token gate).
+  performance_constraints:
+    - >-
+      Target: emulated tick total per frame <= 16.7 ms (TICKS_TO_MS) at the opening view (azimuth 180, altitude 30) and
+      while panning.
+    - >-
+      Fallback when unreachable after allowed optimisations: document the measured limit and best achievable time; a
+      stable ~33 ms (30 fps) is an acceptable fallback (Q03).
+    - >-
+      Steady-state per-star work: three dot products plus a forward-component cull and two divisions; no per-star trig,
+      no per-star atan2, no per-star sqrt in the cached path.
+    - Fill-colour changes per frame bounded by grey levels present (<= 8).
+    - >-
+      Tolerance for new-vs-existing projection comparison: |dx| <= 0.05 px and |dy| <= 0.05 px on 320x240, identical
+      visible flags, identical size and grey per star. Write this tolerance next to the test.
+  reliability_constraints:
+    - >-
+      The rendered picture must not change except through a recorded brightness-quantisation Decision; make smoke keeps
+      passing and tools/check_screenshot.py calibration stays meaningful.
+    - 'Measurement code must not change what is drawn: timing reads counters, does not reorder or skip draws.'
+    - >-
+      Timing stays permanently in the ROM (rate-limited once per second), so later tickets can re-measure without
+      re-instrumenting.
+  error_handling_rules:
+    - >-
+      If ticks show the ROM already <= 16.7 ms: change no rendering code, keep the readout, document the evidence, and
+      correct README.md with the confirmed diagnosis.
+    - >-
+      Culled or off-screen stars are reported visible 0 with x/y 0 and never drawn; NaN comparisons stay false so
+      garbage coordinates are not drawn.
+    - >-
+      If a measured stage is negative or absurd (tick wrap, RDP sync artefact), log it as measured and explain it in the
+      spec record rather than silently dropping the number.
+    - >-
+      If the tick target cannot be met without dropping stars, report the limit reached and the measured best instead of
+      forcing the number.
+  tooling_assumptions:
+    - >-
+      Gates are the repository's own: make test (lint, vectors-check, pytest, test-c), make rom, make smoke; documented
+      in README.md and pinned by tests/test_make_gate*.py.
+    - >-
+      ROM builds need N64_INST (default /opt/libdragon) and its n64.mk; libdragon source for API lookups is
+      /opt/libdragon-src/include.
+    - >-
+      make smoke needs ares, Xvfb, ImageMagick (import/convert) and xwininfo; a missing Vulkan RDP is an environment gap
+      that exits 2 (SMOKE_RDP_GUARD).
+    - >-
+      Panning measurement uses a compile-time flag in the ROM build (no new controls); the ares log
+      build/ares_stdout.log carries the stage lines for the report.
+epics:
+  - id: EPIC-1
+    title: Host-independent per-stage cost measurement
+    objective: >-
+      Prove with emulated CPU ticks and an RDP sync whether the ROM's own CPU + RDP work already fits 16.7 ms, and
+      record the before numbers for both the opening view and panning.
+    implementation_steps:
+      - >-
+        Read TICKS_READ / TICKS_SINCE / TICKS_TO_MS / get_system_ticks from /opt/libdragon-src/include/n64sys.h and
+        rspq_wait from rspq.h (rdpq_sync_full at rdpq.h:1437 is the documented alternative) before writing any timing
+        code.
+      - >-
+        Instrument rom/main.c frame stages (projection, star drawing incl. RDP, text, total) with tick deltas; measure
+        the draw stage with rspq_wait before reading its end tick.
+      - >-
+        Emit one rate-limited debugf line per second with per-stage ticks and ms plus display_get_delta_time; update
+        tests/test_rom_source.py so the frame-loop quiet gate allows exactly that line while startup stage lines and
+        frame-loop order stay pinned.
+      - >-
+        Add a compile-time simulated-stick define (e.g. SIMULATED_PAN_FRAMES) that feeds stick_delta_degrees a fixed
+        delta for N frames, default off, so ares measures a fixed pan sequence without new controls.
+      - >-
+        Record the before numbers (opening view and panning) in docs/specs/N64P-9-measurements.md; Decision: a named
+        measurements file sits beside the interview/PRD copies because docs/specs/README.md names only those two and the
+        ticket requires recording in docs/specs.
+    user_stories:
+      - id: US-1
+        title: Per-stage tick timing in the ROM log
+        acceptance_criteria:
+          - >-
+            Ares stdout shows a stage timing line at most once per second with projection, star-draw, text and total
+            ticks plus ms
+          - >-
+            Ticks come only from n64sys.h macros/functions; the draw stage is bounded by rspq_wait (or rdpq_sync_full);
+            no invented API appears in rom/main.c
+          - The three startup stage lines from N64P-4 remain and the frame loop keeps its pinned token order
+          - make rom and make smoke pass with the timing in place
+        implementation_steps:
+          - Add static tick variables and a once-per-second gate driven by TICKS_SINCE around the existing frame stages
+          - >-
+            Wrap draw_stars() with a start tick, rspq_wait(), end tick so RDP cost is separated from CPU projection
+            cost, but only on the once-per-second measurement frame; other frames must not call rspq_wait, so the sync
+            does not serialise CPU and RDP in normal running
+          - Update the debugf-count/frame-loop assertions in tests/test_rom_source.py to match the rate-limited line
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - rom
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+      - id: US-2
+        title: Before measurements and the ares readout explained
+        acceptance_criteria:
+          - >-
+            docs/specs/N64P-9-measurements.md holds before numbers for the opening view and for panning, per stage and
+            total
+          - >-
+            README states whether the emulated tick total is under or over 16.7 ms and whether the ROM or lavapipe owns
+            the ~115 ms readout
+          - >-
+            The 16.715 ms first frame vs ~115 ms later frames is explained with evidence (display_get_delta_time
+            semantics and the lavapipe compile stall lines)
+        implementation_steps:
+          - Run make smoke, extract the stage timing lines from build/ares_stdout.log, tabulate them
+          - 'Cross-check against the on-screen readout and the ''[WARN]: Stalled compile'' lines in the same log'
+          - Write the before table into docs/specs/N64P-9-measurements.md before any rendering change
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+      - id: US-7
+        title: Compile-time simulated-pan build for panning measurements
+        acceptance_criteria:
+          - >-
+            A compile-time define (e.g. SIMULATED_PAN_FRAMES) feeds a fixed delta into stick_delta_degrees for N frames,
+            default off; no new runtime control is added
+          - >-
+            The same once-per-second tick line reports panning totals alongside the opening view, enabling before/after
+            pan comparison
+          - make rom builds both the default and the simulated-pan binary
+        implementation_steps:
+          - >-
+            Decision: add a rom/Makefile define (SIMULATED_PAN_FRAMES) that feeds starfield_apply_view a fixed
+            azimuth/altitude delta for N frames; default 0 (off).
+          - Reuse the same stage tick brackets so panning and idle runs are directly comparable
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - rom
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+  - id: EPIC-2
+    title: Cut the measured projection cost
+    objective: >-
+      Remove per-star trig and re-projection so steady-state per-star work is dot products plus two divisions, within
+      the existing projection geometry. CONDITIONAL (interview Q01): only if the EPIC-1 before-measurement shows the
+      tick total over 16.7 ms at the opening view or while panning; otherwise skip this epic, change no rendering code,
+      and record that finding in docs/specs/N64P-9-measurements.md.
+    implementation_steps:
+      - >-
+        Extend src/render/starfield.c/h with a view-basis builder and a unit-vector projection sharing
+        starfield_project's cull and screen mapping; keep starfield_project intact as the reference path.
+      - >-
+        Precompute each star's unit vector, size and grey at startup in rom/main.c statics; build the view basis once
+        per frame; cull with the forward component before dividing.
+      - >-
+        Cache screen positions keyed on the view stamp (azimuth+altitude); skip re-projection while the stick is in the
+        deadzone.
+      - >-
+        Add host harness cases comparing the vector/basis path to starfield_project at the stated tolerance, and a
+        panning case via the compile-time simulated-stick flag.
+    user_stories:
+      - id: US-3
+        title: Precomputed unit vectors with a per-frame view basis
+        acceptance_criteria:
+          - >-
+            Only taken when the EPIC-1 before-measurement shows the tick total over 16.7 ms; otherwise this story
+            records that finding and changes no code
+          - >-
+            No per-star trig, atan2 or sqrt remains in the frame draw path for a star list whose vectors were
+            precomputed
+          - A star on the far hemisphere (forward component <= 0) is culled by the dot-product test and is never divided
+          - >-
+            New path matches starfield_project within 0.05 px with identical visible flags and identical sizes, on the
+            packed catalog at the opening view
+          - Visible and drawn star counts, positions, sizes and greys in tests/c/pipeline_main.c are unchanged
+          - make test, make test-c and make rom pass
+        implementation_steps:
+          - >-
+            Add the basis builder and vector projection to src/render/starfield.c with the same allow-listed includes
+            and float32 literals
+          - Fill a static vector/size/grey table in sky_precompute() and a per-frame basis in the frame loop
+          - >-
+            Extend tests/c/render_main.c and tests/c/starfield_main.c with paired old/new projection cases and the
+            tolerance assertion; update tests/test_render_starfield_c.py expectations
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test-c
+      - id: US-4
+        title: Idle-view cached redraw
+        acceptance_criteria:
+          - Only taken when the before-measurement shows projection over budget; otherwise recorded as not needed
+          - >-
+            With the stick in the deadzone, the projection stage tick total drops to a redraw of cached positions and
+            the drawn picture is identical
+          - >-
+            Any view change (stick outside deadzone, or clamping/wrapping) invalidates the cache and the field is
+            re-projected that frame
+          - >-
+            The measured panning case (compile-time simulated stick, fixed frame count) is reported alongside the idle
+            case
+        implementation_steps:
+          - Store a static star_screen cache plus a view-identity stamp (azimuth+altitude) in rom/main.c
+          - >-
+            Compare the current star_view with the cached stamp after starfield_apply_view and re-project only on
+            mismatch
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+  - id: EPIC-3
+    title: Conditional fill-colour batching
+    objective: >-
+      Reduce RDP state changes only if the measurement shows per-star rdpq_set_fill_color is a top cost, never by
+      dropping stars.
+    implementation_steps:
+      - >-
+        Rank stages by measured tick cost; act on fill colour only if it is a top cost (Q02: keep the existing mapping
+        otherwise).
+      - >-
+        Quantise grey to <= 8 levels spanning STARS_GREY_MIN..STARS_GREY_MAX and sort the star table by level once at
+        startup.
+      - >-
+        Change rdpq_set_fill_color only when the level changes while drawing in level order; sizes stay from
+        starfield_magnitude_scale.
+      - >-
+        If quantisation is used, regenerate the affected host harness expectations and recalibrate the smoke lit-pixel
+        calibration, recorded as a Decision in docs/specs/N64P-9-measurements.md.
+    user_stories:
+      - id: US-5
+        title: Grey-level sorted drawing
+        acceptance_criteria:
+          - >-
+            Only taken when the tick measurement shows per-star colour changes matter; otherwise the existing per-star
+            mapping is untouched and the story records that finding
+          - At most 8 fill-colour changes per frame, and no star is dropped or resized
+          - >-
+            Host harness expectations and the smoke checker calibration are updated in the same commit as the Decision,
+            and both gates pass
+          - The smoke picture is unchanged apart from the recorded quantisation difference
+        implementation_steps:
+          - >-
+            Sort the static star table by grey level in sky_precompute() (brightest-first file order is preserved inside
+            a level)
+          - Track the current level in draw_stars() and set the fill colour on change only
+          - >-
+            Update tests/c/pipeline_main.c, tests/test_catalog_render_pipeline.py and tools/check_screenshot.py
+            calibration only if quantisation was taken
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+  - id: EPIC-4
+    title: Report before/after and fix the record
+    objective: >-
+      Publish the measured evidence so the lavapipe claim is either corrected or confirmed, and state the limit if 16.7
+      ms is unreachable.
+    implementation_steps:
+      - >-
+        Collect after numbers (opening view and panning, per stage and total, ticks and the on-screen readout) from make
+        smoke logs.
+      - >-
+        Write a before/after table in README.md and mirror it in docs/specs/N64P-9-measurements.md, replacing the
+        unproven lavapipe attribution with the tick evidence.
+      - >-
+        State the acceptance basis explicitly: emulated tick total gates Done, ares wall-clock is reported only
+        (Decision, Q01).
+      - >-
+        If the target is missed, state the limit hit (CPU math, RDP queue, or host-side RDP) and the measured best, with
+        30 fps documented as the acceptable fallback.
+    user_stories:
+      - id: US-6
+        title: Before/after frame-time report and README correction
+        acceptance_criteria:
+          - >-
+            README.md contains a before/after table with per-stage ticks, the tick total, and the ares readout for the
+            opening view and for panning
+          - >-
+            README's lavapipe paragraph is either confirmed or corrected by the tick evidence, including the first-frame
+            16.715 ms observation
+          - The report names the acceptance metric (tick total) and, if over budget, the limit hit and the measured best
+          - make test, make rom and make smoke pass at the final commit, and tests/test_readme.py still passes
+        implementation_steps:
+          - Copy the measured tables from build/ares_stdout.log into README.md and the spec measurement file
+          - Keep the on-screen frame-time readout in the ROM unchanged
+          - Re-run the three gates at the final commit and record their results
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - rom
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+risks:
+  - >-
+    Unresolved contradiction kept open: the ticket's Done-when names the ares frame time (<= 16.7 ms) while interview
+    Q01 names the emulated tick total as the acceptance number. This PRD gates on ticks and reports both; LoopTroop
+    should reconcile the ticket wording.
+  - >-
+    ares may keep presenting ~115 ms even when the ROM's tick total is well under 16.7 ms, because lavapipe spends ~159
+    ms compiling compute shaders and ares stops emulated time while the host is busy.
+  - >-
+    rspq_wait() serialises CPU and RDP, so the measured draw cost can exceed the true overlapped cost; the spec record
+    must note that measurement synchronisation.
+  - >-
+    tests/test_rom_source.py currently forbids per-frame debugf in the frame loop; the gate must be loosened
+    deliberately for the rate-limited timing line without losing the startup-stage and frame-loop-order guarantees.
+  - >-
+    Brightness quantisation can shift tools/check_screenshot.py's calibration (currently 977 lit of 69120 pixels,
+    non-black fraction 0.0233); recalibration must be recorded, not silently absorbed.
+  - >-
+    Real-hardware numbers may disagree with emulated ticks; per CFU1 the operator records them later in
+    docs/HARDWARE.md, which is out of this ticket.
+  - >-
+    16.7 ms may be unreachable for the full catalog above the horizon without dropping stars; then the 30 fps fallback
+    and the measured best are the deliverable.
+approval:
+  approved_by: user
+  approved_at: '2026-12-02T09:06:58.652Z'

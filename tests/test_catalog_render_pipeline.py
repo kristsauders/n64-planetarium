@@ -30,7 +30,16 @@ catalog data:
    lines as its own `drawn` count, and those lines reproduce the aggregate x/y/size
    bounds it reports -- the per-star list is what the known-good screenshot fixture of
    tests/test_screenshot_checker.py is built from and what MIN_LIT_PIXELS is calibrated
-   against.
+   against;
+* the harness then replays that night through the idle-view cache rom/main.c keeps
+   (a startup table of unit vectors, sizes and greys, a look-direction stamp, and a
+   rebuild only when the look direction changed), over five frames -- the opening view,
+   a frame with the stick in its deadzone, a stick push, a push that wraps azimuth past
+   360, and a push that clamps altitude at 90 followed by one more frame against that
+   clamp -- and compares every one of them against the uncached pass at the same look
+   direction: same drawn count, same visible flags and greys, and every rectangle edge
+   within 0.05 px, while the deadzone frame and the clamped frame reuse the cache and
+   the three moving frames rebuild it.
 
 Run with `python3 -m pytest -q tests/test_catalog_render_pipeline.py` or as part of
 `make test`.  Only the host C compiler, the committed catalog and the src/ units are
@@ -107,8 +116,34 @@ STAR_RE = re.compile(
     re.MULTILINE,
 )
 
+# The frames the idle-view cache mirror replays, in the order the harness replays them,
+# and the deviation docs/specs/N64P-9-prd.yaml allows a projection path newly added to
+# this pipeline from the one it was measured against, per coordinate.
+CACHE_PHASES = ("cache_open", "cache_idle", "cache_push", "cache_wrap", "cache_clamp",
+                "cache_pin")
+CACHE_TOLERANCE_PX = 0.05
+# The per-phase counts the harness prints as integers; without listing them here _values
+# would parse them as floats and a count could hide a fractional part.
+CACHE_INT_KEYS = {f"{phase}_{suffix}" for phase in CACHE_PHASES
+                  for suffix in ("cached_drawn", "uncached_drawn", "mismatches")}
+CACHE_INT_KEYS |= {"cache_kept", "cache_rebuilds", "cache_reuses", "cache_idle_rebuilds",
+                   "cache_idle_reuses", "cache_push_rebuilds", "cache_wrap_rebuilds",
+                   "cache_clamp_rebuilds", "cache_pin_reuses", "cache_reuse_identical"}
+
 INT_KEYS = {"version", "record_size", "record_count", "packed", "visible", "drawn",
-            "star_lines", "near_centre"}
+            "star_lines", "near_centre"} | CACHE_INT_KEYS
+
+# The look directions the paired projection pass walks the packed catalog at: the opening
+# view, then the pushed, wrapped and clamped ones the cache mirror replays.  The band it is
+# held to is CACHE_TOLERANCE_PX above -- the one the PRD states for new-vs-existing
+# projection -- and the same rule about integer counts applies to its keys.
+PAIR_PHASES = ("pair_open", "pair_push", "pair_wrap", "pair_clamp")
+PAIR_CULLED_PHASES = ("pair_open", "pair_push", "pair_wrap")
+PAIR_INT_KEYS = {f"{phase}_{suffix}" for phase in PAIR_PHASES
+                 for suffix in ("cases", "old_drawn", "new_drawn", "culled", "mismatches")}
+PAIR_INT_KEYS |= {"pair_cases", "pair_culled", "pair_mismatches"}
+
+INT_KEYS |= PAIR_INT_KEYS
 
 
 def _compiler() -> str:
@@ -238,7 +273,9 @@ def test_pipeline_harness_is_a_host_mirror_of_the_rom_pipeline() -> None:
                       "skyfield"):
         assert forbidden not in text, f"tests/c/pipeline_main.c reaches {forbidden}"
     for entry_point in ("sky_time_build(", "sky_precess(", "sky_altaz_from_equatorial(",
-                        "starfield_project(", "starfield_magnitude_scale("):
+                        "starfield_project(", "starfield_magnitude_scale(",
+                        "starfield_unit_vector(", "starfield_build_basis(",
+                        "starfield_project_vector(", "starfield_apply_view("):
         assert entry_point in text, f"the harness never calls {entry_point[:-1]}"
     for number in FIXED_INSTANT:
         assert re.search(rf"\b{number}\b", text), f"the harness omits the instant {number}"
@@ -372,3 +409,114 @@ def test_pipeline_reports_one_line_per_drawn_star(pipeline: dict[str, object]) -
         bound = float(values[f"{name}_min"]), float(values[f"{name}_max"])
         assert abs(min(group) - bound[0]) <= TOL_PRINT, (name, min(group), bound)
         assert abs(max(group) - bound[1]) <= TOL_PRINT, (name, max(group), bound)
+
+
+def test_pipeline_idle_view_cache_replays_the_same_night(pipeline: dict[str, object]) -> None:
+    """The cached redraw draws the night the uncached pass draws.
+
+    For every one of the frames the mirror replays, the cached pass and the uncached
+    reference pass at the same look direction must draw the same number of stars, agree
+    on every visible flag and every grey with no mismatch at all, and put every edge of
+    every rectangle within the 0.05 px the ticket allows -- the harness turns each of
+    those three into a check of its own, so a merely close cache fails it.  The cache
+    holds one slot per kept star, which is the above-horizon count the same run reports.
+    """
+    values = pipeline["values"]
+
+    assert int(values["cache_kept"]) == int(values["visible"]), (
+        values["cache_kept"],
+        values["visible"],
+    )
+    for phase in CACHE_PHASES:
+        cached = int(values[f"{phase}_cached_drawn"])
+        uncached = int(values[f"{phase}_uncached_drawn"])
+        assert cached > 0 and cached == uncached, (phase, cached, uncached)
+        assert int(values[f"{phase}_mismatches"]) == 0, phase
+        for coordinate in ("max_dx", "max_dy"):
+            deviation = float(values[f"{phase}_{coordinate}"])
+            assert 0.0 <= deviation <= CACHE_TOLERANCE_PX, (phase, coordinate, deviation)
+
+
+def test_pipeline_idle_view_cache_rebuilds_only_when_the_view_moved(
+    pipeline: dict[str, object],
+) -> None:
+    """The cache is a look-direction cache, not a frame counter.
+
+    The frame whose stick sat in its deadzone rebuilds nothing and reuses once, and the
+    rectangles it draws are bit-identical to the ones the frame that built the cache drew
+    (`cache_reuse_identical`).  A stick push, a look direction wrapped past 360 degrees
+    and a look direction clamped at 90 degrees each rebuild in the frame they move the
+    view, while a frame still pushing against the 90 degree clamp -- a delta that changes
+    no field of the view once the clamp has taken it -- reuses.  Over the six frames that
+    is four rebuilds and two reuses, with the run ending at azimuth 180 + 3 + 356 - 360 =
+    179 degrees and altitude clamped to 90.
+    """
+    values = pipeline["values"]
+
+    assert int(values["cache_idle_rebuilds"]) == 0, values["cache_idle_rebuilds"]
+    assert int(values["cache_idle_reuses"]) == 1, values["cache_idle_reuses"]
+    assert int(values["cache_reuse_identical"]) == 1, values["cache_reuse_identical"]
+    assert int(values["cache_push_rebuilds"]) == 1, values["cache_push_rebuilds"]
+    assert int(values["cache_wrap_rebuilds"]) == 1, values["cache_wrap_rebuilds"]
+    assert int(values["cache_clamp_rebuilds"]) == 1, values["cache_clamp_rebuilds"]
+    assert int(values["cache_pin_reuses"]) == 1, values["cache_pin_reuses"]
+    assert int(values["cache_rebuilds"]) == 4, values["cache_rebuilds"]
+    assert int(values["cache_reuses"]) == 2, values["cache_reuses"]
+    assert abs(float(values["cache_az_deg"]) - 179.0) <= TOL_PRINT, values["cache_az_deg"]
+    assert abs(float(values["cache_alt_deg"]) - 90.0) <= TOL_PRINT, values["cache_alt_deg"]
+
+
+def test_pipeline_projection_paths_agree_over_the_packed_catalog(
+    pipeline: dict[str, object],
+) -> None:
+    """The ticket's tolerance measured on the catalog bytes rather than on hand-picked
+    cases: at the opening view and at the pushed, wrapped and clamped look directions, every
+    kept star gets the same star_screen from the startup unit vector through the frame basis
+    as from starfield_project -- the same visible flag and the same point size, with |dx| <=
+    0.05 px and |dy| <= 0.05 px -- so the drawn and visible counts the rest of this gate
+    asserts on are counts both paths report.
+
+    The pass also counts the stars whose forward component against the look direction is not
+    positive, which both paths must report invisible with x and y exactly 0: the new path
+    stopped on the sign of one dot product instead of dividing by a component whose tangent
+    plane has no answer.  A look direction clamped at the zenith has none of them -- every
+    kept star is above the horizon and so within 90 degrees of straight up -- so the cull is
+    asserted on each of the three look directions that have some, and on the total.
+    """
+    values = pipeline["values"]
+    kept = int(values["cache_kept"])
+    total_cases = 0
+    total_culled = 0
+
+    for phase in PAIR_PHASES:
+        cases = int(values[f"{phase}_cases"])
+        old_drawn = int(values[f"{phase}_old_drawn"])
+        new_drawn = int(values[f"{phase}_new_drawn"])
+        culled = int(values[f"{phase}_culled"])
+        assert cases == kept, (phase, cases, kept)
+        assert int(values[f"{phase}_mismatches"]) == 0, phase
+        assert 0 < old_drawn == new_drawn <= cases, (phase, old_drawn, new_drawn, cases)
+        assert 0 <= culled < cases, (phase, culled, cases)
+        if phase in PAIR_CULLED_PHASES:
+            assert culled > 0, (phase, culled)
+        for coordinate in ("max_dx", "max_dy"):
+            deviation = float(values[f"{phase}_{coordinate}"])
+            assert 0.0 <= deviation <= CACHE_TOLERANCE_PX, (phase, coordinate, deviation)
+        total_cases += cases
+        total_culled += culled
+
+    assert int(values["pair_cases"]) == total_cases == len(PAIR_PHASES) * kept, values["pair_cases"]
+    assert int(values["pair_mismatches"]) == 0, values["pair_mismatches"]
+    assert int(values["pair_culled"]) == total_culled > 0, values["pair_culled"]
+    for coordinate in ("max_dx", "max_dy"):
+        deviation = float(values[f"pair_{coordinate}"])
+        assert 0.0 <= deviation <= CACHE_TOLERANCE_PX, (coordinate, deviation)
+
+    assert int(values["pair_open_old_drawn"]) == int(values["drawn"]), (
+        values["pair_open_old_drawn"],
+        values["drawn"],
+    )
+    assert int(values["pair_open_new_drawn"]) == int(values["drawn"]), (
+        values["pair_open_new_drawn"],
+        values["drawn"],
+    )

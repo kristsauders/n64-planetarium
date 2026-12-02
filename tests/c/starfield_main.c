@@ -33,14 +33,41 @@
  *      packed breakpoints and everything past them come back as the size bound of
  *      that end (3 px at vmag 0.0 and below, 1 px at vmag 6.5 and above), and the
  *      0.0 .. 6.5 sweep is non-increasing in vmag and strictly decreasing over
- *      every gap of 0.005 magnitudes or more.
+ *      every gap of 0.005 magnitudes or more;
+ *   7. the cached path agrees with the reference one: every projection case is
+ *      run twice, once through starfield_project and once through
+ *      starfield_unit_vector + starfield_build_basis + starfield_project_vector,
+ *      and the two must agree within 0.05 px on both coordinates (PAIR_TOLERANCE_PX),
+ *      with the same visible flag and the same size;
+ *   7b. the same pairing over the views a pan walks the opening view through
+ *      (PAN_DELTAS: the simulated-pan steps of rom/Makefile, and one push that wraps
+ *      azimuth and clamps altitude), over the star places of the projection cases
+ *      above -- including the far-hemisphere ones, whose forward component is not
+ *      positive: those must come back invisible on both paths with x and y exactly 0,
+ *      which is the signature of the cached path's cull on the dot product alone, done
+ *      before and instead of any division (PAIR_CULL_FORWARD_EPSILON);
+ *   8. starfield_unit_vector returns a unit-length vector, and
+ *      starfield_build_basis returns a mutually perpendicular set of unit
+ *      vectors whose forward is that same unit vector of the look alt/az, plus
+ *      two positive, finite half-field tangents;
+ *   9. the cached path over a real catalog: the packed stars.bin the ROM ships is
+ *      read the way rom/main.c reads it, kept stars are the ones above the horizon
+ *      at the fixed instant, and every one of them is projected at the opening
+ *      view both ways -- the old starfield_project way and the
+ *      starfield_unit_vector + starfield_build_basis + starfield_project_vector way
+ *      rom/main.c now runs once per frame -- with the same visible flag, the same
+ *      magnitude-scaled size and coordinates agreeing within PAIR_TOLERANCE_PX.
+ *      argv[1] is the path to that stars.bin, and a missing or malformed one is a
+ *      failure rather than a skipped section.
  *
  * Exit status 0 means every one of those held.  The lines are also the data the
  * Python gate compares against its oracle.
  */
 
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "src/render/starfield.h"
 #include "src/sky/sky.h"
@@ -194,6 +221,390 @@ static void run_projection_cases(void)
     }
 
     printf("projection mismatches %d of %d\n", mismatches, PROJ_CASE_COUNT);
+}
+
+/* The cached path put through the same cases as starfield_project: the star's
+ * unit vector from starfield_unit_vector, the view basis from
+ * starfield_build_basis, and the screen position from starfield_project_vector.
+ * Every case is printed with both results side by side so the Python gate can
+ * compare them too. */
+#define PAIR_TOLERANCE_PX 0.05f
+
+static void run_projection_pair_cases(void)
+{
+    int index;
+    int mismatches = 0;
+
+    for (index = 0; index < PROJ_CASE_COUNT; ++index) {
+        const struct ProjCase *case_data = &PROJ_CASES[index];
+        struct sky_altaz star;
+        struct star_view view;
+        struct star_screen old_screen;
+        struct star_screen new_screen;
+        struct star_unit_vector vec;
+        struct star_basis basis;
+        float dx;
+        float dy;
+        int bad;
+
+        star.altitude_degrees = case_data->star_altitude;
+        star.azimuth_degrees = case_data->star_azimuth;
+        view.altitude_degrees = case_data->view_altitude;
+        view.azimuth_degrees = case_data->view_azimuth;
+
+        starfield_project(&star, &view, &old_screen);
+        starfield_unit_vector(case_data->star_altitude, case_data->star_azimuth, &vec);
+        starfield_build_basis(&view, &basis);
+        starfield_project_vector(&vec, &basis, &new_screen);
+
+        dx = new_screen.x - old_screen.x;
+        dy = new_screen.y - old_screen.y;
+
+        printf("pair index=%d kind=%s view_az=%.6f view_alt=%.6f star_az=%.6f"
+               " star_alt=%.6f old_x=%.6f old_y=%.6f new_x=%.6f new_y=%.6f"
+               " dx=%.6f dy=%.6f old_visible=%d new_visible=%d old_size=%.6f"
+               " new_size=%.6f\n",
+               index, kind_name(case_data->kind), case_data->view_azimuth,
+               case_data->view_altitude, case_data->star_azimuth,
+               case_data->star_altitude, (double)old_screen.x, (double)old_screen.y,
+               (double)new_screen.x, (double)new_screen.y, (double)dx, (double)dy,
+               old_screen.visible, new_screen.visible, (double)old_screen.size,
+               (double)new_screen.size);
+
+        bad = !isfinite(new_screen.x) || !isfinite(new_screen.y)
+              || new_screen.visible != old_screen.visible
+              || new_screen.size != old_screen.size
+              || fabsf(dx) > PAIR_TOLERANCE_PX || fabsf(dy) > PAIR_TOLERANCE_PX;
+        if (bad) {
+            ++mismatches;
+            ++failures;
+            printf("pair mismatch index=%d dx=%.6f dy=%.6f old_visible=%d"
+                   " new_visible=%d old_size=%.6f new_size=%.6f\n",
+                   index, (double)dx, (double)dy, old_screen.visible,
+                   new_screen.visible, (double)old_screen.size,
+                   (double)new_screen.size);
+        }
+    }
+
+    printf("pair mismatches %d of %d\n", mismatches, PROJ_CASE_COUNT);
+}
+
+/* ---------------------------------------------------------------------------
+ * The same pairing over the views a pan walks the opening view through.
+ *
+ * PAIR_CASES above pairs one look direction at a time.  What a frame loop does is
+ * one look direction per frame, and the look direction moves: this section replays
+ * the opening view and the views the pan of rom/main.c reaches, one star set
+ * against six of them, and holds the two paths to PAIR_TOLERANCE_PX on every one.
+ * ------------------------------------------------------------------------- */
+
+/* The look directions, reached one delta at a time through starfield_apply_view as
+ * the frame loop reaches them from the stick.  The first delta is zero, which leaves
+ * the opening view bit-identical -- the same thing that makes the ROM's view cache
+ * reusable.  The next four are the views the simulated pan of rom/Makefile
+ * (SIMULATED_PAN_AZIMUTH_DEGREES 0.5 of azimuth, SIMULATED_PAN_ALTITUDE_DEGREES 0.1
+ * of altitude per frame) reaches after one, two, four and eight frames.  The last is
+ * one long push that carries azimuth past 360 and altitude past 90, so the wrapped
+ * and the clamped look direction a player can pan into are paired too. */
+static const float PAN_DELTAS[][2] = {
+    {0.0f, 0.0f},    {0.5f, 0.1f},   {0.5f, 0.1f},
+    {1.0f, 0.2f},    {2.0f, 0.4f},   {176.0f, 59.2f},
+};
+
+#define PAN_VIEW_COUNT ((int)(sizeof(PAN_DELTAS) / sizeof((PAN_DELTAS)[0])))
+
+/* The look direction the pan starts from: rom/main.c's opening view, the same one
+ * PROJ_CASES and the catalog section project at. */
+static const struct star_view k_pan_opening_view = {
+    .azimuth_degrees = 180.0f,
+    .altitude_degrees = 30.0f,
+};
+
+/* The star places paired at every one of those views: the alt/az places of the
+ * projection cases above, less the three that sit exactly on the 90 degree asymptote
+ * of the view they were written for (the single-view pairing already runs those, and a
+ * star exactly on the asymptote is decided by the float32 rounding of the component
+ * that decides it, so it belongs in a case that names that and not in six views).
+ * The rest of the set spans the field: on-screen, off-screen past each bound, and the
+ * far hemisphere -- azimuth 0 against a look azimuth near 180, and the altitudes
+ * -61, -70 and -75 -- which is 91 to 180 degrees away from every view the pan walks
+ * through and is therefore the set the forward-component cull is measured on. */
+static const float PAN_STARS[][2] = { /* {azimuth, altitude} */
+    {180.0f, 30.0f},  {180.0f, 60.0f},  {210.0f, 30.0f},  {150.0f, 30.0f},
+    {181.0f, 30.0f},  {180.0f, 5.0f},   {270.0f, 30.0f},  {90.0f, 30.0f},
+    {180.0f, 90.0f},  {180.0f, -30.0f}, {180.0f, -59.5f}, {0.0f, 30.0f},
+    {180.0f, -61.0f}, {180.0f, -70.0f}, {90.0f, 60.0f},   {90.0f, -30.0f},
+    {270.0f, -30.0f}, {180.0f, -75.0f},
+};
+
+#define PAN_STAR_COUNT ((int)(sizeof(PAN_STARS) / sizeof((PAN_STARS)[0])))
+
+/* The band on the forward component src/render/starfield.c culls inside
+ * (STARFIELD_CULL_FORWARD_EPSILON), restated here so this harness can say which of
+ * its cases the cull on the dot product, rather than the tangent, decided. */
+#define PAIR_CULL_FORWARD_EPSILON 1e-6f
+
+/* The alt/az pairs starfield_unit_vector is asked for: the projection cases'
+ * stars, the four bounds of the alt/az range, and a wrap of azimuth. */
+static const float UNIT_ALTS[] = {
+    30.0f, 60.0f, 0.0f, 90.0f, -30.0f, -60.0f, -59.5f, -61.0f, 45.0f, 5.0f,
+};
+static const float UNIT_AZS[] = {
+    180.0f, 30.0f, 0.0f, 90.0f, 270.0f, 90.0f, 180.0f, 150.0f, 359.9f, 0.0f,
+};
+
+#define UNIT_CASE_COUNT ((int)(sizeof(UNIT_ALTS) / sizeof((UNIT_ALTS)[0])))
+
+/* A unit vector is unit length to within the float32 rounding of three squared
+ * components near 1 (a few ulp of 1, i.e. ~2e-7), so 1e-6 is a band two orders
+ * above the rounding and far below any real error in the alt/az maths. */
+#define UNIT_NORM_TOLERANCE 1e-6f
+
+static void run_pan_pair_cases(void)
+{
+    struct star_view view;
+    struct star_basis basis;
+    int view_index;
+    int star_index;
+    int cases = 0;
+    int mismatches = 0;
+    int forward_culls = 0;
+    float max_dx = 0.0f;
+    float max_dy = 0.0f;
+
+    view = k_pan_opening_view;
+
+    for (view_index = 0; view_index < PAN_VIEW_COUNT; ++view_index) {
+        int view_culled = 0;
+
+        starfield_apply_view(PAN_DELTAS[view_index][0], PAN_DELTAS[view_index][1], &view);
+        starfield_build_basis(&view, &basis);
+
+        printf("panview index=%d az=%.6f alt=%.6f fwd_n=%.6f fwd_e=%.6f fwd_u=%.6f"
+               " tan_x=%.6f tan_y=%.6f\n",
+               view_index, view.azimuth_degrees, view.altitude_degrees,
+               basis.forward.north, basis.forward.east, basis.forward.up,
+               basis.tan_half_fov_x, basis.tan_half_fov_y);
+
+        for (star_index = 0; star_index < PAN_STAR_COUNT; ++star_index) {
+            const float star_azimuth = PAN_STARS[star_index][0];
+            const float star_altitude = PAN_STARS[star_index][1];
+            struct sky_altaz star;
+            struct star_unit_vector vector;
+            struct star_screen old_screen;
+            struct star_screen new_screen;
+            float forward;
+            float dx;
+            float dy;
+            int bad;
+
+            star.azimuth_degrees = star_azimuth;
+            star.altitude_degrees = star_altitude;
+
+            starfield_unit_vector(star_altitude, star_azimuth, &vector);
+            starfield_project(&star, &view, &old_screen);
+            starfield_project_vector(&vector, &basis, &new_screen);
+
+            forward = basis.forward.north * vector.north + basis.forward.east * vector.east
+                      + basis.forward.up * vector.up;
+            dx = new_screen.x - old_screen.x;
+            dy = new_screen.y - old_screen.y;
+
+            printf("panpair index=%d view_index=%d view_az=%.6f view_alt=%.6f"
+                   " star_az=%.6f star_alt=%.6f forward=%.6f old_x=%.6f old_y=%.6f"
+                   " new_x=%.6f new_y=%.6f dx=%.6f dy=%.6f old_visible=%d"
+                   " new_visible=%d old_size=%.6f new_size=%.6f\n",
+                   cases, view_index, view.azimuth_degrees, view.altitude_degrees,
+                   star_azimuth, star_altitude, forward, (double)old_screen.x,
+                   (double)old_screen.y, (double)new_screen.x, (double)new_screen.y,
+                   (double)dx, (double)dy, old_screen.visible, new_screen.visible,
+                   (double)old_screen.size, (double)new_screen.size);
+
+            bad = !isfinite(forward) || !isfinite(new_screen.x) || !isfinite(new_screen.y)
+                  || new_screen.visible != old_screen.visible
+                  || new_screen.size != old_screen.size
+                  || fabsf(dx) > PAIR_TOLERANCE_PX || fabsf(dy) > PAIR_TOLERANCE_PX;
+
+            if (forward <= PAIR_CULL_FORWARD_EPSILON) {
+                /* The far-hemisphere half of the set: the cached path stops here, on
+                 * the sign of one dot product.  x and y stay exactly 0 because no
+                 * division by the forward component is ever attempted, and the
+                 * reference path, which culls on the separation the same component
+                 * measures, leaves the same zeroed record. */
+                ++forward_culls;
+                ++view_culled;
+                bad = bad || new_screen.x != 0.0f || new_screen.y != 0.0f
+                      || old_screen.x != 0.0f || old_screen.y != 0.0f
+                      || new_screen.visible != 0 || old_screen.visible != 0;
+            }
+
+            if (isfinite(dx) && fabsf(dx) > max_dx) {
+                max_dx = fabsf(dx);
+            }
+            if (isfinite(dy) && fabsf(dy) > max_dy) {
+                max_dy = fabsf(dy);
+            }
+
+            ++cases;
+            if (bad) {
+                ++mismatches;
+                ++failures;
+                printf("panpair mismatch index=%d view_index=%d forward=%.6f dx=%.6f"
+                       " dy=%.6f old_visible=%d new_visible=%d old_size=%.6f"
+                       " new_size=%.6f\n",
+                        cases - 1, view_index, forward, (double)dx, (double)dy,
+                        old_screen.visible, new_screen.visible, (double)old_screen.size,
+                        (double)new_screen.size);
+            }
+        }
+
+        if (view_culled == 0) {
+            /* Per view, not just over the whole pan: the total below would stay green on
+             * a view that culled nothing as long as another view culled twice, and the
+             * forward-component cull is a property of every look direction the pan
+             * reaches, not of the pan as a whole. */
+            ++mismatches;
+            ++failures;
+            printf("panpair mismatch view_index=%d forward_culls=0: this pan view paired no"
+                   " star at or past the 90 degree asymptote\n", view_index);
+        }
+    }
+
+    if (forward_culls < PAN_VIEW_COUNT) {
+        ++mismatches;
+        ++failures;
+        printf("panpair mismatch forward_culls=%d: a pan view paired no star at or past"
+               " the 90 degree asymptote\n", forward_culls);
+    }
+
+    printf("panpair summary views=%d stars=%d cases=%d forward_culls=%d max_dx=%.6f"
+           " max_dy=%.6f\n",
+           PAN_VIEW_COUNT, PAN_STAR_COUNT, cases, forward_culls, (double)max_dx,
+           (double)max_dy);
+    printf("panpair mismatches %d of %d\n", mismatches, cases);
+}
+
+static void run_unit_vector_cases(void)
+{
+    int index;
+    int mismatches = 0;
+
+    for (index = 0; index < UNIT_CASE_COUNT; ++index) {
+        struct star_unit_vector vec;
+        float norm;
+        int bad;
+
+        starfield_unit_vector(UNIT_ALTS[index], UNIT_AZS[index], &vec);
+        norm = sqrtf(vec.north * vec.north + vec.east * vec.east + vec.up * vec.up);
+
+        printf("unit index=%d alt=%.6f az=%.6f north=%.6f east=%.6f up=%.6f"
+               " norm=%.6f\n",
+               index, UNIT_ALTS[index], UNIT_AZS[index], (double)vec.north,
+               (double)vec.east, (double)vec.up, (double)norm);
+
+        bad = !isfinite(vec.north) || !isfinite(vec.east) || !isfinite(vec.up)
+              || !isfinite(norm) || fabsf(norm - 1.0f) > UNIT_NORM_TOLERANCE;
+        if (bad) {
+            ++mismatches;
+            ++failures;
+            printf("unit mismatch index=%d norm=%.6f north=%.6f east=%.6f"
+                   " up=%.6f\n",
+                   index, (double)norm, (double)vec.north, (double)vec.east,
+                   (double)vec.up);
+        }
+    }
+
+    printf("unit mismatches %d of %d\n", mismatches, UNIT_CASE_COUNT);
+}
+
+/* The look directions the basis is built for: the views of the projection
+ * cases plus the two bounds of the view altitude range. */
+static const float BASIS_VIEWS[][2] = {
+    {180.0f, 30.0f}, {180.0f, 60.0f}, {180.0f, 0.0f}, {0.0f, 90.0f},
+    {90.0f, 0.0f},   {270.0f, 45.0f}, {180.0f, 89.9999f},
+};
+
+#define BASIS_CASE_COUNT ((int)(sizeof(BASIS_VIEWS) / sizeof((BASIS_VIEWS)[0])))
+
+/* Orthonormality band on a basis vector: each component is one sinf or cosf
+ * product, so a vector is unit length to a few ulp and two such vectors are
+ * perpendicular to the rounding of a three-term dot product of numbers near 1
+ * (~1e-7).  1e-6 sits above that rounding and far below a wrong triad. */
+#define BASIS_ORTHONORMAL_TOLERANCE 1e-6f
+
+static float enu_norm(const struct star_unit_vector *vec)
+{
+    return sqrtf(vec->north * vec->north + vec->east * vec->east + vec->up * vec->up);
+}
+
+static float enu_cross_dot(const struct star_unit_vector *a,
+                           const struct star_unit_vector *b)
+{
+    return a->north * b->north + a->east * b->east + a->up * b->up;
+}
+
+static void run_basis_cases(void)
+{
+    int index;
+    int mismatches = 0;
+
+    for (index = 0; index < BASIS_CASE_COUNT; ++index) {
+        struct star_view view;
+        struct star_basis basis;
+        struct star_unit_vector look;
+        float look_diff;
+        int bad;
+
+        view.azimuth_degrees = BASIS_VIEWS[index][0];
+        view.altitude_degrees = BASIS_VIEWS[index][1];
+        starfield_build_basis(&view, &basis);
+        starfield_unit_vector(BASIS_VIEWS[index][1], BASIS_VIEWS[index][0], &look);
+
+        /* look_basis builds forward from the same products starfield_unit_vector
+         * uses, so the forward of a basis is the unit vector of the look alt/az
+         * bit for bit; the band only has to cover the print rounding. */
+        look_diff = fabsf(basis.forward.north - look.north);
+        if (fabsf(basis.forward.east - look.east) > look_diff) {
+            look_diff = fabsf(basis.forward.east - look.east);
+        }
+        if (fabsf(basis.forward.up - look.up) > look_diff) {
+            look_diff = fabsf(basis.forward.up - look.up);
+        }
+
+        printf("basis index=%d view_az=%.6f view_alt=%.6f fwd_n=%.6f fwd_e=%.6f"
+               " fwd_u=%.6f right_n=%.6f right_e=%.6f right_u=%.6f up_n=%.6f"
+               " up_e=%.6f up_u=%.6f tan_x=%.6f tan_y=%.6f look_diff=%.6f\n",
+               index, view.azimuth_degrees, view.altitude_degrees,
+               (double)basis.forward.north, (double)basis.forward.east,
+               (double)basis.forward.up, (double)basis.right.north,
+               (double)basis.right.east, (double)basis.right.up,
+               (double)basis.up.north, (double)basis.up.east, (double)basis.up.up,
+               (double)basis.tan_half_fov_x, (double)basis.tan_half_fov_y,
+               (double)look_diff);
+
+        bad = !isfinite(basis.tan_half_fov_x) || !isfinite(basis.tan_half_fov_y)
+              || basis.tan_half_fov_x <= 0.0f || basis.tan_half_fov_y <= 0.0f
+              || look_diff > BASIS_ORTHONORMAL_TOLERANCE
+              || fabsf(enu_norm(&basis.forward) - 1.0f) > BASIS_ORTHONORMAL_TOLERANCE
+              || fabsf(enu_norm(&basis.right) - 1.0f) > BASIS_ORTHONORMAL_TOLERANCE
+              || fabsf(enu_norm(&basis.up) - 1.0f) > BASIS_ORTHONORMAL_TOLERANCE
+              || fabsf(enu_cross_dot(&basis.forward, &basis.right))
+                     > BASIS_ORTHONORMAL_TOLERANCE
+              || fabsf(enu_cross_dot(&basis.forward, &basis.up))
+                     > BASIS_ORTHONORMAL_TOLERANCE
+              || fabsf(enu_cross_dot(&basis.right, &basis.up))
+                     > BASIS_ORTHONORMAL_TOLERANCE;
+        if (bad) {
+            ++mismatches;
+            ++failures;
+            printf("basis mismatch index=%d view_az=%.6f view_alt=%.6f"
+                   " look_diff=%.6f\n",
+                   index, view.azimuth_degrees, view.altitude_degrees,
+                   (double)look_diff);
+        }
+    }
+
+    printf("basis mismatches %d of %d\n", mismatches, BASIS_CASE_COUNT);
 }
 
 static void run_view_cases(void)
@@ -380,11 +791,253 @@ static void run_magnitude_cases(void)
     printf("magnitude mismatches %d of %d\n", mismatches, walked);
 }
 
-int main(void)
+/* The packed catalog the ROM ships, read here exactly the way rom/main.c reads
+ * it, and put through the opening view twice: once the way the frame loop used to
+ * project a star (starfield_project plus starfield_magnitude_scale) and once the
+ * way it does now (the star's startup unit vector through the frame's basis).
+ * That is the parity the ROM depends on over a real catalog of thousands of
+ * positions rather than over the hand-written cases above: same visible flag,
+ * same size, coordinates inside PAIR_TOLERANCE_PX.  The grey needs no separate
+ * row because it is a function of the size alone, so equal sizes are equal greys.
+ *
+ * The catalog is read into a static buffer, as in the ROM, and the kept stars are
+ * the ones above the horizon at the fixed instant -- the same keep rule
+ * rom/main.c's sky_precompute applies -- so the stars this section compares are
+ * the stars the ROM draws. */
+#define CATALOG_MAGIC "N64P"
+#define CATALOG_FORMAT_VERSION 1u
+#define CATALOG_HEADER_BYTES 16
+#define CATALOG_RECORD_BYTES 16
+#define CATALOG_MAX_RECORDS 9096
+
+/* The fixed instant and the opening view of rom/main.c (docs/specs/N64P-3-prd.yaml),
+ * restated so the catalog is precomputed at the instant and panned to the view the
+ * ROM itself precomputes at. */
+#define CATALOG_YEAR 2026
+#define CATALOG_MONTH 11
+#define CATALOG_DAY 29
+#define CATALOG_HOUR 3
+#define CATALOG_MINUTE 0
+#define CATALOG_SECOND 0
+
+static const struct star_view k_catalog_view = {
+    .azimuth_degrees = 180.0f,
+    .altitude_degrees = 30.0f,
+};
+
+static uint16_t catalog_le_u16(const uint8_t *bytes)
+{
+    return (uint16_t)((uint16_t)bytes[0] | ((uint16_t)bytes[1] << 8));
+}
+
+static uint32_t catalog_le_u32(const uint8_t *bytes)
+{
+    return (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) | ((uint32_t)bytes[2] << 16)
+           | ((uint32_t)bytes[3] << 24);
+}
+
+static float catalog_le_f32(const uint8_t *bytes)
+{
+    uint32_t bits = catalog_le_u32(bytes);
+    float value;
+
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+/* The header check and the body read of rom/main.c's catalog loader, in host C:
+ * magic, version, record size, then the records themselves.  Anything off is a
+ * printed mismatch and a negative return, because comparing nothing is not a pass. */
+static int catalog_read(const char *path, uint8_t *body, int capacity)
+{
+    uint8_t header[CATALOG_HEADER_BYTES];
+    size_t want;
+    FILE *file;
+    uint32_t record_size;
+    uint32_t record_count;
+
+    file = fopen(path, "rb");
+    if (file == NULL) {
+        printf("catalog mismatch path=%s open failed\n", path);
+        ++failures;
+        return -1;
+    }
+    if (fread(header, 1, CATALOG_HEADER_BYTES, file) != CATALOG_HEADER_BYTES) {
+        printf("catalog mismatch path=%s header truncated\n", path);
+        fclose(file);
+        ++failures;
+        return -1;
+    }
+    if (memcmp(header, CATALOG_MAGIC, 4) != 0
+        || catalog_le_u16(header + 4) != CATALOG_FORMAT_VERSION) {
+        printf("catalog mismatch path=%s magic or version wrong\n", path);
+        fclose(file);
+        ++failures;
+        return -1;
+    }
+    record_size = catalog_le_u16(header + 6);
+    record_count = catalog_le_u32(header + 8);
+    if (record_size != CATALOG_RECORD_BYTES) {
+        printf("catalog mismatch record_size=%lu want=%d\n", (unsigned long)record_size,
+               CATALOG_RECORD_BYTES);
+        fclose(file);
+        ++failures;
+        return -1;
+    }
+    if (record_count > (uint32_t)capacity) {
+        printf("catalog mismatch records=%lu capacity=%d\n", (unsigned long)record_count,
+               capacity);
+        fclose(file);
+        ++failures;
+        return -1;
+    }
+    want = (size_t)record_count * CATALOG_RECORD_BYTES;
+    if (fread(body, 1, want, file) != want) {
+        printf("catalog mismatch path=%s body truncated records=%lu\n", path,
+               (unsigned long)record_count);
+        fclose(file);
+        ++failures;
+        return -1;
+    }
+    fclose(file);
+    return (int)record_count;
+}
+
+static void run_catalog_cases(int argc, char **argv)
+{
+    static uint8_t body[CATALOG_MAX_RECORDS * CATALOG_RECORD_BYTES];
+    struct sky_time time;
+    struct star_basis basis;
+    float max_dx = 0.0f;
+    float max_dy = 0.0f;
+    int old_drawn = 0;
+    int new_drawn = 0;
+    int drawn_rows = 0;
+    int above_horizon = 0;
+    int mismatches = 0;
+    int packed;
+    int index;
+
+    if (argc < 2) {
+        printf("catalog mismatch argv[1] missing: this section needs the path to a"
+               " packed stars.bin\n");
+        ++failures;
+        printf("catalog mismatches 1 of 0\n");
+        return;
+    }
+
+    packed = catalog_read(argv[1], body, CATALOG_MAX_RECORDS);
+    if (packed < 0) {
+        printf("catalog mismatches 1 of 0\n");
+        return;
+    }
+
+    sky_time_build(CATALOG_YEAR, CATALOG_MONTH, CATALOG_DAY, CATALOG_HOUR,
+                   CATALOG_MINUTE, CATALOG_SECOND, &SKY_OBSERVER_BEACON, &time);
+
+    /* One basis for the whole run, exactly as one basis per frame is built in the
+     * ROM: the opening view is the look direction of the frame this section mirrors. */
+    starfield_build_basis(&k_catalog_view, &basis);
+
+    for (index = 0; index < packed; ++index) {
+        const uint8_t *record = body + (size_t)index * CATALOG_RECORD_BYTES;
+        struct sky_radec of_date;
+        struct sky_altaz star;
+        struct star_unit_vector vector;
+        struct star_screen old_screen;
+        struct star_screen new_screen;
+        float draw_size;
+        float dx;
+        float dy;
+        int bad;
+
+        sky_precess(catalog_le_f32(record), catalog_le_f32(record + 4), &time,
+                    &of_date);
+        star = sky_altaz_from_equatorial(of_date.ra_hours, of_date.dec_degrees, &time,
+                                         &SKY_OBSERVER_BEACON);
+        if (star.altitude_degrees <= 0.0f) {
+            continue;
+        }
+        ++above_horizon;
+
+        starfield_unit_vector(star.altitude_degrees, star.azimuth_degrees, &vector);
+        starfield_project(&star, &k_catalog_view, &old_screen);
+        starfield_project_vector(&vector, &basis, &new_screen);
+        draw_size = starfield_magnitude_scale(catalog_le_f32(record + 8));
+        dx = new_screen.x - old_screen.x;
+        dy = new_screen.y - old_screen.y;
+
+        if (old_screen.visible) {
+            ++old_drawn;
+        }
+        if (new_screen.visible) {
+            ++new_drawn;
+        }
+
+        if (old_screen.visible || new_screen.visible) {
+            ++drawn_rows;
+            printf("catalog star index=%d alt=%.6f az=%.6f old_x=%.6f old_y=%.6f"
+                   " new_x=%.6f new_y=%.6f dx=%.6f dy=%.6f old_visible=%d"
+                   " new_visible=%d old_size=%.6f new_size=%.6f draw_size=%.6f\n",
+                   index, (double)star.altitude_degrees, (double)star.azimuth_degrees,
+                   (double)old_screen.x, (double)old_screen.y, (double)new_screen.x,
+                   (double)new_screen.y, (double)dx, (double)dy, old_screen.visible,
+                   new_screen.visible, (double)old_screen.size, (double)new_screen.size,
+                   (double)draw_size);
+        }
+
+        if (isfinite(dx) && fabsf(dx) > max_dx) {
+            max_dx = fabsf(dx);
+        }
+        if (isfinite(dy) && fabsf(dy) > max_dy) {
+            max_dy = fabsf(dy);
+        }
+
+        bad = !isfinite(new_screen.x) || !isfinite(new_screen.y)
+              || !isfinite(draw_size) || draw_size < 1.0f || draw_size > 3.0f
+              || new_screen.visible != old_screen.visible
+              || new_screen.size != old_screen.size
+              || fabsf(dx) > PAIR_TOLERANCE_PX || fabsf(dy) > PAIR_TOLERANCE_PX;
+        if (bad) {
+            ++mismatches;
+            ++failures;
+            printf("catalog mismatch index=%d dx=%.6f dy=%.6f old_visible=%d"
+                   " new_visible=%d old_size=%.6f new_size=%.6f draw_size=%.6f\n",
+                   index, (double)dx, (double)dy, old_screen.visible,
+                   new_screen.visible, (double)old_screen.size, (double)new_screen.size,
+                   (double)draw_size);
+        }
+    }
+
+    if (above_horizon <= 0) {
+        ++mismatches;
+        ++failures;
+        printf("catalog mismatch above_horizon=%d: the catalog kept no star to"
+               " compare\n", above_horizon);
+    }
+    if (new_drawn != old_drawn) {
+        ++mismatches;
+        ++failures;
+        printf("catalog mismatch drawn counts differ: old=%d new=%d\n", old_drawn,
+               new_drawn);
+    }
+
+    printf("catalog summary packed=%d above_horizon=%d drawn_rows=%d old_drawn=%d"
+           " new_drawn=%d max_dx=%.6f max_dy=%.6f\n", packed, above_horizon, drawn_rows,
+           old_drawn, new_drawn, (double)max_dx, (double)max_dy);
+    printf("catalog mismatches %d of %d\n", mismatches, above_horizon);
+}
+
+int main(int argc, char **argv)
 {
     run_projection_cases();
+    run_projection_pair_cases();
+    run_pan_pair_cases();
+    run_unit_vector_cases();
+    run_basis_cases();
     run_view_cases();
     run_magnitude_cases();
+    run_catalog_cases(argc, argv);
     printf("starfield mismatches %d\n", failures);
     return failures == 0 ? 0 : 1;
 }
