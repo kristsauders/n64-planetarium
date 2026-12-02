@@ -38,7 +38,30 @@ What is asserted:
   strictly decreasing across the packed range, and never leaves [1, 3] px;
 * the magnitude map's breakpoints and size bounds are the named STARFIELD_*
   constants of the PRD, written as float32 literals, and the map never reads the
-  packed B-V colour field.
+  packed B-V colour field;
+* the cached path -- starfield_unit_vector, starfield_build_basis and
+  starfield_project_vector -- reproduces starfield_project on every case the harness
+  runs: |dx| <= 0.05 px and |dy| <= 0.05 px on the 320x240 screen, the same visible
+  flag and the same point size (PRD "Tolerance for new-vs-existing projection
+   comparison", the tolerance restated as PAIR_TOL_PX below);
+ * the same pairing over the opening view and the views a pan walks it through -- the
+   simulated-pan steps and one push that wraps azimuth and clamps altitude -- over the
+   projection cases' star places, at the same 0.05 px band, including the far-hemisphere
+   stars the forward component is not positive for, which both paths must report as
+   invisible with x and y exactly 0 (the signature of a cull on the dot product instead
+   of a division);
+* the cached path reproduces starfield_project over the packed catalog the ROM ships
+  too, not just over the hand-written cases: the harness reads a staged stars.bin the
+  way rom/main.c reads it, keeps the stars above the horizon at the fixed instant, and
+  projects them at the opening view both ways, with the same visible flag, the same
+  magnitude-scaled dot and the same 0.05 px band;
+* starfield_unit_vector returns the site-frame unit vector of its alt/az pair, and
+  starfield_build_basis returns a mutually perpendicular triad of unit vectors whose
+  forward is that same vector of the look alt/az, together with the two half-field
+  tangents of the fixed view stored in the basis;
+* starfield_project_vector does no trig: its body holds no sine, cosine, tangent,
+  atan2, square root or double, only dot products, one forward-component cull and the
+  two tangent-plane divisions.
 
 Run with `python3 -m pytest -q tests/test_render_starfield_c.py` or as part of
 `make test`.  Only the host compiler is used.
@@ -48,7 +71,9 @@ import itertools
 import math
 import re
 import shutil
+import struct
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -56,7 +81,13 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 STARFIELD_C = ROOT / "src" / "render" / "starfield.c"
+STARFIELD_H = ROOT / "src" / "render" / "starfield.h"
 TEST_MAIN_C = ROOT / "tests" / "c" / "starfield_main.c"
+
+TOOLS = ROOT / "tools"
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+import pack_catalog as pack  # noqa: E402
 
 HOST_CFLAGS = ("-std=c99", "-Wall", "-Wextra", "-Werror", "-O2")
 
@@ -108,6 +139,59 @@ SIZE_MAX_PX = 3.0
 # worth -- a map with the wrong slope or the wrong endpoints cannot hide in it.
 TOL_MAGNITUDE_PX = 1e-5
 
+# The band on the cached projection path against starfield_project, in pixels:
+# PRD "Tolerance for new-vs-existing projection comparison" -- |dx| <= 0.05 px and
+# |dy| <= 0.05 px on 320x240, identical visible flags and identical size.  The C
+# harness states the same band as its PAIR_TOLERANCE_PX.  What the harness measures
+# here is 0.0 px on every case, because starfield_project_vector divides by the
+# basis' stored tangents with the same float32 expressions starfield_project
+# evaluates per star; 0.05 px is the slack the ticket allows, and the gate asserts
+# the allowed band rather than the accident of bit equality.
+PAIR_TOL_PX = 0.05
+
+# The forward-component band the cached path culls inside, restated here as the Python
+# side of STARFIELD_CULL_FORWARD_EPSILON in src/render/starfield.c and of
+# PAIR_CULL_FORWARD_EPSILON in the harness.  A pan pair at or below it is a star at or
+# past the 90 degree asymptote of that view, so the cached path must have stopped on the
+# dot product -- x and y exactly 0, no division attempted -- rather than divided.
+PAIR_CULL_FORWARD_EPSILON = 1e-6
+
+# The look direction the pan pairing starts from: the opening view of rom/main.c, which the
+# projection cases and the catalog section project at too.
+OPENING_VIEW_AZIMUTH_DEGREES = 180.0
+OPENING_VIEW_ALTITUDE_DEGREES = 30.0
+
+# How far the pan star set is kept from the 90 degree asymptote, in degrees.  The harness
+# chooses its pan stars so that every (view, star) pair of the pan walk is at least this far
+# from the asymptote: at the asymptote the tangent-plane coordinate diverges, and which side
+# a float32 lands on is the rounding of the one component that decides it.  The widest
+# near-asymptote distance the chosen set gives is 0.085 deg, so 0.01 deg leaves the pairs the
+# oracle is asked about on one side of the asymptote with room to spare.
+FAR_HEMISPHERE_MARGIN_DEGREES = 0.01
+
+# The band on one printed component of a unit vector or of a basis, in units of one
+# vector.  The harness prints 6 decimals (5e-7 of print rounding), sky_deg_to_rad
+# multiplies a float32 angle by the float32 nearest of pi/180 (a few 1e-7 rad at the
+# 360 degree end of the azimuth range, worth the same in a component), and sky_sinf /
+# sky_cosf are a few ulp of float32.  2e-6 covers all three and stays three orders
+# below the 1e-3 of a unit a wrong triad -- a swapped axis or a mirrored up -- costs.
+TOL_VECTOR_COMPONENT = 2e-6
+
+# The band on the three-term dot product of two printed vectors whose components are
+# each inside TOL_VECTOR_COMPONENT: three products of numbers near 1, so three times
+# that band.  It is still far below the 1e-1 a triad that is not perpendicular gives.
+TOL_VECTOR_DOT = 1e-5
+
+# The band on a stored half-field tangent, printed to 6 decimals and computed as
+# tanf of a float32 half-angle: the float32 ulp of a number near 1 is 1.2e-7, so 1e-6
+# covers the value and its print rounding.
+TOL_TAN_HALF_FOV = 1e-6
+
+# The band on the point size of the cached path against starfield_project's: the size
+# is the same STARFIELD_SIZE_MIN in both paths, so exact equality is what is asserted;
+# the band only covers the 1e-6 a printed float32 1.0 can round to.
+TOL_PAIR_SIZE_PX = 1e-6
+
 ALLOWED_INCLUDES = ("stddef.h", "math.h", "assert.h", "src/sky/sky.h", "src/render/starfield.h")
 
 PROJ_RE = re.compile(
@@ -125,10 +209,69 @@ MAG_RE = re.compile(
     r"^mag index=(\d+) kind=([a-z-]+) vmag=(-?[0-9.]+) size=(-?[0-9.]+)$",
     re.MULTILINE,
 )
+PAIR_RE = re.compile(
+    r"^pair index=(\d+) kind=([a-z-]+) view_az=(-?[0-9.]+) view_alt=(-?[0-9.]+)"
+    r" star_az=(-?[0-9.]+) star_alt=(-?[0-9.]+) old_x=(-?[0-9.]+) old_y=(-?[0-9.]+)"
+    r" new_x=(-?[0-9.]+) new_y=(-?[0-9.]+) dx=(-?[0-9.]+) dy=(-?[0-9.]+)"
+    r" old_visible=(\d+) new_visible=(\d+) old_size=(-?[0-9.]+) new_size=(-?[0-9.]+)$",
+    re.MULTILINE,
+)
+# The pan-view pairing: one header line per look direction the pan reaches, one row per
+# star of the pan star set at that look direction, and the summary the harness states.
+PANVIEW_RE = re.compile(
+    r"^panview index=(\d+) az=(-?[0-9.]+) alt=(-?[0-9.]+) fwd_n=(-?[0-9.]+)"
+    r" fwd_e=(-?[0-9.]+) fwd_u=(-?[0-9.]+) tan_x=(-?[0-9.]+) tan_y=(-?[0-9.]+)$",
+    re.MULTILINE,
+)
+PANPAIR_RE = re.compile(
+    r"^panpair index=(\d+) view_index=(\d+) view_az=(-?[0-9.]+) view_alt=(-?[0-9.]+)"
+    r" star_az=(-?[0-9.]+) star_alt=(-?[0-9.]+) forward=(-?[0-9.]+) old_x=(-?[0-9.]+)"
+    r" old_y=(-?[0-9.]+) new_x=(-?[0-9.]+) new_y=(-?[0-9.]+) dx=(-?[0-9.]+)"
+    r" dy=(-?[0-9.]+) old_visible=(\d+) new_visible=(\d+) old_size=(-?[0-9.]+)"
+    r" new_size=(-?[0-9.]+)$",
+    re.MULTILINE,
+)
+PAN_SUMMARY_RE = re.compile(
+    r"^panpair summary views=(?P<views>\d+) stars=(?P<stars>\d+) cases=(?P<cases>\d+)"
+    r" forward_culls=(?P<forward_culls>\d+) max_dx=(?P<max_dx>-?[0-9.]+)"
+    r" max_dy=(?P<max_dy>-?[0-9.]+)$",
+    re.MULTILINE,
+)
+UNIT_RE = re.compile(
+    r"^unit index=(\d+) alt=(-?[0-9.]+) az=(-?[0-9.]+) north=(-?[0-9.]+)"
+    r" east=(-?[0-9.]+) up=(-?[0-9.]+) norm=(-?[0-9.]+)$",
+    re.MULTILINE,
+)
+BASIS_RE = re.compile(
+    r"^basis index=(\d+) view_az=(-?[0-9.]+) view_alt=(-?[0-9.]+)"
+    r" fwd_n=(-?[0-9.]+) fwd_e=(-?[0-9.]+) fwd_u=(-?[0-9.]+)"
+    r" right_n=(-?[0-9.]+) right_e=(-?[0-9.]+) right_u=(-?[0-9.]+)"
+    r" up_n=(-?[0-9.]+) up_e=(-?[0-9.]+) up_u=(-?[0-9.]+)"
+    r" tan_x=(-?[0-9.]+) tan_y=(-?[0-9.]+) look_diff=(-?[0-9.]+)$",
+    re.MULTILINE,
+)
 COUNTER_RE = re.compile(
-    r"^(projection|view|magnitude) mismatches (\d+) of (\d+)$", re.MULTILINE
+    r"^(panpair|projection|view|magnitude|pair|unit|basis|catalog) mismatches (\d+) of (\d+)$",
+    re.MULTILINE,
 )
 TOTAL_RE = re.compile(r"^starfield mismatches (\d+)$", re.MULTILINE)
+
+# The catalog parity lines of the harness: one per star the packed catalog keeps
+# above the horizon and drawable at the opening view, plus the summary it states.
+CATALOG_STAR_RE = re.compile(
+    r"^catalog star index=(\d+) alt=(-?[0-9.]+) az=(-?[0-9.]+) old_x=(-?[0-9.]+)"
+    r" old_y=(-?[0-9.]+) new_x=(-?[0-9.]+) new_y=(-?[0-9.]+) dx=(-?[0-9.]+)"
+    r" dy=(-?[0-9.]+) old_visible=(\d) new_visible=(\d) old_size=(-?[0-9.]+)"
+    r" new_size=(-?[0-9.]+) draw_size=(-?[0-9.]+)$",
+    re.MULTILINE,
+)
+CATALOG_SUMMARY_RE = re.compile(
+    r"^catalog summary packed=(?P<packed>\d+) above_horizon=(?P<above_horizon>\d+)"
+    r" drawn_rows=(?P<drawn_rows>\d+) old_drawn=(?P<old_drawn>\d+)"
+    r" new_drawn=(?P<new_drawn>\d+) max_dx=(?P<max_dx>-?[0-9.]+)"
+    r" max_dy=(?P<max_dy>-?[0-9.]+)$",
+    re.MULTILINE,
+)
 
 # A libc trig call that is not one of the sky.h wrappers: the wrappers are named
 # sky_sinf & co., so a bare call is one not preceded by a letter or an underscore.
@@ -186,16 +329,33 @@ def _function_body(code: str, name: str) -> str:
     raise AssertionError(f"the body of {name} in src/render/starfield.c is unbalanced")
 
 
+def _stage_catalog(directory: Path) -> bytes:
+    """The packed catalog, staged with tools/pack_catalog.py rather than read out of a
+    ROM build, so this gate is independent of `make rom`."""
+    out = directory / "stars.bin"
+    assert pack.main(["--out-dir", str(directory)]) == 0, "pack_catalog failed to stage stars.bin"
+    assert out.is_file(), out
+    return out.read_bytes()
+
+
 @pytest.fixture(scope="session")
 def starfield_run(tmp_path_factory: pytest.TempPathFactory) -> str:
     """Build and run tests/c/starfield_main.c once per session; return its stdout.
 
     starfield.c needs the src/sky/ files its maths reaches rather than the whole
     library: coords.c for the sky_sinf/sky_cosf/sky_sqrtf/sky_deg_to_rad wrappers,
-    time.c for the skytime_normalize_deg the look delta wraps through, and observer.c
-    because coords.c calls sky_observer_horizon_basis and the link must resolve.
+    time.c for the skytime_normalize_deg the look delta wraps azimuth through, and
+    observer.c because coords.c calls sky_observer_horizon_basis and the link must
+    resolve.
+
+    The catalog parity section needs the packed bytes the ROM ships, so the fixture
+    stages stars.bin with tools/pack_catalog.py and hands its path as argv[1].
+    Staging through the packer keeps this gate independent of `make rom`: the harness
+    reads the same bytes the packer commits, not a stars.bin a ROM build left behind.
     """
     build = tmp_path_factory.mktemp("render_starfield")
+    _stage_catalog(build)
+    catalog = build / "stars.bin"
     objects = [
         build / f"{name}.o" for name in ("starfield", "coords", "time", "observer", "main")
     ]
@@ -215,7 +375,8 @@ def starfield_run(tmp_path_factory: pytest.TempPathFactory) -> str:
         check=False,
     )
     assert link.returncode == 0, f"linking the starfield test failed:\n{link.stdout}{link.stderr}"
-    run = subprocess.run([str(executable)], capture_output=True, text=True, check=False, cwd=ROOT)
+    run = subprocess.run([str(executable), str(catalog)], capture_output=True, text=True,
+                         check=False, cwd=ROOT)
     assert run.returncode == 0, (
         f"the starfield projection checks failed:\n{run.stdout}\n{run.stderr}"
     )
@@ -272,6 +433,281 @@ def _magnitudes(run: str) -> list[dict[str, object]]:
     ]
     assert rows, f"the starfield harness printed no magnitude case:\n{run}"
     return rows
+
+
+def _pairs(run: str) -> list[dict[str, object]]:
+    """One row per projection case, with the reference result and the cached-path
+    result side by side."""
+    rows = [
+        {
+            "index": int(index),
+            "kind": kind,
+            "view_azimuth": float(view_az),
+            "view_altitude": float(view_alt),
+            "star_azimuth": float(star_az),
+            "star_altitude": float(star_alt),
+            "old_x": float(old_x),
+            "old_y": float(old_y),
+            "new_x": float(new_x),
+            "new_y": float(new_y),
+            "dx": float(dx),
+            "dy": float(dy),
+            "old_visible": int(old_visible),
+            "new_visible": int(new_visible),
+            "old_size": float(old_size),
+            "new_size": float(new_size),
+        }
+        for (
+            index,
+            kind,
+            view_az,
+            view_alt,
+            star_az,
+            star_alt,
+            old_x,
+            old_y,
+            new_x,
+            new_y,
+            dx,
+            dy,
+            old_visible,
+            new_visible,
+            old_size,
+            new_size,
+        ) in PAIR_RE.findall(run)
+    ]
+    assert rows, f"the starfield harness printed no paired case:\n{run}"
+    return rows
+
+
+def _pan_views(run: str) -> list[dict[str, float]]:
+    """One row per look direction the pan pairing runs at, in the order the harness
+    reached them through starfield_apply_view."""
+    rows = [
+        {
+            "index": int(index),
+            "azimuth": float(azimuth),
+            "altitude": float(altitude),
+            "forward_north": float(forward_north),
+            "forward_east": float(forward_east),
+            "forward_up": float(forward_up),
+            "tan_half_fov_x": float(tan_x),
+            "tan_half_fov_y": float(tan_y),
+        }
+        for (
+            index,
+            azimuth,
+            altitude,
+            forward_north,
+            forward_east,
+            forward_up,
+            tan_x,
+            tan_y,
+        ) in PANVIEW_RE.findall(run)
+    ]
+    assert rows, f"the starfield harness printed no pan view:\n{run}"
+    return rows
+
+
+def _pan_pairs(run: str) -> list[dict[str, object]]:
+    """One row per (pan view, pan star) pair, with the two paths' star_screen records
+    side by side and the forward component the cached path culled on."""
+    rows = [
+        {
+            "index": int(index),
+            "view_index": int(view_index),
+            "view_azimuth": float(view_az),
+            "view_altitude": float(view_alt),
+            "star_azimuth": float(star_az),
+            "star_altitude": float(star_alt),
+            "forward": float(forward),
+            "old_x": float(old_x),
+            "old_y": float(old_y),
+            "new_x": float(new_x),
+            "new_y": float(new_y),
+            "dx": float(dx),
+            "dy": float(dy),
+            "old_visible": int(old_visible),
+            "new_visible": int(new_visible),
+            "old_size": float(old_size),
+            "new_size": float(new_size),
+        }
+        for (
+            index,
+            view_index,
+            view_az,
+            view_alt,
+            star_az,
+            star_alt,
+            forward,
+            old_x,
+            old_y,
+            new_x,
+            new_y,
+            dx,
+            dy,
+            old_visible,
+            new_visible,
+            old_size,
+            new_size,
+        ) in PANPAIR_RE.findall(run)
+    ]
+    assert rows, f"the starfield harness printed no pan-pair case:\n{run}"
+    return rows
+
+
+def _pan_summary(run: str) -> dict[str, float]:
+    match = PAN_SUMMARY_RE.search(run)
+    assert match is not None, f"the starfield harness printed no pan-pair summary:\n{run}"
+    return {
+        "views": int(match["views"]),
+        "stars": int(match["stars"]),
+        "cases": int(match["cases"]),
+        "forward_culls": int(match["forward_culls"]),
+        "max_dx": float(match["max_dx"]),
+        "max_dy": float(match["max_dy"]),
+    }
+
+
+def _units(run: str) -> list[dict[str, object]]:
+    rows = [
+        {
+            "index": int(index),
+            "altitude": float(altitude),
+            "azimuth": float(azimuth),
+            "north": float(north),
+            "east": float(east),
+            "up": float(up),
+            "norm": float(norm),
+        }
+        for index, altitude, azimuth, north, east, up, norm in UNIT_RE.findall(run)
+    ]
+    assert rows, f"the starfield harness printed no unit-vector case:\n{run}"
+    return rows
+
+
+def _basis_rows(run: str) -> list[dict[str, object]]:
+    rows = [
+        {
+            "index": int(index),
+            "view_azimuth": float(view_az),
+            "view_altitude": float(view_alt),
+            "forward": (float(fwd_n), float(fwd_e), float(fwd_u)),
+            "right": (float(right_n), float(right_e), float(right_u)),
+            "up": (float(up_n), float(up_e), float(up_u)),
+            "tan_half_fov_x": float(tan_x),
+            "tan_half_fov_y": float(tan_y),
+            "look_diff": float(look_diff),
+        }
+        for (
+            index,
+            view_az,
+            view_alt,
+            fwd_n,
+            fwd_e,
+            fwd_u,
+            right_n,
+            right_e,
+            right_u,
+            up_n,
+            up_e,
+            up_u,
+            tan_x,
+            tan_y,
+            look_diff,
+        ) in BASIS_RE.findall(run)
+    ]
+    assert rows, f"the starfield harness printed no basis case:\n{run}"
+    return rows
+
+
+def _catalog_rows(run: str) -> list[dict[str, object]]:
+    rows = [
+        {
+            "index": int(index),
+            "dx": float(dx),
+            "dy": float(dy),
+            "old_visible": int(old_visible),
+            "new_visible": int(new_visible),
+            "old_size": float(old_size),
+            "new_size": float(new_size),
+            "draw_size": float(draw_size),
+        }
+        for (
+            index,
+            _alt,
+            _az,
+            _old_x,
+            _old_y,
+            _new_x,
+            _new_y,
+            dx,
+            dy,
+            old_visible,
+            new_visible,
+            old_size,
+            new_size,
+            draw_size,
+        ) in CATALOG_STAR_RE.findall(run)
+    ]
+    assert rows, f"the starfield harness printed no catalog parity case:\n{run}"
+    return rows
+
+
+def _catalog_summary(run: str) -> dict[str, float]:
+    match = CATALOG_SUMMARY_RE.search(run)
+    assert match is not None, f"the starfield harness printed no catalog summary:\n{run}"
+    return {
+        "packed": int(match["packed"]),
+        "above_horizon": int(match["above_horizon"]),
+        "drawn_rows": int(match["drawn_rows"]),
+        "old_drawn": int(match["old_drawn"]),
+        "new_drawn": int(match["new_drawn"]),
+        "max_dx": float(match["max_dx"]),
+        "max_dy": float(match["max_dy"]),
+    }
+
+
+def _f32(value: float) -> float:
+    """The float32 nearest of `value`: the number the C harness actually handed its
+    entry points, so the double oracle is asked about the same angle the C file saw."""
+    return struct.unpack("f", struct.pack("f", value))[0]
+
+
+def _oracle_unit_vector(altitude_degrees: float, azimuth_degrees: float) -> tuple[float, ...]:
+    """The site-frame unit vector of an alt/az pair, in double and written from the
+    definition rather than from the C file's product grouping."""
+    altitude = math.radians(altitude_degrees)
+    azimuth = math.radians(azimuth_degrees)
+    return (
+        math.cos(altitude) * math.cos(azimuth),
+        math.cos(altitude) * math.sin(azimuth),
+        math.sin(altitude),
+    )
+
+
+def _oracle_basis(view_azimuth: float, view_altitude: float) -> tuple[tuple[float, ...], ...]:
+    """The forward/right/up triad starfield_build_basis must return, in double.
+
+    Written as rotations of the site frame rather than as the C file's expanded
+    products: forward is the look direction itself, right is forward rotated 90
+    degrees of azimuth about the up axis, and up is forward rotated 90 degrees back
+    along the vertical great circle.
+    """
+    forward = _oracle_unit_vector(view_altitude, view_azimuth)
+    azimuth = math.radians(view_azimuth)
+    altitude = math.radians(view_altitude)
+    right = (-math.sin(azimuth), math.cos(azimuth), 0.0)
+    up = (
+        -math.sin(altitude) * math.cos(azimuth),
+        -math.sin(altitude) * math.sin(azimuth),
+        math.cos(altitude),
+    )
+    return forward, right, up
+
+
+def _dot(a: tuple[float, ...], b: tuple[float, ...]) -> float:
+    return sum(x * y for x, y in zip(a, b, strict=True))
 
 
 def _sweep(rows: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -454,7 +890,47 @@ def test_the_harness_walks_every_case_it_declares(starfield_run: str) -> None:
     assert magnitude_walked == len(_magnitudes(starfield_run)), (
         "the magnitude cases printed and walked differ"
     )
-    assert projection_misses == 0 and view_misses == 0 and magnitude_misses == 0, (
+    pair_misses, pair_walked = _counter(starfield_run, "pair")
+    assert pair_walked == len(_pairs(starfield_run)), "the paired cases printed and walked differ"
+    pan_misses, pan_walked = _counter(starfield_run, "panpair")
+    pan_summary = _pan_summary(starfield_run)
+    assert pan_walked == len(_pan_pairs(starfield_run)), (
+        f"the harness walked {pan_walked} pan-pair cases but printed"
+        f" {len(_pan_pairs(starfield_run))}"
+    )
+    assert pan_summary["cases"] == pan_walked == len(_pan_pairs(starfield_run)), (
+        f"the pan-pair summary counts {pan_summary['cases']} cases while the harness"
+        f" printed {len(_pan_pairs(starfield_run))} rows and walked {pan_walked}"
+    )
+    assert pan_summary["views"] == len(_pan_views(starfield_run)), (
+        f"the pan-pair summary names {pan_summary['views']} views while the harness"
+        f" printed {len(_pan_views(starfield_run))}"
+    )
+    assert pan_walked == pan_summary["views"] * pan_summary["stars"], (
+        f"the pan pairing walked {pan_walked} cases, not {pan_summary['views']} views x"
+        f" {pan_summary['stars']} stars"
+    )
+    unit_misses, unit_walked = _counter(starfield_run, "unit")
+    assert unit_walked == len(_units(starfield_run)), (
+        "the unit-vector cases printed and walked differ"
+    )
+    basis_misses, basis_walked = _counter(starfield_run, "basis")
+    assert basis_walked == len(_basis_rows(starfield_run)), (
+        "the basis cases printed and walked differ"
+    )
+    catalog_misses, catalog_walked = _counter(starfield_run, "catalog")
+    summary = _catalog_summary(starfield_run)
+    assert catalog_walked == summary["above_horizon"], (
+        f"the catalog counter says {catalog_walked} stars compared while the harness"
+        f" found {summary['above_horizon']} above the horizon"
+    )
+    assert summary["drawn_rows"] == len(_catalog_rows(starfield_run)), (
+        f"the harness drew {summary['drawn_rows']} catalog stars but printed"
+        f" {len(_catalog_rows(starfield_run))} parity rows"
+    )
+    all_misses = (projection_misses, view_misses, magnitude_misses, pair_misses, pan_misses,
+                  unit_misses, basis_misses, catalog_misses)
+    assert all(misses == 0 for misses in all_misses), (
         f"the C harness failed its own checks:\n{starfield_run}"
     )
     assert _total_mismatches(starfield_run) == 0, f"the C harness failed:\n{starfield_run}"
@@ -734,4 +1210,518 @@ def test_every_printed_size_is_inside_the_band_and_matches_the_oracle(starfield_
         assert abs(row["size"] - want) <= TOL_MAGNITUDE_PX, (
             f"vmag {row['vmag']} gives size {row['size']}, the double oracle says {want}, "
             f"tolerance {TOL_MAGNITUDE_PX}"
+        )
+
+
+def test_the_cached_projection_entry_points_are_declared_and_defined() -> None:
+    """Acceptance criterion: starfield.h exposes the basis types and the three new
+    entry points, and src/render/starfield.c defines each of them."""
+    header = STARFIELD_H.read_text(encoding="utf-8")
+    for name in (
+        "struct star_unit_vector",
+        "struct star_basis",
+        "starfield_unit_vector",
+        "starfield_build_basis",
+        "starfield_project_vector",
+    ):
+        assert name in header, f"src/render/starfield.h declares no {name}"
+
+    for field in ("north", "east", "up"):
+        assert field in re.search(
+            r"struct star_unit_vector \{([^}]*)\}", header, re.S
+        ).group(1), f"struct star_unit_vector has no {field} field"
+    for field in ("forward", "right", "up", "tan_half_fov_x", "tan_half_fov_y"):
+        assert field in re.search(r"struct star_basis \{([^}]*)\}", header, re.S).group(1), (
+            f"struct star_basis has no {field} field"
+        )
+
+    code = _source_code()
+    for signature in (
+        "void starfield_unit_vector(float altitude_degrees, float azimuth_degrees,",
+        "void starfield_build_basis(const struct star_view *view,",
+        "void starfield_project_vector(const struct star_unit_vector *vec,",
+    ):
+        assert signature in code, f"src/render/starfield.c does not define {signature}"
+
+
+def test_the_basis_and_unit_vector_maths_use_only_the_sky_wrappers() -> None:
+    """The trig of the new path lives in the two build entry points, through
+    sky_sinf / sky_cosf / sky_deg_to_rad and the stored tanf, and starfield_build_basis
+    fills its triad from the existing look_basis rather than rewriting it."""
+    unit_body = _function_body(_source_code(), "starfield_unit_vector")
+    basis_body = _function_body(_source_code(), "starfield_build_basis")
+
+    for wrapper in ("sky_sinf", "sky_cosf", "sky_deg_to_rad"):
+        assert re.search(rf"\b{wrapper}\s*\(", unit_body), (
+            f"starfield_unit_vector never calls the src/sky/coords.c wrapper {wrapper}()"
+        )
+    assert "look_basis(" in basis_body, (
+        "starfield_build_basis does not populate its triad through the existing "
+        "look_basis internals"
+    )
+    assert basis_body.count("tanf(") == 2, (
+        "starfield_build_basis must store exactly the two half-field tangents, got "
+        f"{basis_body.count('tanf(')}"
+    )
+    for forbidden in ("sinf(", "cosf(", "atan2f(", "sqrtf("):
+        assert forbidden not in basis_body, f"starfield_build_basis calls {forbidden[:-1]}"
+
+
+def test_the_cached_projection_function_body_is_trig_free() -> None:
+    """The per-star path the ROM loop runs: three dot products, one forward-component
+    cull and two divisions -- no trig, no atan2, no sqrt and no double (PRD
+    "Steady-state per-star work")."""
+    body = _function_body(_source_code(), "starfield_project_vector")
+
+    for forbidden in (
+        "sky_sinf",
+        "sky_cosf",
+        "sky_sqrtf",
+        "sky_atan2f",
+        "sky_deg_to_rad",
+        "sky_rad_to_deg",
+        "sinf(",
+        "cosf(",
+        "tanf(",
+        "atan2f(",
+        "atan2(",
+        "sqrtf(",
+        "sqrt(",
+    ):
+        assert forbidden not in body, f"starfield_project_vector does per-star trig: {forbidden}"
+    assert DOUBLE_TOKEN.search(body) is None, "starfield_project_vector reaches double precision"
+    assert body.count("enu_dot(") == 3, (
+        f"starfield_project_vector takes {body.count('enu_dot(')} dot products, want the "
+        "three of forward, right and up"
+    )
+    assert "basis->tan_half_fov_x" in body and "basis->tan_half_fov_y" in body, (
+        "starfield_project_vector must divide by the tangents stored in the basis, "
+        "not recompute them"
+    )
+
+
+def test_the_reference_projection_path_still_does_the_full_projection_math() -> None:
+    """starfield_project is untouched: it stays the reference the paired cases and the
+    double oracle compare the cached path against, so it still separates with a sqrt
+    and an atan2 and still takes its own tangents."""
+    body = _function_body(_source_code(), "starfield_project")
+    for call in ("sky_sqrtf(", "atan2f(", "tanf(", "sky_rad_to_deg("):
+        assert call in body, f"starfield_project no longer does the reference maths {call}"
+    assert "STARFIELD_CULL_DEGREES" in body, (
+        "starfield_project no longer culls on the 90 degree separation"
+    )
+
+
+def test_the_cached_path_matches_starfield_project_within_the_prd_band(starfield_run: str) -> None:
+    """Acceptance criterion: identical star_screen for every case exercised, inside
+    |dx| <= 0.05 px and |dy| <= 0.05 px, with the same visible flag and the same size
+    (PRD "Tolerance for new-vs-existing projection comparison")."""
+    rows = _pairs(starfield_run)
+    assert [row["index"] for row in rows] == list(range(len(rows))), (
+        "the paired cases are not printed in one unbroken run"
+    )
+    assert len(rows) == len(_projections(starfield_run)), (
+        "the harness pairs a different case set than the one it projects: "
+        f"{len(rows)} paired, {len(_projections(starfield_run))} projected"
+    )
+    for row in rows:
+        assert abs(row["dx"]) <= PAIR_TOL_PX, (
+            f"case {row['index']} ({row['kind']}) moves x by {row['dx']} px between "
+            f"starfield_project ({row['old_x']}) and starfield_project_vector "
+            f"({row['new_x']}); the band is {PAIR_TOL_PX} px"
+        )
+        assert abs(row["dy"]) <= PAIR_TOL_PX, (
+            f"case {row['index']} ({row['kind']}) moves y by {row['dy']} px between "
+            f"starfield_project ({row['old_y']}) and starfield_project_vector "
+            f"({row['new_y']}); the band is {PAIR_TOL_PX} px"
+        )
+        assert row["new_visible"] == row["old_visible"], (
+            f"case {row['index']} ({row['kind']}): starfield_project says visible "
+            f"{row['old_visible']}, the cached path says {row['new_visible']}"
+        )
+        assert abs(row["new_size"] - row["old_size"]) <= TOL_PAIR_SIZE_PX, (
+            f"case {row['index']}: size is {row['old_size']} px through "
+            f"starfield_project and {row['new_size']} px through the cached path"
+        )
+        assert math.isfinite(row["new_x"]) and math.isfinite(row["new_y"]), (
+            f"case {row['index']} left a non-finite cached coordinate: "
+            f"{row['new_x']}, {row['new_y']}"
+        )
+
+
+def test_the_pan_views_are_the_opening_view_and_the_views_a_pan_reaches(starfield_run: str) -> None:
+    """The pairing is repeated over the look directions a frame loop walks: the printed
+    pan views start at the opening view, move by starfield_apply_view deltas, stay inside
+    the struct star_view ranges, reach both the azimuth wrap and the altitude clamp, and
+    carry the forward direction and the stored half-field tangents the oracle gives them."""
+    views = _pan_views(starfield_run)
+    assert [row["index"] for row in views] == list(range(len(views))), (
+        "the pan views are not printed in one unbroken run"
+    )
+    assert len(views) >= 3, f"the pan pairing walks only {len(views)} look directions"
+    assert abs(views[0]["azimuth"] - OPENING_VIEW_AZIMUTH_DEGREES) <= TOL_VIEW_DEGREES and abs(
+        views[0]["altitude"] - OPENING_VIEW_ALTITUDE_DEGREES
+    ) <= TOL_VIEW_DEGREES, (
+        f"the pan pairing starts at ({views[0]['azimuth']}, {views[0]['altitude']}) instead of"
+        f" the opening view ({OPENING_VIEW_AZIMUTH_DEGREES}, {OPENING_VIEW_ALTITUDE_DEGREES})"
+    )
+    want_tan_x = math.tan(math.radians(FOV_X_DEGREES / 2.0))
+    want_tan_y = math.tan(math.radians(FOV_Y_DEGREES / 2.0))
+    for row in views:
+        assert 0.0 <= row["azimuth"] < 360.0, f"pan view {row['index']} left [0, 360) azimuth"
+        assert 0.0 <= row["altitude"] <= 90.0, f"pan view {row['index']} left [0, 90] altitude"
+        want_forward, _right, _up = _oracle_basis(_f32(row["azimuth"]), _f32(row["altitude"]))
+        got_forward = (row["forward_north"], row["forward_east"], row["forward_up"])
+        for name, got_value, want_value in zip(
+            ("north", "east", "up"), got_forward, want_forward, strict=True
+        ):
+            assert abs(got_value - want_value) <= TOL_VECTOR_COMPONENT, (
+                f"pan view {row['index']} (az {row['azimuth']}, alt {row['altitude']}) gives"
+                f" forward.{name}={got_value}, the double oracle says {want_value}, tolerance"
+                f" {TOL_VECTOR_COMPONENT}"
+            )
+        want_tan_x = math.tan(math.radians(FOV_X_DEGREES / 2.0))
+        want_tan_y = math.tan(math.radians(FOV_Y_DEGREES / 2.0))
+        assert abs(row["tan_half_fov_x"] - want_tan_x) <= TOL_TAN_HALF_FOV, (
+            f"pan view {row['index']} stores tan_half_fov_x {row['tan_half_fov_x']}, not the"
+            f" fixed view's {want_tan_x}"
+        )
+        assert abs(row["tan_half_fov_y"] - want_tan_y) <= TOL_TAN_HALF_FOV, (
+            f"pan view {row['index']} stores tan_half_fov_y {row['tan_half_fov_y']}, not the"
+            f" fixed view's {want_tan_y}"
+        )
+    assert any(row["azimuth"] < views[i - 1]["azimuth"] for i, row in enumerate(views) if i > 0), (
+        "no pan view wraps azimuth past 360: the pairing covers no look direction a long"
+        " push can pan into"
+    )
+    assert any(row["altitude"] >= 90.0 - TOL_VIEW_DEGREES for row in views), (
+        "no pan view reaches the altitude clamp at 90"
+    )
+
+
+def test_the_pan_views_pair_the_two_paths_within_the_prd_band(starfield_run: str) -> None:
+    """Acceptance criterion, over a moving look direction rather than a fixed one: at every
+    pan view and every star of the pan set, starfield_project_vector reports the same
+    star_screen starfield_project does -- |dx| <= 0.05 px and |dy| <= 0.05 px, the same
+    visible flag and the same point size."""
+    rows = _pan_pairs(starfield_run)
+    views = _pan_views(starfield_run)
+    summary = _pan_summary(starfield_run)
+    misses, _walked = _counter(starfield_run, "panpair")
+    assert misses == 0, f"the pan-pair check failed its own band:\n{starfield_run}"
+    assert [row["index"] for row in rows] == list(range(len(rows))), (
+        "the pan-pair cases are not printed in one unbroken run"
+    )
+    assert len(rows) == len(views) * summary["stars"], (
+        f"the pan pairing covers {len(rows)} cases, not {len(views)} views x"
+        f" {summary['stars']} stars"
+    )
+    assert summary["max_dx"] <= PAIR_TOL_PX and summary["max_dy"] <= PAIR_TOL_PX, (
+        f"the cached path moves a panned star by up to ({summary['max_dx']},"
+        f" {summary['max_dy']}) px; the band is {PAIR_TOL_PX} px"
+    )
+    for row in rows:
+        view = views[row["view_index"]]
+        assert abs(view["azimuth"] - row["view_azimuth"]) <= TOL_VIEW_DEGREES and abs(
+            view["altitude"] - row["view_altitude"]
+        ) <= TOL_VIEW_DEGREES, (
+            f"pan pair {row['index']} names view {row['view_index']} as"
+            f" ({row['view_azimuth']}, {row['view_altitude']}), the pan view line says"
+            f" ({view['azimuth']}, {view['altitude']})"
+        )
+        assert abs(row["dx"]) <= PAIR_TOL_PX, (
+            f"pan pair {row['index']} (view {row['view_index']}, star"
+            f" {row['star_azimuth']}, {row['star_altitude']}) moves x by {row['dx']} px between"
+            f" starfield_project ({row['old_x']}) and starfield_project_vector"
+            f" ({row['new_x']}); the band is {PAIR_TOL_PX} px"
+        )
+        assert abs(row["dy"]) <= PAIR_TOL_PX, (
+            f"pan pair {row['index']} (view {row['view_index']}, star"
+            f" {row['star_azimuth']}, {row['star_altitude']}) moves y by {row['dy']} px between"
+            f" starfield_project ({row['old_y']}) and starfield_project_vector"
+            f" ({row['new_y']}); the band is {PAIR_TOL_PX} px"
+        )
+        assert row["new_visible"] == row["old_visible"], (
+            f"pan pair {row['index']}: starfield_project says visible {row['old_visible']},"
+            f" the cached path says {row['new_visible']}"
+        )
+        assert abs(row["new_size"] - row["old_size"]) <= TOL_PAIR_SIZE_PX, (
+            f"pan pair {row['index']}: size is {row['old_size']} px through starfield_project"
+            f" and {row['new_size']} px through the cached path"
+        )
+        assert math.isfinite(row["new_x"]) and math.isfinite(row["new_y"]), (
+            f"pan pair {row['index']} left a non-finite cached coordinate:"
+            f" {row['new_x']}, {row['new_y']}"
+        )
+    visible_by_view: dict[int, int] = {}
+    for row in rows:
+        if row["new_visible"] == 1:
+            visible_by_view[row["view_index"]] = visible_by_view.get(row["view_index"], 0) + 1
+    assert all(
+        visible_by_view.get(row["index"], 0) > 0 for row in views
+    ), f"some pan view pairs no drawable star: {visible_by_view}"
+
+
+def test_a_panned_far_star_is_culled_on_the_forward_component(starfield_run: str) -> None:
+    """Acceptance criterion, on the far-hemisphere half of the pan set: a star whose
+    forward component is not positive is reported invisible with x and y exactly 0 -- the
+    signature of starfield_project_vector stopping on the sign of one dot product
+    (STARFIELD_CULL_FORWARD_EPSILON) instead of dividing by that component, which is what a
+    star on the tangent plane's asymptote has no finite value for."""
+    rows = _pan_pairs(starfield_run)
+    views = _pan_views(starfield_run)
+    summary = _pan_summary(starfield_run)
+    culled = [row for row in rows if row["forward"] <= PAIR_CULL_FORWARD_EPSILON]
+    assert culled, "the pan pairing covers no star at or past the 90 degree asymptote"
+    assert summary["forward_culls"] == len(culled), (
+        f"the harness says {summary['forward_culls']} pan pairs were culled on the forward"
+        f" component, {len(culled)} printed a component at or below"
+        f" {PAIR_CULL_FORWARD_EPSILON}"
+    )
+    assert len(culled) >= len(views), (
+        f"only {len(culled)} of {len(views)} pan views culled a far-hemisphere star"
+    )
+    culled_by_view = {row["view_index"] for row in culled}
+    assert culled_by_view == {row["index"] for row in views}, (
+        f"the pan views that culled on the forward component are {sorted(culled_by_view)},"
+        f" not all {len(views)} of them"
+    )
+    for row in culled:
+        assert row["new_visible"] == 0, (
+            f"pan pair {row['index']} (star {row['star_azimuth']}, {row['star_altitude']}) has"
+            f" forward component {row['forward']} and is still drawable"
+        )
+        assert row["new_x"] == 0.0 and row["new_y"] == 0.0, (
+            f"pan pair {row['index']} with forward component {row['forward']} kept cached"
+            f" coordinates {row['new_x']}, {row['new_y']}: a division by the forward component"
+            " happened, or the cull wrote a coordinate instead of leaving the record zeroed"
+        )
+        assert row["old_visible"] == 0, (
+            f"pan pair {row['index']}: starfield_project still draws a star the cached path"
+            f" culled at forward component {row['forward']}"
+        )
+        assert row["old_x"] == 0.0 and row["old_y"] == 0.0, (
+            f"pan pair {row['index']}: the reference path stopped zeroing its culled record"
+        )
+
+
+def test_the_panned_pairs_match_the_double_oracle_too(starfield_run: str) -> None:
+    """The panned pairing is checked against the independent oracle as well as against
+    starfield_project: two paths that drifted together would hold the 0.05 px band and fail
+    here.  Cases within FAR_HEMISPHERE_MARGIN_DEGREES of the 90 degree asymptote are skipped
+    for the same reason the harness keeps them out of the pan star set -- which side of the
+    asymptote a float32 lands on is the rounding of one component there, not a fact about the
+    projection."""
+    rows = _pan_pairs(starfield_run)
+    compared = 0
+    for row in rows:
+        want_x, want_y, want_visible, separation = _oracle_projection(
+            row["view_azimuth"], row["view_altitude"],
+            row["star_azimuth"], row["star_altitude"],
+        )
+        if abs(separation - 90.0) <= FAR_HEMISPHERE_MARGIN_DEGREES:
+            continue
+        compared += 1
+        scale = (
+            max(TOL_ON_SCREEN_PX, PAIR_TOL_PX)
+            if abs(want_x) <= SCREEN_WIDTH and abs(want_y) <= SCREEN_HEIGHT
+            else max(abs(want_x), abs(want_y)) * TOL_OFF_SCREEN_REL
+        )
+        assert row["new_visible"] == want_visible, (
+            f"pan pair {row['index']} at {separation:.3f} deg: the cached path says visible"
+            f" {row['new_visible']}, the oracle says {want_visible}"
+        )
+        assert abs(row["new_x"] - want_x) <= scale, (
+            f"pan pair {row['index']} at {separation:.3f} deg: cached x is {row['new_x']}, the"
+            f" oracle says {want_x}, tolerance {scale}"
+        )
+        assert abs(row["new_y"] - want_y) <= scale, (
+            f"pan pair {row['index']} at {separation:.3f} deg: cached y is {row['new_y']}, the"
+            f" oracle says {want_y}, tolerance {scale}"
+        )
+    assert compared >= len(rows) - 1, (
+        f"only {compared} of {len(rows)} pan pairs were far enough from the asymptote to"
+        " compare with the oracle"
+    )
+
+
+def test_the_cached_catalog_path_matches_the_reference_within_the_prd_band(
+    starfield_run: str, tmp_path: Path
+) -> None:
+    """Acceptance criterion, over the packed catalog rather than the hand-written cases:
+    the way rom/main.c now projects a star -- its startup unit vector through the frame
+    basis -- reports the same star_screen and the same magnitude-scaled dot as the way it
+    used to, for every star the catalog keeps above the horizon at the fixed instant and
+    the opening view."""
+    rows = _catalog_rows(starfield_run)
+    summary = _catalog_summary(starfield_run)
+    misses, walked = _counter(starfield_run, "catalog")
+    assert misses == 0, f"the catalog parity check failed its own band:\n{starfield_run}"
+    assert summary["packed"] == len(pack.unpack_catalog(_stage_catalog(tmp_path))), (
+        f"the harness read {summary['packed']} catalog records, not the count"
+        " tools/pack_catalog.py packs"
+    )
+    assert walked >= 1000, (
+        f"the catalog parity section compared only {walked} stars; the packed catalog"
+        " keeps thousands above the horizon"
+    )
+    assert summary["old_drawn"] == summary["new_drawn"] == summary["drawn_rows"] == len(rows), (
+        f"the two paths draw different numbers of catalog stars: {summary}"
+    )
+    assert summary["max_dx"] <= PAIR_TOL_PX and summary["max_dy"] <= PAIR_TOL_PX, (
+        f"the cached path moves a catalog star by up to ({summary['max_dx']},"
+        f" {summary['max_dy']}) px; the band is {PAIR_TOL_PX} px"
+    )
+    for row in rows:
+        assert row["old_visible"] == row["new_visible"] == 1, (
+            f"catalog star {row['index']} is drawable in only one path: "
+            f"{row['old_visible']} vs {row['new_visible']}"
+        )
+        assert row["old_size"] == row["new_size"], (
+            f"catalog star {row['index']}: the projection reports size {row['old_size']}"
+            f" px on the reference path and {row['new_size']} px on the cached path"
+        )
+        assert 1.0 <= row["draw_size"] <= 3.0, (
+            f"catalog star {row['index']} would be drawn {row['draw_size']} px wide,"
+            " outside the [1, 3] px the PRD states"
+        )
+        assert abs(row["dx"]) <= PAIR_TOL_PX and abs(row["dy"]) <= PAIR_TOL_PX, (
+            f"catalog star {row['index']} moves ({row['dx']}, {row['dy']}) px between"
+            f" the two paths; the band is {PAIR_TOL_PX} px"
+        )
+
+
+def test_the_cached_path_reports_a_culled_star_as_the_reference_does(starfield_run: str) -> None:
+    """The 90 degree cull of the cached path is the cull on the forward component, and
+    it zeroes x and y exactly as starfield_project does: a star on the tangent plane's
+    asymptote has no finite coordinate to report."""
+    culled = [row for row in _pairs(starfield_run) if row["kind"] in ("culled", "edge")]
+    assert culled, "the harness pairs no case at or past the 90 degree asymptote"
+    for row in culled:
+        assert row["new_visible"] == 0, f"case {row['index']} at >= 90 deg is still drawable"
+        assert row["new_x"] == 0.0 and row["new_y"] == 0.0, (
+            f"case {row['index']} at >= 90 deg kept a cached coordinate: "
+            f"{row['new_x']}, {row['new_y']}"
+        )
+        assert row["old_x"] == 0.0 and row["old_y"] == 0.0, (
+            f"case {row['index']}: the reference path stopped zeroing its culled record"
+        )
+
+
+def test_the_cached_path_also_matches_the_double_oracle(starfield_run: str) -> None:
+    """The new path is compared against the independent oracle too, not only against
+    the reference path it is meant to reproduce: a pair of paths that drifted together
+    would pass the band above and fail here."""
+    for row in _pairs(starfield_run):
+        want_x, want_y, want_visible, separation = _oracle_projection(
+            row["view_azimuth"], row["view_altitude"],
+            row["star_azimuth"], row["star_altitude"],
+        )
+        if row["kind"] in ("culled", "edge"):
+            continue
+        scale = (
+            max(TOL_ON_SCREEN_PX, PAIR_TOL_PX)
+            if abs(want_x) <= SCREEN_WIDTH and abs(want_y) <= SCREEN_HEIGHT
+            else max(abs(want_x), abs(want_y)) * TOL_OFF_SCREEN_REL
+        )
+        assert row["new_visible"] == want_visible, (
+            f"case {row['index']} at {separation:.3f} deg: the cached path says visible "
+            f"{row['new_visible']}, the oracle says {want_visible}"
+        )
+        assert abs(row["new_x"] - want_x) <= scale, (
+            f"case {row['index']} ({row['kind']}) at {separation:.3f} deg: cached x is "
+            f"{row['new_x']}, the oracle says {want_x}, tolerance {scale}"
+        )
+        assert abs(row["new_y"] - want_y) <= scale, (
+            f"case {row['index']} ({row['kind']}) at {separation:.3f} deg: cached y is "
+            f"{row['new_y']}, the oracle says {want_y}, tolerance {scale}"
+        )
+
+
+def test_starfield_unit_vector_returns_the_site_frame_direction_of_its_altaz(
+    starfield_run: str,
+) -> None:
+    rows = _units(starfield_run)
+    assert [row["index"] for row in rows] == list(range(len(rows))), (
+        "the unit-vector cases are not printed in one unbroken run"
+    )
+    assert len(rows) >= 8, f"the harness runs only {len(rows)} unit-vector cases"
+    for row in rows:
+        want = _oracle_unit_vector(_f32(row["altitude"]), _f32(row["azimuth"]))
+        for got, expected, name in zip(
+            (row["north"], row["east"], row["up"]), want, ("north", "east", "up"), strict=True
+        ):
+            assert abs(got - expected) <= TOL_VECTOR_COMPONENT, (
+                f"unit case {row['index']} (alt {row['altitude']}, az {row['azimuth']}) gives "
+                f"{name}={got}, the double oracle says {expected}, tolerance "
+                f"{TOL_VECTOR_COMPONENT}"
+            )
+        assert abs(row["norm"] - 1.0) <= TOL_VECTOR_COMPONENT, (
+            f"unit case {row['index']} is {row['norm']} long, not a unit vector"
+        )
+
+
+def test_starfield_build_basis_returns_a_perpendicular_unit_triad(starfield_run: str) -> None:
+    rows = _basis_rows(starfield_run)
+    assert [row["index"] for row in rows] == list(range(len(rows))), (
+        "the basis cases are not printed in one unbroken run"
+    )
+    assert len(rows) >= 4, f"the harness builds only {len(rows)} bases"
+    for row in rows:
+        want_forward, want_right, want_up = _oracle_basis(
+            _f32(row["view_azimuth"]), _f32(row["view_altitude"])
+        )
+        for got, want, name in zip(
+            (row["forward"], row["right"], row["up"]),
+            (want_forward, want_right, want_up),
+            ("forward", "right", "up"),
+            strict=True,
+        ):
+            for component, (got_value, want_value) in enumerate(zip(got, want, strict=True)):
+                assert abs(got_value - want_value) <= TOL_VECTOR_COMPONENT, (
+                    f"basis case {row['index']} (az {row['view_azimuth']}, "
+                    f"alt {row['view_altitude']}) gives {name}[{component}]="
+                    f"{got_value}, the double oracle says {want_value}, tolerance "
+                    f"{TOL_VECTOR_COMPONENT}"
+                )
+            assert abs(_dot(got, got) - 1.0) <= TOL_VECTOR_DOT, (
+                f"basis case {row['index']}: {name} is not unit length "
+                f"(squared length {_dot(got, got)})"
+            )
+        for pair, names in (
+            ((row["forward"], row["right"]), "forward.right"),
+            ((row["forward"], row["up"]), "forward.up"),
+            ((row["right"], row["up"]), "right.up"),
+        ):
+            assert abs(_dot(*pair)) <= TOL_VECTOR_DOT, (
+                f"basis case {row['index']}: {names} = {_dot(*pair)}, the triad must be "
+                f"mutually perpendicular (tolerance {TOL_VECTOR_DOT})"
+            )
+        assert abs(row["right"][2]) <= TOL_VECTOR_COMPONENT, (
+            f"basis case {row['index']}: right has an up component of {row['right'][2]}, "
+            "so the horizon would not be level"
+        )
+        assert abs(row["look_diff"]) <= TOL_VECTOR_COMPONENT, (
+            f"basis case {row['index']}: forward differs from starfield_unit_vector of the "
+            f"same look alt/az by {row['look_diff']}"
+        )
+
+
+def test_the_basis_stores_the_two_fixed_half_field_tangents(starfield_run: str) -> None:
+    """The whole point of the basis struct: the two numbers the tangent-plane divisions
+    use are computed once per view and stored, and they are the fixed view's."""
+    want_x = math.tan(math.radians(FOV_X_DEGREES / 2.0))
+    want_y = math.tan(math.radians(FOV_Y_DEGREES / 2.0))
+    rows = _basis_rows(starfield_run)
+    for row in rows:
+        assert abs(row["tan_half_fov_x"] - want_x) <= TOL_TAN_HALF_FOV, (
+            f"basis case {row['index']} stores tan_half_fov_x={row['tan_half_fov_x']}, "
+            f"the {FOV_X_DEGREES} degree field of view says {want_x}"
+        )
+        assert abs(row["tan_half_fov_y"] - want_y) <= TOL_TAN_HALF_FOV, (
+            f"basis case {row['index']} stores tan_half_fov_y={row['tan_half_fov_y']}, "
+            f"the {FOV_Y_DEGREES} degree field of view says {want_y}"
+        )
+        assert row["tan_half_fov_x"] > 0.0 and row["tan_half_fov_y"] > 0.0, (
+            f"basis case {row['index']} stored a non-positive half-field tangent"
         )
