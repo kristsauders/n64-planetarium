@@ -1,0 +1,536 @@
+schema_version: 1
+ticket_id: N64P-4
+artifact: prd
+status: approved
+source_interview:
+  content_sha256: 04e55df48d2cdb7d833da0d1a04d99012549317cac28dd652e57fdffeadd3254
+product:
+  problem_statement: >-
+    The merged N64P-3 ROM boots in ares but draws an entirely black picture (no stars, no frame-time text), and the
+    project has no automated way to prove the ROM actually renders, so every later rendering ticket would be built on an
+    unverified baseline. This ticket fixes the black screen by diagnosis and adds a repeatable emulator smoke gate (ares
+    + Xvfb + ImageMagick + a statistical screenshot checker) that fails on the current black ROM and passes after the
+    fix, and makes that gate a mandatory done-check for every later ROM-touching ticket.
+  target_users:
+    - The agent implementing each later ROM ticket, which needs one command that proves the ROM boots and draws.
+    - The operator, who runs the ROM on real hardware and needs a known-good console build.
+    - Reviewers of ROM changes, who need a render regression gate beyond 'it compiles'.
+scope:
+  in_scope:
+    - Diagnose and fix the all-black frame in rom/main.c / the render path, keeping 320x240.
+    - >-
+      Emulator-visible debug logging (debug_init_emulog + debugf, with rdpq_debug_start as a fallback diagnostic)
+      sufficient to see how far catalog_load and sky_precompute got.
+    - >-
+      A new make smoke target: build the ROM, run ares under Xvfb with no audio, wait, capture to build/smoke.png, crop
+      to the emulated picture, run the checker, kill ares/Xvfb.
+    - >-
+      tools/check_screenshot.py: a Python statistical checker with named-constant thresholds (mostly-black sky + minimum
+      lit star pixels, text region excluded).
+    - >-
+      tests/test_screenshot_checker.py: fixtures generated into build/ at test time, including the all-black case that
+      must fail.
+    - >-
+      Makefile/README/docs/PLAN.md and the existing gate tests (test_readme.py, test_make_gate.py, test_layout.py,
+      test_rom_source.py, .gitignore) updated for the new target.
+    - docs/PLAN.md Done-means line made to require make smoke for every later ticket that touches the ROM.
+  out_of_scope:
+    - >-
+      Reference-image comparison against a committed screenshot; deferred to a later ticket as a planned addition (Q01),
+      because it is brittle across emulator versions.
+    - 'Committing any binary: build/smoke.png, PNG fixtures, ROMs.'
+    - 'Hardware fixes from an EverDrive 64 run: docs/HARDWARE.md does not exist for this ticket (ticket item 4 skipped).'
+    - 'CLI-tunable checker thresholds (Q04: named constants only).'
+    - Adding smoke as a prerequisite of make test.
+    - Installing ares/Xvfb/ImageMagick (operator prerequisite) or any CI work.
+technical_requirements:
+  architecture_constraints:
+    - >-
+      smoke is a new root-Makefile target that reaches the console build only the way rom: does (tools/pack_catalog.py
+      --out-dir rom/filesystem, then $(MAKE) -C rom); no ROM link input (-ldragon, -ldragonsys, -Tn64.ld) may appear in
+      a root recipe.
+    - >-
+      test keeps exactly the prerequisites lint and vectors-check, which tests/test_make_gate.py asserts; smoke is added
+      to .PHONY (Makefile:164) but never to test's prerequisites, GATE_TARGETS or HOST_RECIPE_TARGETS.
+    - >-
+      "Decision: smoke gets its own target list in tests/test_make_gate.py (e.g. SMOKE_TARGETS) with its own assertions
+      (.PHONY, not a prerequisite of test, ROM build only via make -C rom), because make -n smoke legitimately recurses
+      into rom/Makefile."
+    - Screen stays 320x240 and per-frame math stays single precision (float).
+    - >-
+      "Decision: the ares window is located in xwininfo -root -tree by its title, which ares sets to the ROM FILE's
+      basename without extension (operator observed \"rom\" for rom/rom.z64), not the N64_ROM_TITLE header; skip the
+      10x10 helper window that ares also creates (class \"ares\")."
+    - >-
+      "Decision: the crop to the emulated picture uses the window geometry xwininfo reports (menu bar and status bar
+      excluded) rather than hardcoded pixel offsets, so window-chrome changes do not break the capture. ares scales the
+      picture (observed window 768x622 incl. ~22 px menu bar and ~24 px status bar, i.e. a ~768x576 picture, 2.4x), so
+      after cropping, scale back to 320x240 with a point filter (convert -filter point -resize 320x240!) and derive the
+      picture bounds by measuring, e.g. trimming the chrome rows, rather than assuming 2.4x."
+    - >-
+      "Decision: any change to DEPTH_16_BPP, the buffer count or the FILTERS options is allowed only if diagnosis proves
+      it is the cause (Q02), and must be recorded as a Decision item naming docs/specs/N64P-3-prd.yaml as the spec it
+      departs from."
+    - >-
+      ROM code uses only libdragon APIs verified in /opt/libdragon-src/include (debug_init_emulog, debugf,
+      rdpq_debug_start, display_init, rdpq_attach_clear, rdpq_set_mode_fill, rdpq_set_fill_color, rdpq_fill_rectangle,
+      rdpq_text_printf, rdpq_font_load_builtin(FONT_BUILTIN_DEBUG_MONO)). There is no rdpq_point in libdragon; draw
+      single pixels as 1x1 fill rectangles with integer-aligned corners.
+  data_model:
+    - >-
+      build/smoke.png: the captured, cropped 320x240 screenshot; a build output under the already-ignored build/ tree,
+      never committed.
+    - >-
+      Checker thresholds are module-level named constants in tools/check_screenshot.py with a one-line reason each (the
+      repo's tolerance-next-to-the-test convention): MIN_LIT_PIXELS, LIT_LUMINANCE_MIN, MAX_NONBLACK_FRACTION,
+      TEXT_REGION_EXCLUDE, PICTURE_WIDTH/PICTURE_HEIGHT (320x240).
+    - >-
+      "Decision: MIN_LIT_PIXELS is calibrated from the host pipeline harness tests/c/pipeline_main.c (which reports
+      pipeline drawn for the fixed instant 2026-11-29T03:00:00Z and opening view azimuth 180 / altitude 30) as roughly
+      50% of the expected lit-pixel count (CFU1); LIT_LUMINANCE_MIN is set below STARS_GREY_MIN (96 in rom/main.c) to
+      tolerate capture scaling; MAX_NONBLACK_FRACTION sits above the expected drawn-star pixel-area fraction; each
+      derivation is written next to the constant."
+    - >-
+      Test fixtures are PNGs written into build/ at test time by a stdlib zlib/struct writer; no binary fixtures are
+      committed.
+    - stars.bin (16-byte header, 16-byte records) and its format contract are unchanged.
+  api_contracts:
+    - >-
+      tools/check_screenshot.py exposes load_rgb(path) -> (width, height, rgb), classify_pixels(...) -> counts,
+      check_image(path) -> a result carrying per-rule pass/fail plus the measured counts and thresholds, and main(argv:
+      list[str] | None) -> int in the same argparse style as tools/pack_catalog.py.
+    - >-
+      "Decision: checker exit code 1 means the image failed a threshold; exit code 2 means the environment was unusable
+      (missing tool, unreadable image), matching the Makefile's existing gate convention."
+    - >-
+      make smoke exit codes: 0 pass; 2 for a missing tool, a window that never appeared, or a timeout; 1 for a checker
+      failure.
+    - rom/main.c keeps its on-screen fail() error contract and gains an emulator-visible log channel plus stage counts.
+  security_constraints:
+    - >-
+      No target reaches the network; smoke reads only repository files and outputs of other targets (no pip/curl/wget
+      tokens, per the network-token assertions in tests/test_make_gate.py).
+    - ares stdout is captured into build/ only; no secrets or user data are involved.
+  performance_constraints:
+    - >-
+      "Decision: named timing constants SMOKE_WAIT_SECONDS = 20, SMOKE_WINDOW_TIMEOUT_SECONDS = 30,
+      SMOKE_TIMEOUT_SECONDS = 90, with the whole run bounded by 90 s (Q04)."
+    - >-
+      The wait is a poll for the ares window followed by the fixed 20 s; wall-clock frame counts are never asserted
+      because ares runs uncapped at 100-400 VPS.
+  reliability_constraints:
+    - >-
+      ares and Xvfb are terminated on every exit path (trap/finally), including checker failure, timeout and
+      window-not-found.
+    - >-
+      Every missing tool is named in the failure message (probe ares, Xvfb, import, compare, xwininfo with command -v in
+      the house CC_PROBE/RUFF_PROBE style); smoke must fail clearly, never hang and never pass vacuously.
+    - >-
+      The checker's all-black fixture proves the gate fails on the pre-fix picture, so a render regression cannot slip
+      through.
+    - >-
+      "Decision: the debug scaffolding (debug_init_emulog plus a small fixed set of debugf stage lines) stays in
+      rom/main.c permanently rather than being removed after the fix, because later tickets need emulator-visible logs."
+  error_handling_rules:
+    - 'Missing ares/Xvfb/import/compare/xwininfo: print which name is missing and exit 2 before starting Xvfb or ares.'
+    - >-
+      ares window never appears within SMOKE_WINDOW_TIMEOUT_SECONDS: fail with a named 'ares window not found' message
+      and clean up.
+    - 'Checker failure: print the measured lit-pixel count, non-black fraction and every violated constant, then exit 1.'
+    - >-
+      ROM-side catalog/DragonFS failures keep the existing on-screen fail() behaviour; debugf reports record count,
+      above-horizon count and first-frame delta time so an invisible-text bug is distinguishable from a load bail-out.
+  tooling_assumptions:
+    - >-
+      Operator-installed: ares (v148 observed in this container), Xvfb, ImageMagick (import/compare/convert), xwininfo;
+      probed, not assumed.
+    - >-
+      Working capture recipe: Xvfb :99 -screen 0 1280x960x24, DISPLAY=:99, ares --setting Audio/Driver=None rom/rom.z64
+      (no --system), import -window root; Mesa llvmpipe OpenGL 4.5; a librashader warning is harmless.
+    - >-
+      python3 3.11 with numpy, pytest, ruff, skyfield; PIL is NOT installed, so PNG decode uses ImageMagick convert to
+      raw RGB or a stdlib zlib/struct reader.
+    - N64_INST=/opt/libdragon with n64.mk and LIBDRAGON_PREVIEW for display_get_delta_time.
+    - >-
+      Commands evidenced from the repository: make test (lint, vectors-check, python3 -m pytest -q tests, test-c), make
+      lint, make typecheck, make rom, make clean.
+    - >-
+      "Decision: this ticket departs from N64P-3's recorded 'no emulator installed; correctness rests on make test and
+      make rom' constraint: ares is now present and make smoke is a real gate."
+epics:
+  - id: EPIC-1
+    title: Fix the all-black ROM picture in ares
+    objective: >-
+      Make the N64P-3 ROM draw its star field and frame-time text in ares, diagnosed from emulator-visible logs rather
+      than guessed.
+    implementation_steps:
+      - >-
+        Instrument rom/main.c with debug_init_emulog (debug.h declares it; debug_init_isviewer is only its deprecated
+        alias) plus debugf stage markers, and confirm the debug path is not compiled out.
+      - >-
+        "Decision: if ares does not forward debug_init_emulog output, fall back to rdpq_debug_start() /
+        rdpq_debug_log_msg() as in examples/rdpqdemo.c; diagnosis stays log-driven either way."
+      - >-
+        Compare the frame setup against /opt/libdragon-src/examples/savedoodle/savedoodle.c and
+        examples/rdpqdemo/rdpqdemo.c to isolate the cause.
+      - >-
+        Apply the smallest fix that makes stars and text appear; record any display-setup deviation from N64P-3 in
+        docs/specs.
+    user_stories:
+      - id: US-1
+        title: Emulator-visible log shows how far the ROM got
+        acceptance_criteria:
+          - rom/main.c initializes the emulator log channel (debug_init_emulog) in addition to debug_init_usblog().
+          - >-
+            debugf reports catalog_load's record count, sky_precompute's above-horizon count, and the first frame's
+            delta time.
+          - The ROM build keeps debugf live (it is a no-op only where debugging is compiled out).
+          - make rom still succeeds with the logging in place.
+        implementation_steps:
+          - Add debug_init_emulog() before display_init in main() at rom/main.c:411.
+          - Insert debugf calls after catalog_load(), after sky_precompute(), and once for the first rendered frame.
+          - Check /opt/libdragon-src/include/debug.h and rom/Makefile so no flag turns debugf into the no-op macro.
+          - Read the log from ares stdout during make smoke to see which stage bails; add rdpq_debug_start() if absent.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - rom
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+      - id: US-2
+        title: Stars and frame-time text render in ares
+        acceptance_criteria:
+          - >-
+            The checker passes on the fixed ROM's build/smoke.png: at least MIN_LIT_PIXELS lit star pixels outside
+            TEXT_REGION_EXCLUDE, and the mostly-black-sky rule holds.
+          - >-
+            The same checker fails on the pre-fix all-black picture, proven by the black fixture in
+            tests/test_screenshot_checker.py.
+          - Frame-time text is visible in the top-left of the captured picture.
+          - >-
+            320x240 is unchanged; any change to DEPTH_16_BPP, buffer count or FILTERS is recorded as a Decision item
+            naming the N64P-3 spec.
+          - make test, make rom and make smoke all pass from a clean checkout.
+        implementation_steps:
+          - >-
+            Rule the suspects in or out in order: display_init format/buffer count, rdpq_attach_clear versus an explicit
+            full-screen fill (savedoodle fills explicitly), fill colour format, and the mode state the text pass leaves
+            behind (rdpq_text.h sets its own render mode).
+          - >-
+            Check the star geometry against rdpq_rect.h: rdpq_fill_rectangle scales by 4 into int32, so a fractional x0
+            with a 1 px size can truncate to a zero-area rectangle; round the origin to whole pixels and guarantee x1 >=
+            x0 + 1 and y1 >= y0 + 1 against the documented edge convention.
+          - >-
+            Verify the frame re-establishes fill mode and colour before draw_stars() after the previous frame's text
+            pass.
+          - Keep the fix minimal, then run make clean and re-run make test, make rom, make smoke.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+  - id: EPIC-2
+    title: 'make smoke: automated ares screenshot pipeline'
+    objective: >-
+      One command that builds the ROM, boots it in ares headlessly, captures the emulated picture to build/smoke.png and
+      gates it, without hanging or leaking processes.
+    implementation_steps:
+      - >-
+        Declare smoke plus named constants (SMOKE_ROM, SMOKE_IMAGE, SMOKE_WAIT_SECONDS, SMOKE_WINDOW_TIMEOUT_SECONDS,
+        SMOKE_TIMEOUT_SECONDS, SMOKE_DISPLAY) in the root Makefile.
+      - Add a SMOKE_PROBE guard in the existing gate style that names any missing tool.
+      - >-
+        Sequence the recipe: build, start Xvfb and ares, poll for the window, fixed wait, capture, crop, check, always
+        kill.
+      - Keep clean removing build/ (already does) and confirm .NOTPARALLEL is untouched.
+    user_stories:
+      - id: US-3
+        title: make smoke produces and gates build/smoke.png
+        acceptance_criteria:
+          - >-
+            make smoke stages the catalog and builds the ROM via $(MAKE) -C rom, starts Xvfb :99 and ares --setting
+            Audio/Driver=None, waits for the ares window then SMOKE_WAIT_SECONDS, captures with import -window root,
+            crops to the picture from xwininfo -root -tree, writes build/smoke.png and runs tools/check_screenshot.py.
+          - >-
+            Missing ares, Xvfb, import, compare or xwininfo fails with that name in the message and exit 2, before
+            anything is started.
+          - The whole run is bounded by SMOKE_TIMEOUT_SECONDS and ares plus Xvfb are killed on every exit path.
+          - make test's prerequisites remain lint and vectors-check; smoke is not one of them.
+          - build/smoke.png is never committed.
+        implementation_steps:
+          - >-
+            Add smoke to .PHONY (Makefile:164) and write SMOKE_PROBE using command -v per tool, failing in the
+            CC_PROBE/RUFF_PROBE voice.
+          - >-
+            Poll xwininfo -root -tree for a window matching the ROM title within SMOKE_WINDOW_TIMEOUT_SECONDS, then
+            sleep SMOKE_WAIT_SECONDS, then import -window root into a scratch capture under build/.
+          - >-
+            Crop with convert to the emulated picture inside the window (excluding menu and status bars), point-resize
+            it to 320x240 and write build/smoke.png.
+          - Wrap the recipe in a shell trap that kills both PIDs before returning the checker's exit code.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: sh
+              args:
+                - -c
+                - for c in ares Xvfb import compare xwininfo; do command -v $c; done
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+  - id: EPIC-3
+    title: Statistical screenshot checker and its fixture tests
+    objective: >-
+      A dependency-light Python checker with documented named thresholds, proven by generated fixtures that include the
+      pre-fix all-black failure case.
+    implementation_steps:
+      - Write tools/check_screenshot.py with load_rgb, classify_pixels, check_image and main(argv) -> int.
+      - >-
+        Calibrate MIN_LIT_PIXELS from the pipeline harness tests/c/pipeline_main.c (pipeline drawn) for the fixed
+        instant and opening view at about half the expected lit-pixel count.
+      - Add tests/test_screenshot_checker.py generating PNG fixtures into build/ with a stdlib zlib/struct writer.
+      - Make the known-good fixture derive from real harness star positions, not invented ones.
+    user_stories:
+      - id: US-5
+        title: 'Checker gate: black sky plus enough lit star pixels'
+        acceptance_criteria:
+          - >-
+            check_image returns a pass/fail result with the measured counts and thresholds, and main exits 0 on pass, 1
+            on threshold failure, 2 on unusable input.
+          - >-
+            Thresholds are named module constants with a one-line reason each: MIN_LIT_PIXELS, LIT_LUMINANCE_MIN,
+            MAX_NONBLACK_FRACTION, TEXT_REGION_EXCLUDE, PICTURE_WIDTH/PICTURE_HEIGHT.
+          - >-
+            Lit pixels inside TEXT_REGION_EXCLUDE (the top-left frame-time box) are not counted, so text alone cannot
+            pass.
+          - PNG decode uses ImageMagick convert to raw RGB or a stdlib zlib/struct reader; no PIL.
+          - make lint and make typecheck pass on the new file (tools/ is linted and annotation-checked).
+        implementation_steps:
+          - >-
+            Mirror tools/pack_catalog.py's shape: module-level constants, argparse with --image and an optional report
+            flag, main(argv) -> int.
+          - >-
+            Count pixels with luminance at or above LIT_LUMINANCE_MIN outside the excluded box, and the fraction of
+            pixels above the non-black floor against MAX_NONBLACK_FRACTION.
+          - >-
+            Derive MIN_LIT_PIXELS as about half the tests/c/pipeline_main.c drawn count for azimuth 180 / altitude 30,
+            set LIT_LUMINANCE_MIN below STARS_GREY_MIN (96) for capture scaling and MAX_NONBLACK_FRACTION above the
+            expected drawn-star pixel-area fraction, with each derivation commented.
+          - Run make lint and make typecheck.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - tools/check_screenshot.py
+                - --help
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - lint
+                - typecheck
+      - id: US-6
+        title: Checker tests on generated fixtures
+        acceptance_criteria:
+          - Fixtures are written into build/ during the test run and no binary fixture is committed.
+          - >-
+            An all-black fixture fails, a sparse field just above MIN_LIT_PIXELS passes, a mostly-white frame fails the
+            black-sky rule, a too-few-lit-pixels frame fails, and a text-only frame in the excluded box fails.
+          - >-
+            The passing fixture is built from star positions the pipeline harness reports for the fixed instant and
+            opening view.
+          - >-
+            A test asserts MIN_LIT_PIXELS stays at the calibrated fraction of the pipeline drawn count, so a threshold
+            edit cannot make the gate vacuous.
+          - python3 -m pytest -q tests collects the file with no change to the test target.
+        implementation_steps:
+          - Import the checker with a sys.path.insert of tools/, as tests/test_catalog_render_pipeline.py does.
+          - >-
+            Write a minimal PNG writer (zlib + struct, IHDR/IDAT/IEND) used only inside the test module, output under
+            build/.
+          - >-
+            Extend tests/c/pipeline_main.c to print per-star x y size lines if it does not already, and build the sparse
+            fixture from that list (the harness must stay a pure host program with no rdpq/display/dfs tokens).
+          - Assert the checker's exit code for each fixture.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_screenshot_checker.py
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test-c
+  - id: EPIC-4
+    title: Gate wiring, documentation and the done-gate rule
+    objective: >-
+      The new target is documented and enforced: existing gate tests match reality, screenshots stay out of git, the
+      black-screen fix is pinned at source level, and later ROM tickets must pass make smoke.
+    implementation_steps:
+      - >-
+        Update tests/test_readme.py, tests/test_make_gate.py, tests/test_layout.py, tests/test_rom_source.py and
+        .gitignore for the new target and artifacts.
+      - Give README.md its own short section after make test and add rows to the Commands and Layout tables.
+      - >-
+        Rewrite docs/PLAN.md's Done-means line to require make smoke for ROM-touching tickets and name reference-image
+        comparison as a planned later addition.
+      - Record this ticket's decisions in docs/specs as part of the N64P-4 spec entry.
+    user_stories:
+      - id: US-4
+        title: Gate tests accept smoke without weakening the existing gates
+        acceptance_criteria:
+          - tests/test_readme.py's EXPECTED_MAKE_TARGETS includes smoke and every target the README names exists.
+          - >-
+            The Running the ROM section no longer claims no emulator runs here, and its test asserts the new truth: an
+            emulator gate exists and is deliberately separate from make test.
+          - >-
+            smoke is asserted .PHONY, not a prerequisite of test, and reaches the ROM only through make -C rom, without
+            being added to GATE_TARGETS or HOST_RECIPE_TARGETS.
+          - tests/test_layout.py proves build/smoke.png stays ignored and that no *.png rule was added.
+          - make test passes after the edits.
+        implementation_steps:
+          - >-
+            Extend the target tuple at tests/test_readme.py:34 and rewrite the running-rom claim at
+            tests/test_readme.py:244 together with the README prose.
+          - >-
+            Add a SMOKE_TARGETS list in tests/test_make_gate.py with parametrized assertions on declaration, .PHONY,
+            prerequisites and dry-run output.
+          - >-
+            Add build/smoke.png to the ignored patterns in tests/test_layout.py and a matching note in .gitignore, with
+            no committed fixture PNGs.
+          - Run make test.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+      - id: US-7
+        title: README, PLAN.md and specs describe the smoke gate
+        acceptance_criteria:
+          - >-
+            README.md has a short section after make test naming the prerequisites (ares, Xvfb, ImageMagick, xwininfo),
+            SMOKE_WAIT_SECONDS, build/smoke.png and the separation from make test.
+          - >-
+            README.md's Commands table gains a make smoke row and the Layout table gains tools/check_screenshot.py and
+            tests/test_screenshot_checker.py.
+          - >-
+            docs/PLAN.md's Done-means line (line 79) requires make smoke for every later ticket that touches the ROM and
+            names reference-image comparison as planned, not current.
+          - docs/PLAN.md no longer describes ares as not installed.
+        implementation_steps:
+          - Edit README.md's Commands table, add the new section, and extend the Layout table.
+          - Edit docs/PLAN.md line 79 and the tooling row that marks ares as not yet installed.
+          - >-
+            Record the ticket's Decision items (display-setup freedom, calibration, fixtures in build/, done-gate
+            status) for the docs/specs N64P-4 entry.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_readme.py
+      - id: US-8
+        title: Source-level regression for the black-screen fix
+        acceptance_criteria:
+          - A source gate asserts rom/main.c initializes debug_init_emulog (not only debug_init_usblog).
+          - The settled display_init format/buffer count and the rectangle/text setup stay as fixed by the diagnosis.
+          - STARS_SCREEN_WIDTH/HEIGHT still match STARFIELD_SCREEN_WIDTH/HEIGHT in src/render/starfield.c.
+        implementation_steps:
+          - >-
+            Follow tests/test_rom_source.py's existing pattern: regex over _MAIN_C plus a companion assertion reading
+            the libdragon header that declares the contract.
+          - Assert against /opt/libdragon-src/include/debug.h and rdpq_rect.h rather than against prose.
+          - Run make test.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_rom_source.py
+risks:
+  - >-
+    The black-screen root cause is not yet known: the fix may require changing DEPTH_16_BPP, the buffer count or the
+    FILTERS options, which departs from N64P-3's display setup. The interview permits this only if diagnosis proves it
+    is the cause; until then both shapes remain supported by the sources and no side is pre-chosen.
+  - >-
+    ares may not forward debug_init_emulog output to stdout in this build; if it does not, the diagnosis falls back to
+    rdpq_debug_start() or an on-screen counter, so the fix stays diagnosis-driven rather than blocked on one channel.
+  - >-
+    The sources contradict each other on the acceptance criterion: docs/PLAN.md line 79 says the emulator screenshot
+    must match a reference image, while the ticket and Q01 define a statistical gate. The interview resolves this
+    ticket's gate to statistical only, but the contradiction stays unresolved in the repository until PLAN.md is edited
+    (US-7).
+  - >-
+    ares v148 specifics (window name from the ROM title, menu/status bar chrome, the librashader warning, uncapped
+    100-400 VPS) are observed only in this container; a different ares version could break window matching or the crop,
+    so both must be derived at runtime.
+  - >-
+    The 20 s fixed wait is a floor, not a guarantee of a rendered frame; if ares boots slower under llvmpipe on a loaded
+    host, the capture could still catch a pre-first-frame surface; the window poll and hard timeout mitigate but do not
+    eliminate this.
+  - >-
+    Calibrating MIN_LIT_PIXELS from the host pipeline harness assumes the console draw matches the host projection
+    closely; a truncation fix or catalog/FOV change could make the constant need recalibration, which the pinned-
+    calibration test (US-6) will force to be an explicit decision.
+  - >-
+    No real-hardware data exists: docs/HARDWARE.md is absent, so a passing ares smoke test does not prove EverDrive 64
+    behaviour, and the ticket's hardware item is skipped.
+  - >-
+    Gate coupling is brittle: smoke plus two new test/tool files touch four gate files (test_readme.py,
+    test_make_gate.py, test_layout.py, test_rom_source.py); forgetting one fails make test.
+  - >-
+    make smoke is not part of make test, so a machine without the emulator cannot run the required done-gate; it must
+    fail with the missing-tool message rather than silently being skipped.
+  - >-
+    The interview artifact's content hash could not be computed in this worktree (no .ticket/ copy); LoopTroop owns the
+    canonical value for source_interview.content_sha256.
+approval:
+  approved_by: user
+  approved_at: '2026-12-02T03:35:05.799Z'

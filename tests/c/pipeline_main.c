@@ -16,6 +16,12 @@
 
    It prints one `pipeline <key> <value>` line per measured fact plus a final
    `result PASS|FAIL` and exits nonzero if any invariant it states is violated.
+   Beyond the aggregates it prints one `pipeline star <x>,<y>,<size>` line per
+   drawn star: the screen position starfield_project gave it and the point size
+   starfield_magnitude_scale gave its packed magnitude, all three printed with
+   `%.6f` and comma-joined so the value stays a single token.  Those lines are
+   the byte-reproducible star list a known-good fixture is built from and the
+   drawn count MIN_LIT_PIXELS is calibrated against.
    No emulator, no libdragon and no display calls: only libc stdio and the host
    link of src/sky/ and src/render/.  Build and run it with tests/
    test_catalog_render_pipeline.py, or as part of `make test`. */
@@ -197,6 +203,7 @@ int main(int argc, char **argv)
     int packed;
     int visible = 0;
     int drawn = 0;
+    int star_lines = 0;
     int near_centre = 0;
     float x_min = PIPE_SCREEN_WIDTH, x_max = 0.0f;
     float y_min = PIPE_SCREEN_HEIGHT, y_max = 0.0f;
@@ -265,6 +272,8 @@ int main(int argc, char **argv)
             if (size > size_max) {
                 size_max = size;
             }
+            report("star", "%.6f,%.6f,%.6f", screen.x, screen.y, size);
+            star_lines++;
         }
         if (vmag < vmag_bright) {
             vmag_bright = vmag;
@@ -286,6 +295,7 @@ int main(int argc, char **argv)
 
     report("visible", "%d", visible);
     report("drawn", "%d", drawn);
+    report("star_lines", "%d", star_lines);
     report("near_centre", "%d", near_centre);
     report("centre_min_dist", "%.6f", centre_min_dist);
     report("x_min", "%.6f", x_min);
@@ -311,6 +321,11 @@ int main(int argc, char **argv)
         fail("drawn/visible/packed counts are not nested");
     } else {
         pass("drawn <= visible <= packed");
+    }
+    if (star_lines != drawn) {
+        fail("the number of pipeline star lines is not the drawn count");
+    } else {
+        pass("one pipeline star line per drawn star");
     }
     if (x_min < 0.0f || x_max > PIPE_SCREEN_WIDTH - 1.0f ||
         y_min < 0.0f || y_max > PIPE_SCREEN_HEIGHT - 1.0f) {

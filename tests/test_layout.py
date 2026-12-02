@@ -1,5 +1,6 @@
 """Checks for the repository layout, the package version and .gitignore."""
 
+import fnmatch
 import subprocess
 import sys
 from pathlib import Path
@@ -89,6 +90,9 @@ def test_build_and_bytecode_artifacts_stay_ignored():
         ROOT / "rom" / "build" / "rom.dfs",
         ROOT / "rom" / "build" / "rom.z64.tmp",
         ROOT / "rom" / "rom.z64",
+        ROOT / "build" / "smoke.png",
+        ROOT / "build" / "smoke_crop.png",
+        ROOT / "build" / "ares_stdout.log",
     )
     for path in ignored:
         proc = _git_check_ignore(path)
@@ -124,6 +128,7 @@ def test_staged_rom_catalog_is_build_output_not_an_input():
     (
         "build/",
         "rom/filesystem/",
+        "build/smoke.png",
         "*.z64",
         "*.v64",
         "*.n64",
@@ -141,6 +146,40 @@ def test_staged_rom_catalog_is_build_output_not_an_input():
 def test_gitignore_keeps_required_patterns(pattern):
     lines = (ROOT / ".gitignore").read_text().splitlines()
     assert pattern in lines, f".gitignore no longer ignores {pattern}"
+
+
+def test_gitignore_has_no_blanket_png_rule_that_could_hide_a_committed_fixture():
+    """`make smoke` writes build/smoke.png, and the checker gate writes its PNG fixtures
+    under build/ too, so screenshots stay out of git through the ``build/`` line and the
+    ``build/smoke.png`` line that names the captured picture explicitly.
+
+    No ``*.png`` (or equivalent) rule is ever added for that: a test-vector PNG committed
+    under tests/ or tools/ must stay committable, the way tests/vectors/*.json are.  What
+    is pinned here is that no rule in .gitignore matches a PNG at any path outside build/,
+    and git confirms it for concrete fixture paths.
+    """
+    lines = [
+        line.strip()
+        for line in (ROOT / ".gitignore").read_text().splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+    fixtures = (
+        "tests/vectors/known_good.png",
+        "tests/fixtures/screenshot_fixture.png",
+        "tools/fixture.png",
+    )
+    swallowed = [
+        (fixture, rule)
+        for fixture in fixtures
+        for rule in lines
+        if fnmatch.fnmatch(fixture, rule)
+    ]
+    assert not swallowed, f".gitignore rules would hide committed PNG fixtures: {swallowed}"
+
+    _require_git()
+    for fixture in fixtures:
+        proc = _git_check_ignore(ROOT / fixture, no_index=True)
+        assert proc.returncode == 1, f"a PNG fixture path is ignored: {fixture}"
 
 
 def test_reference_vectors_are_not_ignored():

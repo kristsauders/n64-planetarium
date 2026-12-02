@@ -71,6 +71,27 @@ becomes available; the other gates do not change.
 | command | what it actually runs |
 | --- | --- |
 | `make rom` | `python3 tools/pack_catalog.py --out-dir rom/filesystem` — stage the packed star catalog into the directory `rom/Makefile` names as its DragonFS root — then `make -C rom`, which compiles `rom/main.c` plus the `src/sky/` and `src/render/` units with the libdragon flags, links `rom/build/rom.elf`, packs `rom/build/rom.dfs` from `rom/filesystem/` with `mkdfs`, and assembles `rom/rom.z64` with `n64tool` |
+| `make smoke` | `make rom`'s staging and build, then boot `rom/rom.z64` with `ares --setting Audio/Driver=None` under `Xvfb` (display `:99`, audio off) so `rom/main.c` logs its stages to `build/ares_stdout.log`; wait the fixed `SMOKE_WAIT_SECONDS` (`20`) for a presented frame, capture it with ImageMagick's `import`, derive the render-surface rectangle at runtime from `xwininfo` (the largest unnamed child, so the menu/status chrome is excluded), point-scale it to `build/smoke.png` at `320x240`, and run `python3 tools/check_screenshot.py --image build/smoke.png`. `ares` and `Xvfb` are trapped and reaped on every exit path. Needs `ares`, `Xvfb`, ImageMagick and `xwininfo` on `PATH`; a missing one is named and the gate stops before anything starts. `$(SMOKE_RDP_GUARD)` then reads `build/ares_stdout.log`: if ares reported no RDP renderer (`No RDP rendering support`, `Vulkan init failed`, `Failed to create Vulkan instance`, `Found no Vulkan GPU`), the gate names the Vulkan driver ares needs and exits 2 instead of capturing a picture no emulator drew |
+
+`make smoke` is the emulator smoke gate: it is the only target that boots the ROM in an
+emulator, and it is deliberately **not** a prerequisite of `test` and not a host gate — it
+needs `ares`, `Xvfb`, ImageMagick and `xwininfo`, none of which the host gates use. It builds
+the ROM exactly the way `make rom` does and adds the headless-boot-and-capture pipeline on
+top. It passes on the current ROM (`PASS build/smoke.png: 320x240, 977 lit of 69120 counted
+pixels ... non-black fraction 0.0233, max luma 248`). The all-black picture that N64P-4 opened
+with was **not** the ROM: ares presents the N64 screen through paraLLEl-RDP, which needs a
+Vulkan driver, and this container had none — every run logged `Vulkan init failed: No RDP
+rendering support`, and the known-good `examples/rdpqdemo` ROM captured as pixel-black as our
+ROM did. With a Vulkan driver present (`libvulkan.so.1` plus Mesa's lavapipe software device)
+the unmodified N64P-3 ROM draws the star field and the frame-time readout, so the gate now
+names that missing driver and exits 2 rather than blaming the ROM.
+
+One measurement to record, not to fix here: under lavapipe the ROM presents far slower than
+the 60 Hz target — the on-screen readout settles at **183.866 ms** for the worst frame within
+each 60-frame window after the first 60 frames, and 360 frames fit into the 45 s of a headless
+run (~115 ms/frame, ~8 fps), while the first frame is 16.715 ms. That is the software Vulkan
+device spending ~159 ms compiling its compute shaders (`[WARN]: Stalled compile (compute, ...)`
+lines in `build/ares_stdout.log`), not the frame budget of `rom/main.c`.
 
 `make rom` is the only target here that needs the N64 toolchain (`N64_INST`, default
 `/opt/libdragon`), because it is the one that reaches `rom/Makefile` — the only Makefile
@@ -84,7 +105,8 @@ ROM output is committed.
 
 `make test` and `make rom` together are the completion commands of this repository: the
 first is the host gate every change must pass, the second is the ROM build the console
-steps are done when they produce.
+steps are done when they produce. Any change that touches the ROM has a third: it must also
+pass `make smoke`, the emulator gate over the screen that ROM draws.
 
 ### Running one test file
 
@@ -163,8 +185,9 @@ real bytes: it loads the `stars.bin` that `tools/pack_catalog.py` writes, comput
 one fixed night at Beacon with the `src/sky/` core, keeps the stars above the horizon, and
 projects them through the opening view (azimuth 180, altitude 30) onto the 320 x 240 screen
 with `starfield_project`.  It is the gate that ties the packer's layout, the fixed-instant
-horizon filter and the projection together — the ROM's own pipeline, which no emulator runs
-here — and it runs under `make test`, or on its own with
+horizon filter and the projection together — the ROM's own pipeline, run headlessly on the
+host here rather than in the emulator, which checks the same pipeline through `make smoke` —
+and it runs under `make test`, or on its own with
 `python3 -m pytest -q tests/test_catalog_render_pipeline.py`.
 
 ### Vectors
@@ -195,12 +218,49 @@ write a record set with a field that has no band and no categorical entry.
 ## Running the ROM
 
 `make rom` writes `rom/rom.z64`: a big-endian N64 ROM titled "Star Field" whose
-DragonFS image carries the packed star catalog at the DFS root. No emulator is
-installed on this machine, so the ROM half of the project is gated by "it builds"
-(`make rom`, the only target that needs `N64_INST`) and by the host gates over the
-code linked into it (`make test-c` for `src/sky/` and `src/render/`, `make cross` for
-the VR4300 compile and link). No gate here asserts what the screen looks like or how
-fast it runs.
+DragonFS image carries the packed star catalog at the DFS root. Two gates cover the ROM
+here. The code linked into it is gated by the host gates — `make test-c` over `src/sky/`
+and `src/render/`, `make cross` for the VR4300 compile and link — and the ROM itself is
+built by `make rom`, the only host target that needs `N64_INST`. What the ROM puts on the
+screen is gated by the emulator gate `make smoke`, which boots this same `rom/rom.z64` in
+ares under `Xvfb` and hands the captured frame to `tools/check_screenshot.py`. That gate is
+deliberately separate from `make test`: `smoke` is not a prerequisite of `test`, so the host
+gates stay runnable where an emulator cannot run while the screen is still checked where one
+can. It passes on the current ROM. No gate asserts how fast it runs.
+
+### Emulator smoke test
+
+`make smoke` is the emulator gate, and the only target that boots the ROM in an emulator:
+
+- **Prerequisites:** `ares`, `Xvfb`, ImageMagick (`import` and `convert`), `xwininfo` and
+  coreutils `timeout` on `PATH` — exactly the launchers `SMOKE_TOOLS` names and the recipe
+  runs. Each is probed with `command -v`, so a missing one is named and the gate exits 2
+  before Xvfb or ares is started rather than starting a partial run.
+- **What it runs:** `make rom`'s staging and build, then `Xvfb :99`, then
+  `DISPLAY=:99 ares --setting Audio/Driver=None rom/rom.z64` (stdout to
+  `build/ares_stdout.log`), a poll for the ares window, then the fixed settle wait
+  `SMOKE_WAIT_SECONDS` (`20` s), the render-surface rectangle read from `xwininfo`, and
+  `convert` cropping and point-resizing the capture to `build/smoke.png` for
+  `python3 tools/check_screenshot.py --image build/smoke.png`. `ares` and `Xvfb` are reaped
+  by a trap on every exit path, and an INT or TERM reaps them and ends the run (130, 143)
+  instead of carrying on with a dead emulator.
+- **Time bounds:** the settle wait is the fixed `SMOKE_WAIT_SECONDS`; ares runs uncapped, so
+  no frame count is asserted. `SMOKE_WINDOW_TIMEOUT_SECONDS` (`30`) bounds the window poll
+  and `SMOKE_TIMEOUT_SECONDS` (`90`) the whole run: the time left under it is recomputed
+  after every phase, and the steps that can block (`import`, the two `convert`s, the
+  checker) each run under `timeout -k 5 <seconds left>`, so a stalled one fails the gate
+  rather than hanging it.
+- **Exit codes:** 0 on a pass; 2 for a missing tool, a window that never appeared, a step
+  that spent or was killed by its time bound, or an ares log reporting no RDP renderer
+  (which is an environment gap, not a ROM fault); 1 when the checker refuses the captured
+  picture.
+- **Separation from `make test`:** `smoke` is not a prerequisite of `test` and no host gate
+  reaches it, so `make test` still passes on a machine that cannot run an emulator, while
+  `make smoke` is the gate that requires one. `build/smoke.png` is build output under the
+  gitignored `build/` tree, and no screenshot or PNG fixture is committed.
+- **Planned, not current:** comparing the captured picture against a committed reference
+  image is a later addition. Today the checker measures statistics only — the 320x240 size,
+  enough lit pixels outside the frame-time text box, and a black sky around them.
 
 To see it on a real console or in an emulator, copy or load the one file it produces:
 
@@ -209,8 +269,10 @@ To see it on a real console or in an emulator, copy or load the one file it prod
   the EverDrive menu. The catalog travels inside the `.z64` — `rom/main.c` does
   `dfs_init(DFS_DEFAULT_LOCATION)` and `dfs_open("stars.bin")`, so the card holds
   that single file and no companion data next to it.
-- **ares:** load `rom/rom.z64` as a normal N64 ROM. This is the intended path for a
-  person who has ares; it is not a gate on this machine, which has none.
+- **ares:** load `rom/rom.z64` as a normal N64 ROM. The emulator gate `make smoke` boots
+  the same file headlessly here (`ares` under `Xvfb`, audio off) and checks the captured
+  frame, so the emulated path is exercised on this machine by `make smoke` and not by
+  `make test`.
 
 What it draws: the one fixed instant `2026-11-29T03:00:00Z` over `SKY_OBSERVER_BEACON`
 (docs/specs/N64P-3-prd.yaml fixes it), computed once at boot by `sky_time_build`,
@@ -304,9 +366,11 @@ depends on: the same catalog always gives the same bytes.
 | `rom/` | the console program: `rom/main.c` (DragonFS catalog load with header validation, the one fixed night at Beacon, the stick-panned frame loop), `rom/Makefile` (the only Makefile that includes `n64.mk`; `N64_MKDFS_ROOT := filesystem`), `rom/filesystem/stars.bin` and `rom/rom.z64` as staged and built output — never committed, `make clean` removes them |
 | `tools/generate_vectors.py` | writes `tests/vectors/`: byte-deterministic, host-independent, model called exactly the way the C port will call it |
 | `tools/pack_catalog.py` | writes `stars.bin` from the catalog module's own `StarRecord`s: the cut at `vmag < 6.5`, the `(vmag, hr)` order, the 16-byte header and records of [the format section](#starsbin-format), and `--check` for byte drift |
+| `tools/check_screenshot.py` | the checker `make smoke` runs on `build/smoke.png`: a stdlib PNG reader plus the three named-threshold rules (the 320x240 size, `MIN_LIT_PIXELS` lit pixels outside `TEXT_REGION_EXCLUDE`, and a black sky within `MAX_NONBLACK_FRACTION`); exits 0 on a pass, 1 on a threshold violation, 2 on an unusable input |
 | `tests/` | the pytest suite; `tests/oracle.py` is the Skyfield + DE421 oracle handle that every oracle test goes through |
 | `tests/vectors/` | the committed float32 vector contract (`instants.json`, `model_outputs.json`, `site_crosscheck.json` for the 78 N / 78 S cross-check) plus the generated C header `sky_vectors.h` the C port diffs against |
 | `tests/c/` | the host C harnesses: `main.c` (the whole `src/sky/` path at once) and `render_main.c` (the projection, look control and magnitude map of `src/render/starfield.c`), both of which `make test-c` builds and runs, plus the harnesses the pytest gates compile and run — per-unit `time_main.c`, `coords_main.c`, `sun_main.c`, `twilight_main.c`, `moon_main.c`, `planets_main.c`, `starfield_main.c`, and the end-to-end `pipeline_main.c` (the packed `stars.bin` through the fixed-instant sky core into the opening-view projection) |
+| `tests/test_screenshot_checker.py` | the gate over `tools/check_screenshot.py`: `classify_pixels` on in-memory RGB arrays and `check_image`/`main` on PNGs written into `build/screenshot_fixtures/` by its own stdlib writer — the drawn field it must accept and the four refusals (all black, too few lit, mostly white, text only inside `TEXT_REGION_EXCLUDE`), each with its exit code, plus the calibration pin of `MIN_LIT_PIXELS` to the pipeline harness's drawn-star count; no PNG fixture is committed |
 | `data/` | `de421.bsp` (JPL DE421, 1900–2050), `bsc5.dat.gz` and its format description `bsc5-readme.txt`; see `data/README.md` |
 | `docs/` | `docs/PLAN.md` (plan, features, build order) and `docs/ACCURACY.md` (budgets and measured worst errors) |
 

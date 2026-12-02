@@ -141,6 +141,24 @@ static struct star_view g_view = {
 };
 
 /* ---------------------------------------------------------------------------
+ * Stage logging: how far startup got, on the emulator's own stdout.
+ *
+ * docs/specs/N64P-4-prd.yaml keeps this scaffolding in the ROM permanently: the
+ * screen can only show one failure at a time, and an all-black frame shows
+ * nothing at all, so the three numbers below are what separates "the catalog
+ * never loaded" from "the catalog loaded but nothing was drawn".  debugf is
+ * declared in /opt/libdragon-src/include/debug.h and becomes the no-op macro
+ * only when NDEBUG is defined; n64.mk's flags define -DN64 but never -DNDEBUG,
+ * and rom/Makefile adds none either, so these lines are live in the ROM build.
+ * ------------------------------------------------------------------------- */
+
+/* The stage names the log lines carry, so a reader can grep ares' output for
+ * them and see which of the three startup stages is missing. */
+#define STAGE_LOG_CATALOG "stage: catalog loaded"
+#define STAGE_LOG_SKY "stage: sky precomputed"
+#define STAGE_LOG_FIRST_FRAME "stage: first frame presented"
+
+/* ---------------------------------------------------------------------------
  * Errors: an on-screen line and a stop.
  *
  * A catalog that is missing, truncated or of another format says so on the
@@ -408,6 +426,12 @@ static void draw_stars(void)
 
 int main(void)
 {
+    /* Both debug channels: debug_init_usblog needs a USB cable on a dev cart,
+     * which ares does not emulate, so the emulator channel is the one that
+     * reaches ares' stdout.  debug.h declares debug_init_emulog;
+     * debug_init_isviewer is only its deprecated alias for the same function,
+     * so the current name is called directly. */
+    debug_init_emulog();
     debug_init_usblog();
 
     /* The screen, the RDP and the font come first: catalog_load reports its
@@ -426,7 +450,15 @@ int main(void)
         fail("DragonFS did not mount", "the star catalog cannot be read");
     }
     catalog_load();
+    debugf("%s: records=%d\n", STAGE_LOG_CATALOG, g_star_count);
     sky_precompute();
+    debugf("%s: above_horizon=%d of %d\n", STAGE_LOG_SKY, g_sky_star_count,
+           g_star_count);
+
+    /* Only the first frame is logged: the counts above say what startup found,
+     * and one delta time says whether the frame loop runs at all.  Logging every
+     * frame would bury both in a stream of lines. */
+    int first_frame = 1;
 
     while (1) {
         surface_t *surface = display_get();
@@ -454,6 +486,12 @@ int main(void)
         rdpq_text_printf(NULL, STARS_FONT_ID, 8, 12, "%.1f ms",
                          delta_time * 1000.0f);
         rdpq_detach_show();
+
+        if (first_frame) {
+            first_frame = 0;
+            debugf("%s: delta_ms=%.3f stars=%d\n", STAGE_LOG_FIRST_FRAME,
+                   delta_time * 1000.0f, g_sky_star_count);
+        }
     }
 
     return 0;
