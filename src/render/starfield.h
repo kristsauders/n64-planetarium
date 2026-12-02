@@ -1,0 +1,110 @@
+/* src/render/starfield.h -- the public header of the portable render layer.
+ *
+ * Host-testable C99 that turns packed alt/az stars into screen positions for
+ * the fixed 90 x 67.5 degree gnomonic view over a 320x240 screen, and maps
+ * visual magnitude to point size.  It is plain C99: it includes no libdragon,
+ * OS or other platform header, only "src/sky/sky.h" and <stddef.h>, allocates
+ * nothing, and returns no status code; entry points are declared here so the
+ * .c files only implement.
+ *
+ * Math is single precision (float) everywhere; no double appears in these
+ * types or entry points.
+ *
+ * Caller-valid input ranges (see the named range comments next to each
+ * declaration below): the render layer does not validate its inputs.  Input
+ * outside the documented ranges, or a non-finite angle, is undefined behaviour
+ * rather than an error the layer reports; assert() inside the layer guards
+ * internal invariants only.
+ */
+#ifndef SKYFIELD_STARFIELD_H
+#define SKYFIELD_STARFIELD_H
+
+#include <stddef.h>
+
+#include "src/sky/sky.h"
+
+/* ---------------------------------------------------------------------------
+ * Caller-valid ranges, stated once here and restated next to the declaration
+ * each one binds.  Out-of-range or non-finite caller input is undefined
+ * behaviour.
+ *
+ * RANGE finite angles: every float angle, degree, coordinate, magnitude or
+ *   size passed to or produced by any starfield_ entry point must be finite:
+ *   no NaN, no positive or negative infinity.
+ * RANGE view altitude: struct star_view field altitude_degrees (the look
+ *   direction's altitude) is kept within [0, 90] degrees; starfield_apply_view
+ *   clamps it there, it is not wrapped (STARFIELD_RANGE_ALTITUDE_DEGREES
+ *   bound: 90).
+ * RANGE view azimuth: struct star_view field azimuth_degrees (the look
+ *   direction's azimuth, measured north through east) is kept within [0, 360)
+ *   degrees; starfield_apply_view wraps it through skytime_normalize_deg
+ *   (STARFIELD_RANGE_AZIMUTH_DEGREES bound: 360).
+ * RANGE magnitude: starfield_magnitude_scale maps the packed vmag range onto
+ *   1..3 px and clamps at both packed range endpoints; the returned size is
+ *   within [1, 3] pixels (STARFIELD_SIZE_MIN/MAX bounds: 1 and 3).
+ * ------------------------------------------------------------------------- */
+
+/* One packed star record, mirroring the stars.bin little-endian layout byte
+ * for byte: four consecutive float32 fields, 16 bytes, ordered as in the
+ * header's record_size (16).  bv carries the float32 NaN sentinel for a blank
+ * B-V; it is packed but not consulted by the part 1 projection or magnitude
+ * mapping. */
+struct star_entry {
+    float ra_hours;     /* right ascension, [0, 24) hours */
+    float dec_degrees;  /* declination, [-90, +90] degrees */
+    float vmag;         /* visual magnitude, packed as vmag < 6.5 */
+    float bv;           /* B-V colour index, or the float32 NaN sentinel */
+};
+
+/* The camera look direction at the centre of the gnomonic view.
+ * RANGE view azimuth: azimuth_degrees is within [0, 360), north through east.
+ * RANGE view altitude: altitude_degrees is within [0, 90]. */
+struct star_view {
+    float azimuth_degrees; /* look azimuth, [0, 360) degrees */
+    float altitude_degrees; /* look altitude, [0, 90] degrees */
+};
+
+/* A star after projection onto the 320x240 screen.  x and y are screen pixels
+ * (x within [0, 319], y within [0, 239] when visible); size is the drawn point
+ * size in pixels; visible is 1 when the star is drawable and 0 when it is
+ * culled (> 90 degrees from the look direction, or off-screen).  y is a row
+ * counted from the top of the screen, so the top of the field of view (the high
+ * altitudes) is at small y and the bottom (low altitudes) at large y. */
+struct star_screen {
+    float x;      /* screen column, [0, 319] pixels when visible */
+    float y;      /* screen row from the top, [0, 239] pixels when visible */
+    float size;   /* point size, [1, 3] pixels */
+    int visible;  /* 1 when drawable, 0 when culled or off-screen */
+};
+
+/* ---------------------------------------------------------------------------
+ * Projection and view (src/render/starfield.c).
+ * ------------------------------------------------------------------------- */
+
+/* Gnomonically projects the alt/az place in star through the look direction in
+ * view onto the fixed 90 x 67.5 degree view and the 320x240 screen, writing
+ * the result into out_screen.  A star at the look direction maps to (160, 120);
+ * a star higher above the horizon than the look direction maps to a row above
+ * the centre (y < 120); a star more than 90 degrees from the look direction, or
+ * landing off-screen, is reported with out_screen->visible == 0.  out_screen is
+ * caller-provided; nothing is allocated.
+ * RANGE finite angles: star->altitude_degrees, star->azimuth_degrees and every
+ * field of view must be finite; RANGE view azimuth / RANGE view altitude: view
+ * obeys the struct star_view ranges. */
+void starfield_project(const struct sky_altaz *star,
+                       const struct star_view *view, struct star_screen *out);
+
+/* Maps a visual magnitude to a drawn point size: monotonic (non-increasing as
+ * vmag increases), confined to 1..3 px over the packed magnitude range, and
+ * clamped at both packed range endpoints.
+ * RANGE finite angles / RANGE magnitude: vmag must be finite. */
+float starfield_magnitude_scale(float vmag);
+
+/* Applies a look-direction delta to view in place: adds daz to azimuth_degrees
+ * and wraps the result into [0, 360) with skytime_normalize_deg; adds dalt to
+ * altitude_degrees and clamps the result into [0, 90] (not wrapped).  view is
+ * caller-provided; nothing is allocated.
+ * RANGE finite angles: daz, dalt and the current fields of view must be finite. */
+void starfield_apply_view(float daz, float dalt, struct star_view *view);
+
+#endif /* SKYFIELD_STARFIELD_H */

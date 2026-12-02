@@ -4,7 +4,9 @@ The README is the entry point later tickets (the C port in particular) read, so 
 things it promises are asserted here rather than eyeballed: every `make` target it names
 exists in the Makefile, every target the Makefile has (the `test-c` and `cross` C gates
 included) is named, every module under `src/skymodel/` and every unit under `src/sky/`
-appears in the layout table with the `tests/c/` harnesses, the C API section names entry
+appears in the layout table with the `tests/c/` harnesses, the `## Running the ROM` and
+`## stars.bin format` sections exist and carry the loader paths and the format numbers
+`tools/pack_catalog.py` and `struct star_entry` actually use, the C API section names entry
 points `src/sky/sky.h` actually declares and states the ranges it binds, and every number
 in its Accuracy summary is a number docs/ACCURACY.md records as measured.
 """
@@ -38,17 +40,21 @@ EXPECTED_MAKE_TARGETS = (
     "test",
     "test-c",
     "cross",
+    "rom",
     "clean",
 )
 
 REQUIRED_PATHS = (
     "conftest.py",
     "tools/generate_vectors.py",
+    "tools/pack_catalog.py",
     "tests/",
     "tests/oracle.py",
     "tests/vectors/",
     "tests/c/",
     "src/sky/",
+    "src/render/",
+    "rom/",
     "data/",
     "docs/PLAN.md",
     "docs/ACCURACY.md",
@@ -56,6 +62,8 @@ REQUIRED_PATHS = (
 
 REQUIRED_SECTIONS = (
     "## Commands",
+    "## Running the ROM",
+    "## stars.bin format",
     "## Layout",
     "## C API",
     "## Accuracy",
@@ -123,6 +131,40 @@ REQUIRED_OMISSIONS = (
 
 REQUIRED_SOURCES = ("Meeus", "Standish", "IAU 2006", "Circular 179", "DE421")
 
+RUNNING_SECTION = "## Running the ROM"
+STARS_BIN_SECTION = "## stars.bin format"
+PACK_SOURCE = ROOT / "tools" / "pack_catalog.py"
+STARFIELD_SOURCE = ROOT / "src" / "render" / "starfield.h"
+
+PACK_CONST_RE = re.compile(r"^([A-Z][A-Z_]*) = (.+)$", re.MULTILINE)
+
+# What the running section has to name, so a person can actually take the build to a
+# console or an emulator from the README alone.
+RUNNING_CLAIMS = (
+    "make rom",
+    "rom/rom.z64",
+    "EverDrive 64",
+    "ares",
+    "stars.bin",
+)
+
+# What the format section has to state, per the data model
+# docs/specs/N64P-3-prd.yaml records for stars.bin.
+STARS_BIN_CLAIMS = (
+    "N64P",
+    "16-byte header",
+    "ra_hours",
+    "dec_degrees",
+    "vmag",
+    "bv",
+    "0x7FC00000",
+    "(vmag, hr)",
+    "little-endian",
+    "unused in part 1",
+)
+
+STARS_BIN_FIELDS = ("ra_hours", "dec_degrees", "vmag", "bv")
+
 
 @pytest.fixture(scope="module")
 def readme() -> str:
@@ -189,6 +231,45 @@ def test_readme_maps_the_supporting_directories(readme):
     layout = _section(readme, "## Layout")
     for rel in REQUIRED_PATHS:
         assert rel in layout, f"layout table misses {rel}"
+
+
+def _pack_constants() -> dict[str, str]:
+    return dict(PACK_CONST_RE.findall(PACK_SOURCE.read_text(encoding="utf-8")))
+
+
+def test_readme_documents_running_the_rom(readme):
+    running = _section(readme, RUNNING_SECTION)
+    for phrase in RUNNING_CLAIMS:
+        assert phrase in running, f"running section does not name {phrase!r}"
+    assert "no emulator" in running.lower(), "running section does not say no emulator runs here"
+
+
+def test_readme_documents_the_stars_bin_format(readme):
+    fmt = _section(readme, STARS_BIN_SECTION)
+    for phrase in STARS_BIN_CLAIMS:
+        assert phrase in fmt, f"stars.bin format section does not state {phrase!r}"
+
+
+def test_readme_stars_bin_numbers_are_the_packer_constants(readme):
+    fmt = _section(readme, STARS_BIN_SECTION)
+    constants = _pack_constants()
+    assert constants["MAGIC"].strip("b\"'") in fmt
+    assert f"version, `{constants['FORMAT_VERSION']}`" in fmt
+    assert f"record size, `{constants['RECORD_SIZE']}`" in fmt
+    assert f"{constants['HEADER_SIZE']}-byte header" in fmt
+    assert f"`{constants['DEFAULT_LIMIT_MAG']}`" in fmt
+    assert constants["BV_NAN_BITS"] in fmt
+
+
+def test_readme_stars_bin_fields_are_the_rom_record_fields(readme):
+    fmt = _section(readme, STARS_BIN_SECTION)
+    struct_fields = re.findall(
+        r"struct star_entry \{([^}]*)\}", STARFIELD_SOURCE.read_text(encoding="utf-8"), re.S
+    )
+    assert struct_fields, "src/render/starfield.h declares no struct star_entry"
+    for field in STARS_BIN_FIELDS:
+        assert field in fmt, f"format section names no {field}"
+        assert field in struct_fields[0], f"struct star_entry has no {field} field"
 
 
 def test_readme_maps_every_c_unit_and_harness(readme):
