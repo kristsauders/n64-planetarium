@@ -4,8 +4,11 @@ The README is the entry point later tickets (the C port in particular) read, so 
 things it promises are asserted here rather than eyeballed: every `make` target it names
 exists in the Makefile, every target the Makefile has (the `test-c` and `cross` C gates
 included) is named, every module under `src/skymodel/` and every unit under `src/sky/`
-appears in the layout table with the `tests/c/` harnesses, the `## Running the ROM` and
-`## stars.bin format` sections exist and carry the loader paths and the format numbers
+appears in the layout table with the `tests/c/` harnesses, the `## Running the ROM` section
+documents the console side on both gates — `make rom` for the build and the `### Emulator
+smoke test` gate `make smoke` for the screen, with its prerequisites, its fixed wait and its
+deliberate separation from `make test` — and no longer claims that the ROM is unchecked here,
+the `## stars.bin format` section exists and carries the loader paths and the format numbers
 `tools/pack_catalog.py` and `struct star_entry` actually use, the C API section names entry
 points `src/sky/sky.h` actually declares and states the ranges it binds, and every number
 in its Accuracy summary is a number docs/ACCURACY.md records as measured.
@@ -20,6 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 README_PATH = ROOT / "README.md"
 MAKEFILE_PATH = ROOT / "Makefile"
 ACCURACY_PATH = ROOT / "docs" / "ACCURACY.md"
+PLAN_PATH = ROOT / "docs" / "PLAN.md"
 
 MAKE_TARGET_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*):", re.MULTILINE)
 README_MAKE_REF_RE = re.compile(r"`make ([a-z][a-z0-9-]*)`")
@@ -41,6 +45,7 @@ EXPECTED_MAKE_TARGETS = (
     "test-c",
     "cross",
     "rom",
+    "smoke",
     "clean",
 )
 
@@ -48,10 +53,12 @@ REQUIRED_PATHS = (
     "conftest.py",
     "tools/generate_vectors.py",
     "tools/pack_catalog.py",
+    "tools/check_screenshot.py",
     "tests/",
     "tests/oracle.py",
     "tests/vectors/",
     "tests/c/",
+    "tests/test_screenshot_checker.py",
     "src/sky/",
     "src/render/",
     "rom/",
@@ -139,13 +146,31 @@ STARFIELD_SOURCE = ROOT / "src" / "render" / "starfield.h"
 PACK_CONST_RE = re.compile(r"^([A-Z][A-Z_]*) = (.+)$", re.MULTILINE)
 
 # What the running section has to name, so a person can actually take the build to a
-# console or an emulator from the README alone.
+# console or an emulator from the README alone.  `make smoke` and its capture file are
+# named here too: the screen gate is part of what the running section documents.
 RUNNING_CLAIMS = (
     "make rom",
     "rom/rom.z64",
     "EverDrive 64",
     "ares",
     "stars.bin",
+    "make smoke",
+    "build/smoke.png",
+)
+
+# The `### Emulator smoke test` subsection: the prerequisites the gate shells out to, the
+# named wait, the picture it checks, and the planned-vs-current line the PRD (US-7) asks
+# for so reference-image comparison is not read as an existing gate.
+SMOKE_SUBSECTION = "### Emulator smoke test"
+SMOKE_CLAIMS = (
+    "ares",
+    "Xvfb",
+    "ImageMagick",
+    "xwininfo",
+    "timeout",
+    "SMOKE_WAIT_SECONDS",
+    "build/smoke.png",
+    "Planned, not current",
 )
 
 # What the format section has to state, per the data model
@@ -237,11 +262,64 @@ def _pack_constants() -> dict[str, str]:
     return dict(PACK_CONST_RE.findall(PACK_SOURCE.read_text(encoding="utf-8")))
 
 
+def _test_prerequisites() -> str:
+    """The prerequisite list of the Makefile's `test` target, as written."""
+    makefile = MAKEFILE_PATH.read_text(encoding="utf-8")
+    match = re.search(r"^test:[ \t]*(.*)$", makefile, re.MULTILINE)
+    assert match, "the Makefile declares no test target"
+    return match.group(1)
+
+
 def test_readme_documents_running_the_rom(readme):
+    """The ROM is documented on both sides: it builds, and its screen has an emulator gate."""
     running = _section(readme, RUNNING_SECTION)
     for phrase in RUNNING_CLAIMS:
         assert phrase in running, f"running section does not name {phrase!r}"
-    assert "no emulator" in running.lower(), "running section does not say no emulator runs here"
+    smoke = _subsection(running, SMOKE_SUBSECTION)
+    for phrase in SMOKE_CLAIMS:
+        assert phrase in smoke, f"{SMOKE_SUBSECTION} does not name {phrase!r}"
+    assert "deliberately separate from `make test`" in running
+    assert "not a prerequisite of `test`" in running
+    assert "smoke" not in _test_prerequisites(), "the Makefile made smoke a prerequisite of test"
+
+
+def test_readme_no_longer_claims_that_no_emulator_runs_here(readme):
+    """N64P-3 said the ROM screen was unverified here. N64P-4 made that untrue: the emulator
+    gate `make smoke` boots this ROM in ares on this machine, so the running section states
+    the gate instead of the absence, and the Makefile keeps it out of `test`."""
+    running = _section(readme, RUNNING_SECTION).lower()
+    for stale in ("no emulator", "not yet installed", "expected to fail on a black screen"):
+        assert stale not in running, f"running section still claims {stale!r}"
+    assert "make smoke" in running, "running section names no emulator gate"
+
+
+def _bullet(text: str, prefix: str) -> str:
+    """One `- ` bullet and its indented continuation lines, joined into one string."""
+    lines = text.splitlines()
+    start = next((i for i, line in enumerate(lines) if line.startswith(prefix)), None)
+    assert start is not None, f"no {prefix!r} bullet"
+    block = [lines[start]]
+    for line in lines[start + 1 :]:
+        if not line.strip() or line.startswith(("- ", "# ")):
+            break
+        block.append(line.strip())
+    return " ".join(block)
+
+
+def test_plan_doc_makes_the_emulator_gate_a_done_gate():
+    """docs/PLAN.md is what a later ticket reads for its done-gate: ares is installed and
+    driven by make smoke, every ROM-touching ticket has to pass make smoke, and the
+    reference-image comparison the old Done-means line promised is recorded as planned."""
+    plan = PLAN_PATH.read_text(encoding="utf-8")
+    ares_rows = [line for line in plan.splitlines() if line.startswith("| ares |")]
+    assert ares_rows, "docs/PLAN.md has no ares toolchain row"
+    assert "not yet installed" not in ares_rows[0].lower(), "PLAN.md still calls ares uninstalled"
+    assert "make smoke" in ares_rows[0], "PLAN.md's ares row names no smoke gate"
+    done = _bullet(plan, "- Done means:")
+    assert "make smoke" in done, "Done-means does not require make smoke"
+    assert "matches a reference image" not in done
+    assert "planned" in done.lower(), "Done-means does not mark reference images as planned"
+    assert "make smoke" in _section(plan, "## Host-side gates inherited by every step")
 
 
 def test_readme_documents_the_stars_bin_format(readme):

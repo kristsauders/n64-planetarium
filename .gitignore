@@ -12,6 +12,14 @@ rom/filesystem/
 *.dfs
 *.elf
 
+# build/smoke.png is the 320x240 picture `make smoke` captures from the emulated screen
+# and tools/check_screenshot.py judges: the `build/` line above already covers it, and it
+# is named here too so the smoke gate's output is unmistakably build output.  No *.png
+# rule is added, deliberately: tests/ fixture PNGs -- if any are ever committed as test
+# vectors for the checker -- must stay committable, the way tests/vectors/*.json are, and
+# a blanket *.png pattern would swallow them.
+build/smoke.png
+
 # C toolchain intermediates
 *.o
 *.d

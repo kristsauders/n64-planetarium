@@ -33,6 +33,13 @@ include $(N64_INST)/include/n64.mk
 VPATH := ../src/sky:../src/render
 CFLAGS += -I..
 
+# rom/main.c reports its startup stages with debugf, which debug.h turns into the
+# no-op macro only when NDEBUG is defined.  n64.mk's console flags are
+# -DN64 -O2 -Wall -Werror (n64.mk:84) and no -DNDEBUG, and this file adds no
+# -DNDEBUG either, so those stage lines stay live in the ROM that is built here
+# and reach ares' stdout through debug_init_emulog.  If a build ever adds
+# -DNDEBUG, tests/test_rom_source.py fails rather than letting the log go silent.
+
 src := main.c $(notdir $(wildcard ../src/sky/*.c)) starfield.c
 obj := $(src:%.c=$(BUILD_DIR)/%.o)
 
