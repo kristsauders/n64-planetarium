@@ -1,0 +1,530 @@
+schema_version: 1
+ticket_id: N64P-5
+artifact: prd
+status: approved
+source_interview:
+  content_sha256: 6b8e57278dc4afee946a49fcb00a5fe72d329f492dcde95d982e21bcfe900417
+product:
+  problem_statement: >-
+    The ROM draws a pannable star field but no stick figures, so the sky reads as disconnected dots. Build order step 4
+    part 1 adds constellation lines: a tested Python packer turns the staged d3-celestial GeoJSON stick figures into a
+    compact ROM asset, the ROM projects both segment ends through N64P-9's cached view projection, draws thin dim lines
+    with rdpq, skips segments with any culled or below-horizon endpoint, and lets C-down toggle them. Star colour is out
+    of scope (moved to N64P-10).
+  target_users:
+    - N64 owner running the ROM on real hardware or in ares
+    - Maintainer running make test, make rom and make smoke from a clean checkout
+    - Future tickets (N64P-10 star colour, later sky features) building on the packed asset and render layer
+scope:
+  in_scope:
+    - >-
+      Copy data/constellations/constellations.lines.json and LICENSE from
+      /home/krists-auders/factory/repos/_assets/d3-celestial/ and document source, commit and licence in data/README.md
+    - >-
+      tools/pack_constellations.py producing rom/filesystem/constellations.bin with a documented format, round-trip and
+      drift tests
+    - >-
+      ROM load of constellations.bin, J2000 float32 RA/Dec endpoints precessed like the stars, projected with N64P-9's
+      cached view/basis so lines re-project only when the view moves
+    - >-
+      Drawing thin dim lines with rdpq; segments with an end below the horizon or behind the view are skipped whole,
+      never drawn as garbage
+    - C-down toggles lines off and back on; lines are on in the opening view
+    - Host tests for the packer and segment clipping; make test, make rom and make smoke pass from a clean checkout
+    - >-
+      Restore N64P-9's gate: copy tests/c/n64p9_cost_main.c and tests/test_n64p9_frame_cost.py unchanged from
+      /home/krists-auders/factory/repos/_n64p9-final-test/
+    - docs/HARDWARE.md created with the user's first hardware report verbatim
+    - Measure and report frame time with lines on and off in README.md using N64P-9 tick timing
+  out_of_scope:
+    - Constellation name labels
+    - Star colour (N64P-10)
+    - Any interaction between lines and individual stars (snapping, highlighting, hit tests)
+    - Downloading any data; all constellation data is staged locally
+    - Star field behaviour changes beyond what line drawing requires
+    - >-
+      New controls beyond the C-down toggle; no change to smoke pipeline constants or screenshot checker thresholds
+      without a recorded Decision
+technical_requirements:
+  architecture_constraints:
+    - >-
+      Decision: no new make targets; constellations.bin is staged by the existing rom and smoke recipes alongside
+      pack_catalog.py, and removed by clean.
+    - >-
+      Decision: clipping and segment projection live in src/render/starfield.c/h next to starfield_project_vector, so
+      the host harnesses can link them without libdragon headers.
+    - >-
+      On-console math is single precision (float, sinf, cosf); no double, no malloc/free, no libdragon or OS includes in
+      src/ (tests/test_c_source_rules.py).
+    - >-
+      rdpq has no line primitive: Decision: each segment is one thin quad built from two rdpq_triangle calls
+      (TRIFMT_FILL under rdpq_set_mode_standard with rdpq_mode_combiner(RDPQ_COMBINER_FLAT) and rdpq_set_prim_color),
+      restoring rdpq_set_mode_fill before draw_stars to preserve the frame-loop token order pinned by
+      tests/test_rom_source.py.
+    - >-
+      Lines reuse g_view_stamp/g_view_cache_valid: the segment screen table is rebuilt only when the cached view is
+      stale, never per frame while idle.
+    - >-
+      Decision: frame-loop token order extended to rdpq_attach_clear, rdpq_set_mode_standard + draw_constellations() +
+      rdpq_set_mode_fill, draw_stars(), rdpq_text_printf, rdpq_detach_show; tests/test_rom_source.py's existing
+      assertions (rdpq_attach_clear before rdpq_set_mode_fill before draw_stars() before rdpq_text_printf before
+      rdpq_detach_show) remain green because the new tokens are inserted between rdpq_attach_clear and
+      rdpq_set_mode_fill.
+    - >-
+      Decision: whole-segment skipping only for endpoints that are culled (behind the view) or below the horizon;
+      partial horizon clipping is not implemented. A segment with one or both ends off-screen but in front of the view
+      is still drawn and the RDP scissor clips it at the screen edge, so lines run off the edge instead of vanishing
+      when a star nears it. Guard against fixed-point overflow in rdpq_triangle: draw only if both projected ends lie
+      within a guard band (e.g. -1000..1320 x, -1000..1240 y; name the constant), otherwise skip.
+    - >-
+      Decision: joypad button handling (joypad_get_buttons_pressed) is entirely new code in rom/main.c; existing joypad
+      calls at :765/791/801-802 cover stick panning only. joypad_get_buttons_pressed(JOYPAD_PORT_1) (joypad.h:563)
+      returns joypad_buttons_t whose c_down bitfield (:208) is true only on the frame the button transitions from
+      released to pressed, giving automatic edge detection without manual prev-state tracking.
+  data_model:
+    - >-
+      Input: GeoJSON FeatureCollection of MultiLineString features, coordinates [RA degrees in -180..180, Dec degrees],
+      J2000; consecutive points form segments; features without usable coordinates are skipped.
+    - >-
+      Packed asset constellations.bin: 16-byte header struct '<4sHHII' (magic, format version, record size, record
+      count, reserved flags 0) plus 16-byte records struct '<ffff' = ra1_deg, dec1_deg, ra2_deg, dec2_deg, all IEEE-754
+      binary32 little-endian.
+    - >-
+      Decision: magic is b'N64C' and format version 1, mirroring stars.bin's b'N64P' conventions (header validated on
+      load, deterministic output, --check drift gate).
+    - >-
+      Decision: endpoints stay J2000 degrees on disk; the ROM converts RA degrees to hours (degrees/15.0) and calls
+      sky_precess once per endpoint at startup, exactly like the stars.
+    - >-
+      ROM-side tables: packed segment array plus a per-segment screen pair table parallel to g_star_screen, sized by the
+      header count with a compile-time maximum and a load-time cap check.
+    - 'Decision: no star-catalog lookup for endpoints; the lines are coordinates, so packed endpoints are drawn as given.'
+  api_contracts:
+    - >-
+      python3 tools/pack_constellations.py --out-dir DIR writes DIR/constellations.bin; --check regenerates in memory
+      and fails on drift; exit 2 on malformed input.
+    - >-
+      ROM validates magic, version, record size, count-vs-size consistency, zero count, and an over-cap count with the
+      same fail(msg, detail) style as the stars.bin loader.
+    - >-
+      src/render/starfield.h gains a segment type and clipping/projection entry points declared in the header (host and
+      console both include it).
+    - >-
+      C-down toggle: joypad_buttons_t pressed = joypad_get_buttons_pressed(JOYPAD_PORT_1); if (pressed.c_down), toggle a
+      static lines_on flag; gate draw_constellations() on lines_on. (joypad.h:563 returns joypad_buttons_t with c_down
+      bitfield at :208.)
+  security_constraints:
+    - >-
+      No network access in any target; constellation data is committed in data/constellations/ with its BSD-3-Clause
+      licence.
+  performance_constraints:
+    - >-
+      Frame budget 16.7 ms at 60 fps (TICKS_PER_SECOND/60 = 781250), as in docs/specs/N64P-9-measurements.md; 1562500
+      ticks (30 fps) as the documented fallback.
+    - 'About 700 segments per docs/PLAN.md: the projection stage for lines must stay a dot-product and division pass.'
+    - >-
+      Decision: measured total_ms with lines on and with lines off is reported in README.md, copied from the same stage
+      table format as the N64P-9 measurements.
+    - >-
+      If lines push past the 60 fps budget, the measured best and limiting stage are reported rather than dropping
+      stars.
+  reliability_constraints:
+    - >-
+      Lines on by default in the opening view; C-down toggles off and back on: joypad_get_buttons_pressed returns true
+      only on the transition frame (joypad.h:563), so one press equals one toggle and a held button does not re-toggle.
+    - Never queue a primitive for a segment with a culled or below-horizon endpoint, or one outside the guard band.
+    - >-
+      Toggling lines off reproduces the pre-ticket picture exactly; visible star counts, positions, sizes and greys are
+      unchanged by line drawing.
+    - >-
+      make test, make rom and make smoke pass from a clean checkout; a missing or stale constellations.bin fails
+      rom/Makefile with a named message.
+    - Any smoke screenshot calibration shift caused by the added lines is recorded as a Decision, not absorbed silently.
+  error_handling_rules:
+    - >-
+      Packer: non-finite or out-of-range coordinates (RA outside -180..180, Dec outside -90..90) are refused or skipped
+      (matching pack_catalog's finite checks); a blob with bad magic/version/record-size/length is refused by unpack.
+    - >-
+      ROM: load-time header violations call fail() as the star loader does; a clipped segment is silently skipped and
+      counted in the skip total.
+    - ares logging Vulkan init failed is an environment gap (exit 2), not a ROM fault.
+  tooling_assumptions:
+    - >-
+      python3 3.11 with pytest and ruff; gcc for host C harnesses; N64_INST=/opt/libdragon with n64.mk for make rom;
+      ares/Xvfb/ImageMagick for make smoke.
+    - >-
+      Evidence: root Makefile defines lint, vectors-check, test, test-c, cross, rom, smoke, clean; rom/Makefile includes
+      n64.mk and requires $(N64_MKDFS_ROOT)/stars.bin.
+    - >-
+      Gate files exist at /home/krists-auders/factory/repos/_n64p9-final-test/tests/c/n64p9_cost_main.c and
+      .../tests/test_n64p9_frame_cost.py (verified present).
+    - >-
+      Constellation data exists at /home/krists-auders/factory/repos/_assets/d3-celestial/ with SOURCE.md naming commit
+      7e720a3de062059d4c5400a379146a601d9010e0.
+epics:
+  - id: EPIC-1
+    title: Constellation data staged with provenance
+    objective: >-
+      Ship the stick-figure GeoJSON and its licence inside the repo with documented source, so no target ever downloads
+      data.
+    implementation_steps:
+      - Copy constellations.lines.json and LICENSE from _assets/d3-celestial/ into data/constellations/ unchanged.
+      - >-
+        Extend data/README.md's File/What/Source/Licence table with constellations/constellations.lines.json and
+        constellations/LICENSE rows naming the d3-celestial URL, commit 7e720a3de062059d4c5400a379146a601d9010e0 and
+        BSD-3-Clause.
+      - Do not commit constellations.json (labels are out of scope).
+    user_stories:
+      - id: US-1
+        title: Repository carries the constellation line data and licence
+        acceptance_criteria:
+          - >-
+            data/constellations/constellations.lines.json and data/constellations/LICENSE exist and are byte-identical
+            to the staged copies
+          - data/README.md names the source URL, commit and BSD-3-Clause licence for both files
+          - No target in the Makefile reaches the network
+        implementation_steps:
+          - cp the two files from /home/krists-auders/factory/repos/_assets/d3-celestial/ into data/constellations/
+          - Add the provenance rows to data/README.md in the existing table style
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -c
+                - >-
+                  import
+                  hashlib,pathlib;a=pathlib.Path('/home/krists-auders/factory/repos/_assets/d3-celestial/constellations.lines.json').read_bytes();b=pathlib.Path('data/constellations/constellations.lines.json').read_bytes();assert
+                  hashlib.sha256(a).hexdigest()==hashlib.sha256(b).hexdigest();print('MATCH')
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_layout.py
+  - id: EPIC-2
+    title: Tested constellation packer and documented binary format
+    objective: Convert GeoJSON stick figures into a compact deterministic constellations.bin with a round-trip and drift gate.
+    implementation_steps:
+      - >-
+        Create tools/pack_constellations.py following tools/pack_catalog.py house style: module docstring documenting
+        header and record layout, MAGIC/FORMAT_VERSION/RECORD_SIZE/HEADER_SIZE constants, struct.Struct('<4sHHII') and
+        ('<ffff'), typed read/select/pack/unpack/check/main functions.
+      - >-
+        Read features, flatten each MultiLineString into consecutive point pairs, skip non-finite or out-of-range
+        coordinates and zero-length segments, coerce every value with src/skymodel/precision.f32.
+      - Emit header(magic, version, record_size, count, 0) plus records; byte-identical output for the same input.
+      - >-
+        Wire --out-dir and --check like pack_catalog; add a Makefile prerequisite so rom and smoke stage
+        constellations.bin and clean removes it.
+    user_stories:
+      - id: US-2
+        title: Packer round-trips every segment as float32 RA/Dec
+        acceptance_criteria:
+          - >-
+            unpack_constellations(pack_constellations(select_segments(read_constellation_features(path)))) returns the
+            same float32 endpoints exactly
+          - >-
+            Record count in the header equals len(body)/RECORD_SIZE; a blob with wrong magic, version, record size or
+            trailing bytes is refused
+          - Packing the same GeoJSON twice gives identical bytes; --check fails on drift
+          - >-
+            Counts in tests are derived from the committed file, not hard-coded (89 features in the ticket, 88
+            constellations in SOURCE.md: the file is the source of truth)
+          - python3 tools/pack_constellations.py --check exits 1 if the staged file drifts from the data
+        implementation_steps:
+          - >-
+            Write tests/test_constellation_pack.py modelled on tests/test_catalog_pack.py: round-trip exact at binary32,
+            header/body consistency, determinism, malformed blob refusal, degenerate-feature skipping
+          - Run the packer once to record the segment count in the test as a derived expectation
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_constellation_pack.py
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - tools/pack_constellations.py
+                - --out-dir
+                - rom/filesystem
+  - id: EPIC-3
+    title: ROM projection, clipping and rdpq line drawing
+    objective: Draw both segment ends through the cached view basis, skipping anything below the horizon or behind the view.
+    implementation_steps:
+      - >-
+        rom/main.c: load constellations.bin with header validation mirroring catalog_load, convert RA degrees to hours,
+        sky_precess each endpoint, build unit vectors with the star path at startup.
+      - >-
+        src/render/starfield.c: add segment screen-pair projection reusing starfield_build_basis and
+        starfield_project_vector, marking a segment drawable only when both ends are in front of the view (not culled),
+        above the horizon, and inside the named guard band; ends outside 320x240 are left to the RDP scissor.
+      - >-
+        view_cache_refresh extends the existing g_view_stamp check to re-project the segment table only when the view
+        moved.
+      - >-
+        draw stage queues each drawable segment as a thin quad via rdpq_set_mode_standard +
+        rdpq_mode_combiner(RDPQ_COMBINER_FLAT) + rdpq_set_prim_color, two rdpq_triangle(TRIFMT_FILL) calls per segment,
+        then rdpq_set_mode_fill before draw_stars; lines are drawn before stars so stars overwrite crossings.
+    user_stories:
+      - id: US-3
+        title: Segments behind the view or under the horizon are never drawn
+        acceptance_criteria:
+          - >-
+            A host harness feeds packed endpoints through precession and projection and reports drawn and skipped counts
+            with no culled segment in the drawn set
+          - Cached projection equals the reference projection for both endpoints within 0.05 px
+          - Idle views re-project nothing; a moved view re-projects the segment table
+          - Drawn and skipped counts match a Python reference computed from the committed GeoJSON at the same view
+        implementation_steps:
+          - >-
+            Add tests/c/constellation_clip_main.c modelled on tests/c/pipeline_main.c: validate the packed header,
+            precess endpoints, project the opening view, print clip counts and endpoint coordinates, exit nonzero on any
+            violation
+          - >-
+            Add tests/test_constellation_clip.py modelled on tests/test_catalog_render_pipeline.py: build with gcc
+            -std=c99 -Wall -Wextra -Werror -O2 -I . against src/sky/coords.c time.c observer.c and
+            src/render/starfield.c, parse PASS output, compare drawn/skipped counts with a Python reference
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_constellation_clip.py
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test-c
+      - id: US-4
+        title: Lines render thin and dim on the console
+        acceptance_criteria:
+          - >-
+            tests/test_rom_source.py asserts rom/main.c defines STARS_LINE_R, STARS_LINE_G, STARS_LINE_B with B > G > R
+            (muted blue-grey) and each component in 33..95 (above BLACK_LUMINANCE_MAX 32 in tools/check_screenshot.py,
+            below STARS_GREY_MIN 96 in rom/main.c:105), proving line luma is dimmer than the faintest drawn star
+          - >-
+            tests/test_rom_source.py asserts the line quad half-width constant is 0.5f (1 px total width), proving lines
+            are about 1 px wide
+          - 'make smoke passes: build/smoke.png meets MIN_LIT_PIXELS and MAX_NONBLACK_FRACTION as before'
+        implementation_steps:
+          - >-
+            Decision: line colour RGBA32(56, 68, 96, 255) — Rec.601 luma ≈ 67, below STARS_GREY_MIN 96 (dimmer than
+            faintest star) and above BLACK_LUMINANCE_MAX 32; bright enough to read on a CRT over composite. Named as
+            #define STARS_LINE_R 56, STARS_LINE_G 68, STARS_LINE_B 96 in rom/main.c
+          - >-
+            Use rdpq_set_mode_standard with RDPQ_COMBINER_FLAT and rdpq_set_prim_color(RGBA32(STARS_LINE_R,
+            STARS_LINE_G, STARS_LINE_B, 255)) for the line stage; restore rdpq_set_mode_fill before draw_stars; fall
+            back to axis-aligned rdpq_fill_rectangle staircases if the mode switch breaks text or star drawing, recorded
+            as a Decision
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_rom_source.py
+  - id: EPIC-4
+    title: C-down toggle and frame-time report
+    objective: Let the player switch stick figures on and off and record what they cost.
+    implementation_steps:
+      - >-
+        rom/main.c joypad handling: new code — joypad_buttons_t pressed = joypad_get_buttons_pressed(JOYPAD_PORT_1)
+        after joypad_poll() in the frame loop; if pressed.c_down, flip static lines_on (init 1); gate
+        draw_constellations() on lines_on. joypad_get_buttons_pressed returns true only on the transition frame, giving
+        edge detection without manual prev-state tracking.
+      - >-
+        Measure total_ms and total_ticks with lines on and with lines off at the opening view and during a simulated pan
+        (SIMULATED_PAN_FRAMES=120) using the existing TICKS_READ/TICKS_SINCE/TICKS_TO_MS stages.
+      - >-
+        Report both numbers in README.md next to the N64P-9 stage tables, and keep tests/test_readme.py's target and
+        format assertions green.
+    user_stories:
+      - id: US-5
+        title: C-down toggles constellation lines off and back on
+        acceptance_criteria:
+          - Lines are drawn in the opening view without any input
+          - >-
+            tests/test_rom_source.py asserts joypad_get_buttons_pressed(JOYPAD_PORT_1) and the gated
+            draw_constellations() call appear in the frame loop, and the extended token order ( rdpq_attach_clear,
+            rdpq_set_mode_standard, draw_constellations(), rdpq_set_mode_fill, draw_stars(), rdpq_text_printf,
+            rdpq_detach_show) is enforced
+          - One C-down press removes the lines and the next press restores them; a held C does not flicker
+          - Toggling off keeps stars, timing text and panning working unchanged
+        implementation_steps:
+          - >-
+            Add joypad_buttons_t pressed = joypad_get_buttons_pressed(JOYPAD_PORT_1) after joypad_poll() in the frame
+            loop; if (pressed.c_down) flip the static lines_on flag; gate draw_constellations() on lines_on. No existing
+            button code exists in rom/main.c (only stick at :765/791/801-802), so this is entirely new.
+          - >-
+            Extend tests/test_rom_source.py: assert joypad_get_buttons_pressed and lines_on gating in the frame loop;
+            assert draw_constellations() is between rdpq_set_mode_standard and rdpq_set_mode_fill which is before
+            draw_stars(); existing token-order assertions (rdpq_attach_clear before rdpq_set_mode_fill before
+            draw_stars() before rdpq_text_printf) remain green because new tokens are inserted between rdpq_attach_clear
+            and rdpq_set_mode_fill.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_rom_source.py
+      - id: US-6
+        title: Frame time with lines on is reported against the 60 fps budget
+        acceptance_criteria:
+          - README.md states the measured total with lines on and with lines off in ms and ticks
+          - The on-figure is compared against 16.7 ms at 60 fps and any overrun is stated plainly
+          - The reported figures come from a ROM build and tick-timing run, not from estimates
+        implementation_steps:
+          - >-
+            Run make rom and the timing run (with and without the lines flag) and copy the stage numbers into
+            README.md's measurement section
+          - >-
+            If the budget is exceeded, record the number and the cause in the N64P-5 spec notes rather than silently
+            cutting features
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - rom
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_readme.py
+  - id: EPIC-5
+    title: Restore N64P-9's end-to-end gate and record the hardware report
+    objective: Put the missing N64P-9 acceptance files back, keep them green, and record the first real-hardware observation.
+    implementation_steps:
+      - >-
+        Copy tests/c/n64p9_cost_main.c and tests/test_n64p9_frame_cost.py unchanged from
+        /home/krists-auders/factory/repos/_n64p9-final-test/ into the same paths here; adjust only if they fail, and say
+        why.
+      - >-
+        Confirm the harness links the units test_n64p9_frame_cost.py expects (src/sky/coords.c time.c observer.c plus
+        src/render/starfield.c) with the repo's host flags.
+      - Create docs/HARDWARE.md with the report line verbatim and no interpretation.
+      - Add the N64P-5 row to docs/specs/README.md and keep test_spec_records.py consistent.
+    user_stories:
+      - id: US-7
+        title: N64P-9's cost gate runs in this repo
+        acceptance_criteria:
+          - tests/c/n64p9_cost_main.c and tests/test_n64p9_frame_cost.py exist at those paths and are the copied files
+          - make test runs the gate and it passes
+          - Its README and measurement cross-checks still agree with README.md and docs/specs/N64P-9-measurements.md
+        implementation_steps:
+          - cp both files from the absolute source path into the same relative paths here
+          - Run make test; only if a check fails, fix the narrowest cause and document the deviation
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+      - id: US-8
+        title: First hardware report recorded verbatim
+        acceptance_criteria:
+          - docs/HARDWARE.md exists and contains the sentence given in the ticket unchanged
+          - No interpretation or extra findings are added
+        implementation_steps:
+          - >-
+            Create docs/HARDWARE.md with a Hardware reports heading and the verbatim line: 2026-12-02, N64P-9 preview
+            ROM on an EverDrive 64 on a real N64: boots and runs; the star field draws; bright stars look square; star
+            colour is not noticeable.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -c
+                - >-
+                  import pathlib;s=pathlib.Path('docs/HARDWARE.md').read_text();assert 'bright stars look square' in s
+                  and '2026-12-02' in s;print('OK')
+risks:
+  - >-
+    Decision: source_interview.content_sha256 is left populated from the winning draft; LoopTroop should confirm it
+    matches the interview artifact hash at merge.
+  - >-
+    Data-count ambiguity is left open: the ticket says 89 features including the Serpens split while SOURCE.md says 88
+    constellations. Tests must derive counts from the committed file.
+  - >-
+    Gate files were expected at a relative path that does not exist in this worktree; the operator confirmed the
+    absolute path /home/krists-auders/factory/repos/_n64p9-final-test/ and both files were verified present.
+  - >-
+    Constellation endpoints are coordinates, not BSC5 star references, so some line ends will not coincide with a drawn
+    star; this is expected and must not be 'fixed' by snapping.
+  - >-
+    rdpq_triangle needs standard mode with a flat combiner while the frame loop is pinned to fill mode by
+    tests/test_rom_source.py; the extended token order inserts new tokens between rdpq_attach_clear and
+    rdpq_set_mode_fill so existing assertions stay green, but if the mode switch breaks text or star drawing, fall back
+    to axis-aligned rdpq_fill_rectangle staircases, recorded as a Decision.
+  - >-
+    About 700 segments add two triangles each to the draw queue; if the 16.7 ms budget is exceeded at 60 fps, the
+    measured overrun and limiting stage must be reported rather than hidden.
+  - >-
+    Whole-segment skipping makes lines crossing the horizon disappear abruptly rather than being cut at the horizon;
+    acceptable for this ticket but may need real clipping in a later ticket.
+  - >-
+    Added lines change the emulated screenshot, so tools/check_screenshot.py calibration may need a recorded Decision
+    update.
+  - >-
+    The restored N64P-9 gate asserts README and measurement records; if those records do not yet exist in this worktree
+    the gate fails until the EPIC-4 measurement rows are written — sequence EPIC-5 gate restore after EPIC-4
+    measurements or ensure the N64P-9 records already exist.
+  - >-
+    tests/test_readme.py and tests/test_spec_records.py gate README and docs/specs consistency, so the new asset
+    section, measurement rows and N64P-5 spec row must be added in their existing formats.
+  - >-
+    make smoke depends on a Vulkan-capable ares; a Vulkan init failed run is an environment gap (exit 2) and does not
+    validate the ROM.
+  - >-
+    C-down handling is entirely new joypad code in rom/main.c (no existing button calls at :765/791/801-802 cover only
+    stick); tests/test_rom_source.py must be extended to assert joypad_get_buttons_pressed, the lines_on gate, and the
+    new rdpq mode-switch tokens in the frame loop.
+approval:
+  approved_by: user
+  approved_at: '2026-12-03T01:14:22.510Z'

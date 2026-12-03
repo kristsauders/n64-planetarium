@@ -177,4 +177,75 @@ void starfield_project_vector(const struct star_unit_vector *vec,
                               const struct star_basis *basis,
                               struct star_screen *out);
 
+/* ---------------------------------------------------------------------------
+ * Segment (stick-figure line) projection and clipping (src/render/starfield.c).
+ *
+ * A constellation segment is a pair of site-frame directions -- the same struct
+ * star_unit_vector a star's vector is held in, so a startup table of precessed
+ * endpoint vectors and one struct star_basis per look direction projects the
+ * lines with the same dot-product and division pass the stars use (PRD N64P-5
+ * "the projection stage for lines must stay a dot-product and division pass").
+ *
+ * Whole-segment rule (PRD N64P-5 "Whole-segment skipping"): a segment is
+ * drawable only when BOTH endpoints are in front of the look direction (not
+ * culled by the 90 degree asymptote), above the horizon, and inside the guard
+ * band below.  An endpoint that is culled, below the horizon or outside the
+ * guard band makes the whole segment not drawable; nothing is partially
+ * clipped, and a not-drawable segment is reported with all four coordinates at
+ * 0 so no caller can hand a garbage coordinate to the rasteriser.
+ *
+ * An endpoint that is in front of the view and above the horizon but lands
+ * outside the 320x240 screen stays drawable: the RDP scissor clips the line at
+ * the screen edge, so a stick figure runs off the edge instead of vanishing
+ * when one of its stars nears it.
+ * ------------------------------------------------------------------------- */
+
+/* The guard band the projected endpoints of a drawable segment must lie in.
+ * It is the drawn screen rectangle grown by 1000 px on every side: a segment
+ * is queued as fixed-point triangles, and a tangent-plane coordinate near the
+ * 90 degree asymptote is far past what the rasteriser's fixed-point screen
+ * coordinates can hold, so an endpoint outside this band is skipped rather
+ * than drawn.  float32 literals, as every other bound here. */
+#define STARFIELD_GUARD_BAND_MIN_X (-1000.0f)
+#define STARFIELD_GUARD_BAND_MAX_X 1320.0f
+#define STARFIELD_GUARD_BAND_MIN_Y (-1000.0f)
+#define STARFIELD_GUARD_BAND_MAX_Y 1240.0f
+
+/* A constellation segment after both endpoints are projected through the view
+ * basis.  start_ and end_ are screen pixels in the same sense as struct
+ * star_screen: x is a column, y is a row counted from the top of the screen,
+ * and neither is confined to the 320x240 rectangle -- an endpoint past the
+ * screen edge is kept at its projected position so the scissor can clip the
+ * line.  drawable is 1 when the whole segment may be queued for the rasteriser
+ * and 0 when it is skipped, in which case all four coordinates are 0. */
+struct star_segment_screen {
+    float start_x; /* screen column of the first endpoint */
+    float start_y; /* screen row of the first endpoint */
+    float end_x;   /* screen column of the second endpoint */
+    float end_y;   /* screen row of the second endpoint */
+    int drawable;  /* 1 when both endpoints pass the whole-segment rule */
+};
+
+/* Projects both precomputed endpoint directions through a basis built from the
+ * same look direction -- the two endpoints land bit for bit where
+ * starfield_project_vector puts them -- and sets out->drawable to 1 only when
+ * both endpoints are in front of the view, above the horizon (the site-frame up
+ * component of the endpoint vector is positive) and inside the guard band.
+ * Otherwise out->drawable is 0 and all four coordinates are 0.  out is
+ * caller-provided and nothing is allocated.
+ * RANGE finite angles: every field of start, of end, of basis and of out must
+ * be finite, and basis must be a basis starfield_build_basis produced. */
+void starfield_project_segment_vector(const struct star_unit_vector *start,
+                                      const struct star_unit_vector *end,
+                                      const struct star_basis *basis,
+                                      struct star_segment_screen *out);
+
+/* 1 when every endpoint coordinate of segment lies within the guard band
+ * [STARFIELD_GUARD_BAND_MIN_X, STARFIELD_GUARD_BAND_MAX_X] x
+ * [STARFIELD_GUARD_BAND_MIN_Y, STARFIELD_GUARD_BAND_MAX_Y], 0 otherwise.  A
+ * non-finite coordinate is not in the band.  The draw stage consults this on
+ * the coordinates it is about to convert to fixed point.
+ * RANGE finite angles: every float field of segment must be finite. */
+int starfield_segment_in_guard_band(const struct star_segment_screen *segment);
+
 #endif /* SKYFIELD_STARFIELD_H */

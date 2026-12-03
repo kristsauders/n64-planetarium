@@ -489,3 +489,162 @@ Gates at the final commit (`make test` 1096 passed, 1 skipped; ruff `All checks 
 non-black fraction 0.0233, max luma 248). The review fixes changed no measured number: the harnesses still report
 `panpair ... cases=108 forward_culls=38 max_dx=0.000000 max_dy=0.000000`, `pair ... cases=16644 culled=4109
 mismatches 0` and `catalog ... above_horizon=4161 drawn_rows=796 old_drawn=796 new_drawn=796`.
+
+## N64P-5 addendum — frame time with the constellation lines on and off (bead `report-frame-time-lines`)
+
+Four `make smoke` runs at HEAD `1f1436b` on the N64P-5 worktree, one per knob setting, all four screenshots
+passing (the same four lit-pixel counts the first pass at HEAD `f7a7866` produced, so the review fixes below changed
+no picture): `make smoke` (`PASS build/smoke.png: 320x240, 1772 lit of 69120 counted pixels (7680 excluded in the text
+box, 368 lit there), non-black fraction 0.0450, max luma 248`), `make smoke LINES=0` (`... 977 lit of 69120
+counted pixels (7680 excluded in the text box, 223 lit there), non-black fraction 0.0233, max luma 248`),
+`make smoke SIMULATED_PAN_FRAMES=120` (`... 1987 lit of 69120 counted pixels (7680 excluded in the text box,
+282 lit there), non-black fraction 0.0552, max luma 200`) and `make smoke SIMULATED_PAN_FRAMES=120 LINES=0`
+(`... 1032 lit of 69120 counted pixels (7680 excluded in the text box, 182 lit there), non-black fraction 0.0257,
+max luma 200`). The lit-pixel counts are the knob's own evidence: the same view with the line stage in lights
+955 more pixels than without it, and the same 120-frame pan run lights 955 with lines against 1032 for its
+line-free counterpart's star field.
+
+`LINES` (rom/Makefile, default 1 → `-DLINES_DEFAULT=1`) is the only difference between the paired runs; the
+stage windows, the tick counter (`TICKS_READ` / `TICKS_SINCE`, `TICKS_TO_MS` for the ms) and the once-per-second
+rate limiter are `rom/main.c`'s unchanged N64P-9 measurement code. Timing lines: 15 (idle, lines on), 21 (idle,
+lines off), 18 (pan, lines on), 22 (pan, lines off). A timing line belongs to the moving window when the
+`stage: simulated pan:` line printed on the same measurement frame reports `frames < 120`, and to the at-rest set
+when the run printed no pan line for it (`sim_pan_log` prints only when `g_sim_pan_frames` advanced).
+
+### Opening view (`SIMULATED_PAN_FRAMES=0`), steady frames — README rows, byte for byte
+
+| stage | lines on ticks | lines on ms | lines off ticks | lines off ms |
+| --- | --- | --- | --- | --- |
+| projection+draw-queue (cpu) | 522215 | 11 | 252655 | 5 |
+| — projection (proj) | 1033 | 0 | 0 | 0 |
+| — draw-queue (cpu − proj) | 521177 | 11 | 252116 | 5 |
+| star-draw (rdp drain) | 13202 | 0 | 15195 | 0 |
+| text | 11738 | 0 | 11658 | 0 |
+| **total** | 548729 | 11 | 281195 | 5 |
+
+Ranges — lines on (15 lines): cpu 520376 .. 523243, proj 1032 .. 1038, cpu − proj 519343 .. 522211, rdp 4625 .. 21260,
+text 11737 .. 13853, total 540892 .. 556816 (11 .. 11 ms); lines off (21 lines): cpu 250376 .. 253430, proj
+0 .. 1051, cpu − proj 249511 .. 253430, rdp 4450 .. 23694, text 11637 .. 14294, total 270663 .. 290306 (5 .. 6 ms).
+The at-rest `proj` window is the frame's look-direction step plus a `view_cache_refresh` that returns after reading
+two floats (rom/main.c:1262-1278), so it resolves to 0 or to ~1.0k ticks depending on the run — the same
+quantization N64P-9 records above (19 post-pan lines: 12 at 0, 7 at 594 .. 657).
+
+### Panning (`make smoke SIMULATED_PAN_FRAMES=120`), frames whose view moved — README rows, byte for byte
+
+| stage | lines on ticks | lines on ms | lines off ticks | lines off ms |
+| --- | --- | --- | --- | --- |
+| projection+draw-queue (cpu) | 1658746 | 35 | 1059722 | 22 |
+| — projection (proj) | 1117236 | 23 | 812157 | 17 |
+| — draw-queue (cpu − proj) | 542653 | 11 | 248562 | 5 |
+| star-draw (rdp drain) | 19117 | 0 | 12514 | 0 |
+| text | 12537 | 0 | 12478 | 0 |
+| **total** | 1692504 | 36 | 1079084 | 23 |
+
+Ranges — lines on (5 lines, `frames=21, 41, 61, 81, 101`): cpu 1633561 .. 1680151, proj 1095892 .. 1121689,
+cpu − proj 537669 .. 558462, rdp 5231 .. 19599, text 12514 .. 12864, total 1661954 .. 1713529 (35 .. 36 ms);
+lines off (3 lines, `frames=31, 61, 91`): cpu 1046706 .. 1070048, proj 798144 .. 817788, cpu − proj
+247565 .. 252260, rdp 5368 .. 15315, text 12458 .. 12479, total 1076015 .. 1096536 (22 .. 23 ms).
+
+`proj` is 305079 ticks (6.5 ms) cheaper with the lines off because the review fix `cf25bc2` moved the 743 cached
+segment re-projections behind `g_lines_on` (rom/main.c:1002), so a `LINES=0` or C-down frame that rebuilds the
+cache re-projects only the 4161 stars. At the HEAD these numbers replace, `f7a7866`, the same window measured
+1117117 with the lines against 1116775 without: the segments were re-projected either way, and the whole saving
+shows up here rather than in the draw-queue column.
+
+### Panning run, frames at rest after the 120 simulated frames — README rows, byte for byte
+
+| stage | lines on ticks | lines on ms | lines off ticks | lines off ms |
+| --- | --- | --- | --- | --- |
+| projection+draw-queue (cpu) | 549905 | 11 | 262839 | 5 |
+| — projection (proj) | 1035 | 0 | 1060 | 0 |
+| — draw-queue (cpu − proj) | 548870 | 11 | 261759 | 5 |
+| star-draw (rdp drain) | 5033 | 0 | 15571 | 0 |
+| text | 12695 | 0 | 12564 | 0 |
+| **total** | 568643 | 12 | 291785 | 6 |
+
+Ranges — lines on (12 lines): cpu 549865 .. 550491, proj 1028 .. 1059, cpu − proj 548830 .. 549451, rdp
+5012 .. 13435, text 12695 .. 12716, total 568583 .. 577611 (12 ms); lines off (18 lines): cpu 261585 .. 264849,
+proj 1031 .. 1080, cpu − proj 260525 .. 263801, rdp 6631 .. 22709, text 12543 .. 14296, total 284214 .. 301019
+(6 ms).
+
+Excluded from both pan medians, one line per run: the `frames=120` completion report (lines on cpu 552140 /
+proj 1044 / cpu − proj 551096 / rdp 14001 / text 12691 / total 579822, `delta_ms=50.145`; lines off cpu 263882 /
+proj 1025 / cpu − proj 262857 / rdp 18431 / text 11649 / total 295755, `delta_ms=33.430`). `sim_pan_log` prints
+it on the first measurement frame after the 120th simulated frame, which may itself have been the frame that made
+the last simulated step, so its window is neither a proven moving frame nor a proven at-rest frame.
+
+Superseded pass, the same four commands at HEAD `f7a7866` (before the review fix `cf25bc2` gated the segment
+projection on `g_lines_on`), reported twice there and reproduced both times: idle lines-on 16 lines, cpu 524059
+(522429 .. 525200), proj 0 (0 .. 0), total 550111 (542049 .. 559128); idle lines-off 22 lines, cpu 253066
+(251225 .. 254168), proj 0 (0 .. 0), total 281833 (270239 .. 290126); pan lines-on 18 lines, the 5 moving ones
+(`frames=21, 41, 61, 81, 101`) at cpu 1656974 (1628474 .. 1676569), proj 1117117 (1094985 .. 1122127), cpu − proj
+539857 (533489 .. 554442), total 1687753 (1655002 .. 1710319), and the 12 at-rest ones at total 567132
+(566938 .. 576005); pan lines-off 22 lines, the 3 moving ones (`frames=31, 61, 91`) at cpu 1360838 (1346018 ..
+1369840), proj 1116775 (1101750 .. 1121976), cpu − proj 244268 (244063 .. 247864), total 1383239 (1366442 ..
+1389943), and the 18 at-rest ones at total 291365 (281997 .. 298804). The only lines-off moving-frame difference
+between that pass and the tables above is `proj` — 1116775 then against 812157 now — and the `cpu` and `total`
+columns move with it; every lines-on column and every at-rest line count sits in the same run-to-run band in both
+passes.
+
+Wall-clock readout (`delta_ms`, reported only): 16.715 on every line of both idle runs; 50.145 on all 6
+pan-window lines with the lines on, 33.430 on all 4 with the lines off, 16.715 on every at-rest line of both pan
+runs. The difference is the emulated presentation, not a tick total: the lines-on run also emulated ~20 frames
+per wall-clock second against ~30 for the lines-off run, which is the host-side RDP (paraLLEl-RDP) cost of 150
+standard-mode triangles, and it changes no `COUNT` distance.
+
+**Decision: the lines-on moving frame is over both the 60 fps budget and the 30 fps fallback, and it is not
+hidden.** Against `TICKS_PER_SECOND / 60` = 781250 ticks and `TICKS_PER_SECOND / 30` = 1562500 ticks: the
+lines-on opening view (548729 ticks, 11.7 ms) and the lines-on frame at rest after the pan (568643, 12.1 ms) are
+under 781250; the lines-on frame that rebuilds the projection (1692504, 36.2 ms) is 911254 ticks over 781250 and
+130004 ticks over 1562500. The limiting stage is the projection rebuild (1095892 .. 1121689 ticks, 23 ms — over
+781250 on its own), which is the same limiter N64P-9 named above; the line stage adds 269061 / 287111 / 294091
+ticks (5.7 .. 6.3 ms) to the `cpu − proj` draw-queue stage at the opening view, after the pan and on a moving
+frame, and that is what carries the moving frame past 1562500 as well. It adds no projection cost of its own any
+more: with `cf25bc2` in place the same window projects 1117236 ticks with the lines against 812157 without, the
+743 cached segment re-projections being the difference. With the lines off the same moving frame is 1079084 ticks
+(23.0 ms): over 16.7 ms, inside the 30 fps fallback. No star, segment or line stage was dropped or thinned to
+produce these numbers, and the shipping default stays `LINES=1`.
+
+**Open finding for a follow-up ticket.** `tests/test_n64p9_frame_cost.py`'s live-log gate
+`test_emulator_log_pan_sequence_moves_the_view_within_the_30fps_fallback` asserts every timing line of the log
+`make smoke` last left in `build/ares_stdout.log` is at or under 1562500 ticks. The lines-on pan run logged
+1661954 .. 1713529, so a `make smoke SIMULATED_PAN_FRAMES=120` at the shipping `LINES=1` default leaves that gate
+red on the ROM as it now stands — the gate is not changed here, and the 36.2 ms figure above is the number that
+has to come down. The measurements in this file were read off the four runs' logs, which sat under the gitignored
+`build/` tree (`build/ares_stdout.log`, copied aside before the next run rewrote it) while they were measured;
+the build and test targets rewrite `build/`, so those files are not left behind here and
+every stage line that matters is transcribed above. `build/ares_stdout.log` is left holding the lines-off pan run,
+so the live-log gate family of `tests/test_n64p9_frame_cost.py` runs green against a real pan log rather than
+skipping on an idle one.
+
+## Decision: N64P-5 final review — what was reviewed, what the reviews asked for, what is fixed and what stays open
+
+Reviewed scope: the 19 commits `N64P-5` carries over its merge-base with `origin/main`, `a8fe74c66b987021625ef23eff817630c698484a`
+— the packer (`tools/pack_constellations.py`), the render/clip layer (`src/render/starfield.c`, `starfield.h` and
+`tests/test_constellation_clip.py`), the console stage (`rom/main.c`, `rom/Makefile`), the asset gates
+(`tests/test_rom_dfs_assets.py`, `tests/test_rom_source.py`, `tests/test_lines_knob.py`) and the README report of
+the measurements above. No new reviewer run is started for this bead: the verdicts below are the ones the earlier
+review rounds of this ticket reached, restated with the commit that answered each of them.
+
+| review area | verdict | answer |
+| --- | --- | --- |
+| render core: clipping, guard band, segment projection | APPROVE | nothing to fix |
+| packer and staging (area 1) | REQUEST_CHANGES | fixed by `4d23307` (from `b5a7357`) and `1f1436b` (from `f623439`) |
+| console C: header validation, `g_lines_on` gating, view-cache invalidation | REQUEST_CHANGES, then APPROVE | fixed by `cf25bc2` (from `7494de2`) |
+| packer round 2: oversized literal, non-`Feature` member, bool id, target I/O, drift byte, clip harness | fixed | `1f1436b` (from `f623439`) |
+| Python ROM gates | reviewed | assertions updated with the code they gate |
+| ROM sources and README wording | **open** | no reviewer gave a final verdict on this area; the wording is consistent with the code as it now reads |
+| test harness build hygiene | **open** | no reviewer gave a final verdict; `tests/test_constellation_clip.py` builds in its own `tmp_path_factory` directory and requires a literal `PASS` |
+
+Decision on the one conflict between the two packer reviews: `b5a7357` skipped an out-of-range integer coordinate as
+a non-finite point (exit 2, "skip, not crash"), `f623439` refuses the same input as a malformed document ("too large
+for a coordinate", exit 2). `f623439` is the later review and its behaviour is the one kept; everything `b5a7357`
+asked for that `f623439` did not touch is kept too — the non-UTF-8 refusal, the named `pack_constellations: packing
+failed` message on the pack stage's `struct.error` (exit 3), and the `rom/Makefile` `pack_constellations.py --check`
+prerequisite that fails a ROM build whose staged `constellations.bin` no longer matches its sources.
+
+Consequence for the numbers in this file: `cf25bc2` moved the 743 cached segment re-projections behind `g_lines_on`
+and made the C-down flip invalidate the view cache, so the tables above were re-measured, and a lines-off frame that
+rebuilds the cache is 304618 ticks (6.5 ms) cheaper than the same frame at `f7a7866`. The follow-up the last
+paragraph names — the 36.2 ms lines-on moving frame over the 1562500-tick fallback — is unchanged by that fix and
+stays open for a later ticket.

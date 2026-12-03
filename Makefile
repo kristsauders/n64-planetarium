@@ -14,9 +14,10 @@
 #                      into build/mips_stub.c with the VR4300 cross compiler, link
 #                      the stub ELF with -lm and --no-undefined and fail on any
 #                      symbol nm -u still reports
-#   make rom           stage the packed star catalog into rom/filesystem/stars.bin
-#                      with tools/pack_catalog.py, then build the console ROM by
-#                      delegating to rom/Makefile with $(MAKE) -C rom
+#   make rom           stage the packed star catalog and the packed constellation lines
+#                      into rom/filesystem/stars.bin and rom/filesystem/constellations.bin
+#                      with tools/pack_catalog.py and tools/pack_constellations.py, then
+#                      build the console ROM by delegating to rom/Makefile with $(MAKE) -C rom
 #   make clean         delete caches and build output; never touches tests/vectors/
 #
 # No target reaches the network: nothing here runs pip install, a skyfield data
@@ -43,7 +44,8 @@
 # repository that includes n64.mk: the ROM link inputs and the console compile
 # flags stay inside that sub-make, so nothing in this file links against them.
 # `make rom` is the delegation target that reaches it -- it stages the packed
-# catalog the DragonFS image packs and then hands the build over.
+# catalog and the packed constellations the DragonFS image packs and then hands the
+# build over.
 #
 # `make cross` is the only host gate that touches the MIPS toolchain, and nothing
 # in `make test` depends on it: the host gates stay runnable on a machine with no
@@ -426,17 +428,18 @@ cross:
 	fi; \
 	echo "cross: $(CROSS_NM) -u $(CROSS_ELF) reports no undefined symbol."
 
-# The console build: stage the packed catalog into rom/filesystem/ first -- that
-# directory is rom/Makefile's N64_MKDFS_ROOT, so mkdfs packs stars.bin into the
-# DragonFS image rom/main.c opens -- and then hand the ROM build to rom/Makefile,
-# the only Makefile here that includes n64.mk.  The packer runs from this file
-# because the catalog is an input of the console build, never something rom/ can
-# produce: rom/Makefile stops with a message if stars.bin is not staged.
+# The console build: stage the packed catalog and the packed constellation lines into
+# rom/filesystem/ first -- that directory is rom/Makefile's N64_MKDFS_ROOT, so mkdfs
+# packs stars.bin and constellations.bin into the DragonFS image rom/main.c opens --
+# and then hand the ROM build to rom/Makefile, the only Makefile here that includes
+# n64.mk.  The packers run from this file because the catalog and the stick figures
+# are inputs of the console build, never something rom/ can produce: rom/Makefile
+# stops with a message if stars.bin or constellations.bin is not staged.
 #
 # The staging recipe is the dependency: `set -e` makes a packer failure stop the
 # target before the sub-make runs, so rom/ is never built against a missing or
-# stale catalog.  --out-dir names the directory the same way make vectors names
-# the vector directory for tools/generate_vectors.py.
+# stale catalog or constellation binary.  --out-dir names the directory the same way
+# make vectors names the vector directory for tools/generate_vectors.py.
 #
 # `rom` is not a prerequisite of `test` and no recipe here repeats a ROM link
 # input: -ldragon, -ldragonsys and -Tn64.ld belong to n64.mk inside rom/, and the
@@ -448,20 +451,23 @@ cross:
 # rom/build/rom.dfs), and the finished ROM where the sub-Makefile that asked for
 # it lives (rom/rom.z64) -- n64.mk's %.z64 rule builds it as
 # $(BUILD_DIR)/rom.z64.tmp and moves it out of $(BUILD_DIR).  The ROM outputs are
-# gitignored, `make clean` removes rom/build/, rom/filesystem/stars.bin and every
-# *.z64 the find below names, and the next `make rom` regenerates stars.bin from
-# data/bsc5.dat.gz byte for byte.
+# gitignored, `make clean` removes rom/build/, rom/filesystem/stars.bin,
+# rom/filesystem/constellations.bin and every *.z64 the find below names, and the
+# next `make rom` regenerates stars.bin from data/bsc5.dat.gz and
+# constellations.bin from data/constellations/constellations.lines.json byte for byte.
 rom:
 	@set -e; \
 	mkdir -p rom/filesystem; \
 	echo "rom: $(PYTHON) tools/pack_catalog.py --out-dir rom/filesystem"; \
 	$(PYTHON) tools/pack_catalog.py --out-dir rom/filesystem; \
+	echo "rom: $(PYTHON) tools/pack_constellations.py --out-dir rom/filesystem"; \
+	$(PYTHON) tools/pack_constellations.py --out-dir rom/filesystem; \
 	echo "rom: $(MAKE) -C rom"; \
 	$(MAKE) -C rom
 
 # The emulator smoke gate.  It reaches the console build exactly the way `rom` does
-# -- stage the packed catalog, then $(MAKE) -C rom -- and adds the capture pipeline
-# on top.  It is not a prerequisite of `test` and names no ROM link input; the only
+# -- stage the packed catalog and the packed constellations, then $(MAKE) -C rom --
+# and adds the capture pipeline on top.  It is not a prerequisite of `test` and names no ROM link input; the only
 # thing it adds beyond `rom` is ares under Xvfb and the ImageMagick/xwininfo capture.
 #
 # The whole pipeline runs in one shell so a single trap can kill ares and Xvfb on
@@ -493,9 +499,10 @@ smoke:
 	trap 'cleanup; exit 130' INT; \
 	trap 'cleanup; exit 143' TERM; \
 	start=$$(date +%s); \
-	echo "smoke: staging the catalog and building the ROM the way rom: does"; \
+	echo "smoke: staging the catalog and the constellations and building the ROM the way rom: does"; \
 	mkdir -p rom/filesystem; \
 	$(PYTHON) tools/pack_catalog.py --out-dir rom/filesystem; \
+	$(PYTHON) tools/pack_constellations.py --out-dir rom/filesystem; \
 	$(MAKE) -C rom; \
 	echo "smoke: Xvfb $(SMOKE_DISPLAY) -screen 0 1280x960x24"; \
 	Xvfb $(SMOKE_DISPLAY) -screen 0 1280x960x24 > $(SMOKE_XVFB_LOG) 2>&1 & \
@@ -543,6 +550,7 @@ clean:
 	rm -rf build .pytest_cache .ruff_cache
 	rm -rf rom/build
 	rm -f rom/filesystem/stars.bin
+	rm -f rom/filesystem/constellations.bin
 	find . -type d -name '__pycache__' -prune -exec rm -rf '{}' +
 	find . -type f -name '*.pyc' -delete
 	find . -type f \( -name '*.o' -o -name '*.d' -o -name '*.z64' -o -name '*.v64' \
