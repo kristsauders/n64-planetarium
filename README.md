@@ -70,7 +70,7 @@ becomes available; the other gates do not change.
 
 | command | what it actually runs |
 | --- | --- |
-| `make rom` | `python3 tools/pack_catalog.py --out-dir rom/filesystem` — stage the packed star catalog into the directory `rom/Makefile` names as its DragonFS root — then `make -C rom`, which compiles `rom/main.c` plus the `src/sky/` and `src/render/` units with the libdragon flags, links `rom/build/rom.elf`, packs `rom/build/rom.dfs` from `rom/filesystem/` with `mkdfs`, and assembles `rom/rom.z64` with `n64tool` |
+| `make rom` | `python3 tools/pack_catalog.py --out-dir rom/filesystem` and `python3 tools/pack_constellations.py --out-dir rom/filesystem` — stage the packed star catalog and the packed constellation lines into the directory `rom/Makefile` names as its DragonFS root — then `make -C rom`, which compiles `rom/main.c` plus the `src/sky/` and `src/render/` units with the libdragon flags, links `rom/build/rom.elf`, packs `rom/build/rom.dfs` from `rom/filesystem/` with `mkdfs`, and assembles `rom/rom.z64` with `n64tool` |
 | `make smoke` | `make rom`'s staging and build, then boot `rom/rom.z64` with `ares --setting Audio/Driver=None` under `Xvfb` (display `:99`, audio off) so `rom/main.c` logs its stages to `build/ares_stdout.log`; wait the fixed `SMOKE_WAIT_SECONDS` (`20`) for a presented frame, capture it with ImageMagick's `import`, derive the render-surface rectangle at runtime from `xwininfo` (the largest unnamed child, so the menu/status chrome is excluded), point-scale it to `build/smoke.png` at `320x240`, and run `python3 tools/check_screenshot.py --image build/smoke.png`. `ares` and `Xvfb` are trapped and reaped on every exit path. Needs `ares`, `Xvfb`, ImageMagick and `xwininfo` on `PATH`; a missing one is named and the gate stops before anything starts. `$(SMOKE_RDP_GUARD)` then reads `build/ares_stdout.log`: if ares reported no RDP renderer (`No RDP rendering support`, `Vulkan init failed`, `Failed to create Vulkan instance`, `Found no Vulkan GPU`), the gate names the Vulkan driver ares needs and exits 2 instead of capturing a picture no emulator drew |
 
 `make smoke` is the emulator smoke gate: it is the only target that boots the ROM in an
@@ -110,10 +110,16 @@ evidence behind them is in [docs/specs/N64P-9-measurements.md](docs/specs/N64P-9
 in the repository that includes `n64.mk`. That is where the console compile flags and the
 ROM link inputs (`-ldragon`, `-ldragonsys`, `-Tn64.ld`) apply; none of them appears in a
 host recipe in the root `Makefile`, so `make test` still passes on a machine with no MIPS
-toolchain: `rom` is not a prerequisite of `test`. The catalog is staged by the root target
-and never produced by `rom/`, which stops with a message naming `rom/filesystem/stars.bin`
-if it is missing. `make clean` removes `rom/build/` and `rom/filesystem/stars.bin`, and no
-ROM output is committed.
+toolchain: `rom` is not a prerequisite of `test`. The catalog and the constellation lines
+are staged by the root target and never produced by `rom/`, which stops with a message
+naming `rom/filesystem/stars.bin` or `rom/filesystem/constellations.bin` if one is missing.
+Before `mkdfs` packs the image, `rom/Makefile` also runs
+`python3 ../tools/pack_constellations.py --check --out-dir filesystem` from its own
+directory, so a staged `constellations.bin` that is present but no longer matches the
+committed GeoJSON fails the build with the packer's `DRIFT` line instead of being packed
+into the ROM.
+`make clean` removes `rom/build/`, `rom/filesystem/stars.bin` and
+`rom/filesystem/constellations.bin`, and no ROM output is committed.
 
 `make test` and `make rom` together are the completion commands of this repository: the
 first is the host gate every change must pass, the second is the ROM build the console
@@ -202,6 +208,21 @@ host here rather than in the emulator, which checks the same pipeline through `m
 and it runs under `make test`, or on its own with
 `python3 -m pytest -q tests/test_catalog_render_pipeline.py`.
 
+The segment counterpart of that gate is `tests/test_constellation_clip.py`, which compiles
+`tests/c/constellation_clip_main.c` with the same units and runs the packed stick figures
+through the clip: it loads the `constellations.bin` that `tools/pack_constellations.py`
+writes, precesses both endpoints of every segment to the same fixed night at Beacon, drops
+every segment with an endpoint at or below the horizon, builds one opening view basis
+(azimuth 180, altitude 30) and projects what is left with the cached segment path of
+`src/render/starfield.c` — `starfield_project_segment_vector` under the whole-segment rule,
+with a segment skipped when either endpoint is culled on the 90 degree asymptote or lands
+outside the guard band.  Its drawn, below-horizon, culled and out-of-band counts and its
+per-segment endpoint coordinates are compared with a reference recomputed here from the
+committed GeoJSON — `skymodel` precession and horizon conversion plus the double-precision
+gnomonic oracle — within 0.05 px, so the clip is checked against the data rather than
+against counts written down once, and it runs on its own with
+`python3 -m pytest -q tests/test_constellation_clip.py`.
+
 ### Vectors
 
 `tools/generate_vectors.py` is the only thing that writes `tests/vectors/`, so both
@@ -239,7 +260,8 @@ ares under `Xvfb` and hands the captured frame to `tools/check_screenshot.py`. T
 deliberately separate from `make test`: `smoke` is not a prerequisite of `test`, so the host
 gates stay runnable where an emulator cannot run while the screen is still checked where one
 can. It passes on the current ROM. No gate asserts how fast it runs; the frame-time tables in
-`### Frame time before and after (N64P-9)` are reported measurements, not a gate.
+`### Frame time before and after (N64P-9)` and `### Frame time with the lines on and off (N64P-5)` are reported
+measurements, not a gate.
 
 `rom/Makefile` also takes a build-time measurement input, `SIMULATED_PAN_FRAMES` (its own
 default `0`): `make rom SIMULATED_PAN_FRAMES=120` builds a ROM in which the first 120 frames
@@ -252,6 +274,20 @@ alt_deg=<float>` line on each measurement frame, and the deltas are `frames * 0.
 `frames * 0.1` exactly. A build of the default `0` compiles none of that code: the branch,
 the counters, the line and its macros all sit inside `#if SIMULATED_PAN_FRAMES > 0`, and
 `make rom` writes the same program it wrote before the define existed.
+
+`rom/Makefile` takes one more measurement knob, `LINES` (its own default `1`): `make rom
+LINES=0` builds a ROM whose very first frame already draws no stick figures, so the line-drawn
+field and the field without the line stage can be screenshotted or timed without pressing
+C-down on an emulated console mid-capture. `LINES` is the initialiser of `rom/main.c`'s
+file-scope `g_lines_on` flag and nothing else — it is `-DLINES_DEFAULT=$(LINES)`, it gates no
+clip, no star draw and no draw stage, and the runtime C-down toggle of `rom/main.c`
+(`joypad_get_buttons_pressed().c_down` flips that same flag, which gates the line stage alone)
+works the same way in a `LINES=1` build and in a `LINES=0` one. It is a measurement aid, not a
+player-facing feature: `make rom` builds the ROM whose opening view has the lines drawn, as
+docs/specs/N64P-5-prd.yaml's reliability constraint requires, and `rom/build/lines.flags` is
+what makes the console objects rebuild when the knob value changes
+(`tests/test_lines_knob.py` gates both builds). What the knob is worth in ticks is measured below, in
+`### Frame time with the lines on and off (N64P-5)`.
 
 ### Frame time before and after (N64P-9)
 
@@ -328,6 +364,113 @@ divisions), on top of the ~250k-tick draw-queue stage, which is host-side RDP (`
 against paraLLEl-RDP) rather than CPU math. The **measured best** on a moving view is **1,074,391 ticks
 (22.92 ms)** — over 60 fps, inside the 30 fps fallback, and 6.8x better than the 7,269,906-tick before pan median.
 The on-screen frame-time readout in the ROM is unchanged by this ticket.
+
+### Frame time with the lines on and off (N64P-5)
+
+The same stage windows measured with the stick figures drawn and with them not drawn, at HEAD `1f1436b` on this
+worktree: four `make smoke` runs — `make smoke` and `make smoke LINES=0` (opening view, `SIMULATED_PAN_FRAMES=0`,
+15 and 21 `stage: frame timing:` lines), and `make smoke SIMULATED_PAN_FRAMES=120` and
+`make smoke SIMULATED_PAN_FRAMES=120 LINES=0` (18 and 22 lines, the moving/at-rest split read from the
+`stage: simulated pan:` lines printed on the same measurement frames). Ticks are raw COP0 `COUNT` distances
+(`TICKS_READ` at the window ends, `TICKS_SINCE` between them), ms is those ticks through `TICKS_TO_MS`
+(46,875 ticks/ms); `cpu` contains `proj`, so the draw queue on its own is `cpu − proj`. Medians are
+`median_low` of the run's lines, ranges are their min .. max, and every raw stage line and range is in
+[docs/specs/N64P-9-measurements.md](docs/specs/N64P-9-measurements.md), which these tables are copies of.
+
+Opening view, steady frames:
+
+| stage | lines on ticks | lines on ms | lines off ticks | lines off ms |
+| --- | --- | --- | --- | --- |
+| projection+draw-queue (cpu) | 522215 | 11 | 252655 | 5 |
+| — projection (proj) | 1033 | 0 | 0 | 0 |
+| — draw-queue (cpu − proj) | 521177 | 11 | 252116 | 5 |
+| star-draw (rdp drain) | 13202 | 0 | 15195 | 0 |
+| text | 11738 | 0 | 11658 | 0 |
+| **total** | 548729 | 11 | 281195 | 5 |
+
+Ranges — lines on (15 lines): cpu 520376 .. 523243, proj 1032 .. 1038, cpu − proj 519343 .. 522211, rdp 4625 .. 21260,
+text 11737 .. 13853, total 540892 .. 556816 (11 .. 11 ms); lines off (21 lines): cpu 250376 .. 253430, proj
+0 .. 1051, cpu − proj 249511 .. 253430, rdp 4450 .. 23694, text 11637 .. 14294, total 270663 .. 290306 (5 .. 6 ms).
+An at-rest `proj` window is the look-direction step plus a `view_cache_refresh` that returns after reading two
+floats, so it resolves to 0 or to ~1.0k ticks depending on the run.
+
+Simulated pan, frames whose view moved (lines on: the 5 lines whose pan line reports `frames=21 .. 101`; lines
+off: the 3 reporting `frames=31, 61, 91` — the runs emulated ~20 and ~30 frames per wall-clock second, so their
+once-per-second lines land on different simulated frames):
+
+| stage | lines on ticks | lines on ms | lines off ticks | lines off ms |
+| --- | --- | --- | --- | --- |
+| projection+draw-queue (cpu) | 1658746 | 35 | 1059722 | 22 |
+| — projection (proj) | 1117236 | 23 | 812157 | 17 |
+| — draw-queue (cpu − proj) | 542653 | 11 | 248562 | 5 |
+| star-draw (rdp drain) | 19117 | 0 | 12514 | 0 |
+| text | 12537 | 0 | 12478 | 0 |
+| **total** | 1692504 | 36 | 1079084 | 23 |
+
+Ranges — lines on: cpu 1633561 .. 1680151, proj 1095892 .. 1121689, cpu − proj 537669 .. 558462, rdp
+5231 .. 19599, text 12514 .. 12864, total 1661954 .. 1713529 (35 .. 36 ms); lines off: cpu 1046706 .. 1070048,
+proj 798144 .. 817788, cpu − proj 247565 .. 252260, rdp 5368 .. 15315, text 12458 .. 12479, total
+1076015 .. 1096536 (22 .. 23 ms). `proj` is 305079 ticks (6.5 ms) cheaper with the lines off because
+`rom/main.c`'s segment re-projection sits behind `g_lines_on`, so a frame that rebuilds the cache with the lines
+off re-projects the 4161 stars only.
+
+Panning run, frames at rest after the 120 simulated frames (lines on: 12 lines; lines off: 18):
+
+| stage | lines on ticks | lines on ms | lines off ticks | lines off ms |
+| --- | --- | --- | --- | --- |
+| projection+draw-queue (cpu) | 549905 | 11 | 262839 | 5 |
+| — projection (proj) | 1035 | 0 | 1060 | 0 |
+| — draw-queue (cpu − proj) | 548870 | 11 | 261759 | 5 |
+| star-draw (rdp drain) | 5033 | 0 | 15571 | 0 |
+| text | 12695 | 0 | 12564 | 0 |
+| **total** | 568643 | 12 | 291785 | 6 |
+
+Ranges — lines on: cpu 549865 .. 550491, proj 1028 .. 1059, cpu − proj 548830 .. 549451, rdp
+5012 .. 13435, text 12695 .. 12716, total 568583 .. 577611 (12 ms); lines off: cpu 261585 .. 264849,
+proj 1031 .. 1080, cpu − proj 260525 .. 263801, rdp 6631 .. 22709, text 12543 .. 14296, total 284214 .. 301019
+(6 ms). One line of each pan run
+is in neither median: the `frames=120` line reports the completion of the simulated pan (lines on total 579822,
+lines off 295755) and the log cannot say whether that measurement frame carried the last simulated step or was
+the first frame after it.
+
+The ares wall-clock readout beside those totals (`delta_ms`, reported only, gating nothing): 16.715 on every line
+of both idle runs; on the pan runs 50.145 on all 6 lines that printed a `stage: simulated pan:` report with the
+lines on (the 5 moving ones and the `frames=120` completion line) against 33.430 on all 4 with the lines off, and
+16.715 on every at-rest line of both runs.
+
+Against `TICKS_PER_SECOND / 60` = 781,250 ticks per 60 fps frame (16.7 ms) and the 1,562,500-tick 30 fps fallback
+docs/specs/N64P-9-interview.yaml Q03 accepts:
+
+| frame kind | lines-on total | lines-off total | lines on vs 16.7 ms | lines on vs 30 fps |
+| --- | --- | --- | --- | --- |
+| opening view at rest | 540892 .. 556816 (median 548729, 11.7 ms) | 270663 .. 290306 (median 281195, 6.0 ms) | under | under |
+| at rest after the simulated pan | 568583 .. 577611 (median 568643, 12.1 ms) | 284214 .. 301019 (median 291785, 6.2 ms) | under | under |
+| view moving (projection rebuilt) | 1661954 .. 1713529 (median 1692504, 36.2 ms) | 1076015 .. 1096536 (median 1079084, 23.0 ms) | **over** | **over** |
+
+So the lines-on opening view **does** reach 16.7 ms (548729 ticks, 11.7 ms — 232,521 ticks under the budget), and
+the lines-on frame that rebuilds the projection **does not**: 1,692,504 ticks is 36.2 ms, an overrun of 911,254
+ticks (19.4 ms) over 781,250, and this build is over the 1,562,500-tick 30 fps fallback by 130,004 ticks as well.
+The limiting stage is the same one the tables above name — the projection rebuild, 1,095,892 .. 1,121,689 ticks
+(23 ms), on its own past the 60 fps budget — and the line stage adds its own cost on top of it: `cpu − proj` is
+521177 against 252116 at the opening view, 548870 against 261759 at rest after the pan and 542653 against 248562
+on a moving frame, i.e. **+269,061 / +287,111 / +294,091 ticks (5.7 .. 6.3 ms)** for queueing the 150 drawable
+segments as 1 px standard-mode quads. It no longer adds any projection cost of its own: `proj` is 1117236 with the
+lines against 812157 without, because `view_cache_refresh` re-projects the 743 cached segments only when
+`g_lines_on` is set. That added draw-queue cost is what carries a moving frame past the 30 fps
+fallback: with the lines off (C-down, or `LINES=0`) the same moving frame is 1,079,084 ticks (23.0 ms) — still
+over 16.7 ms, back inside 1,562,500. No star or line was dropped to make these numbers, and no at-rest frame
+needs such a drop: it is already under the budget with the lines drawn.
+
+docs/specs/N64P-9-measurements.md records the one follow-up these numbers leave open: at the shipping `LINES=1`
+default a `make smoke SIMULATED_PAN_FRAMES=120` log now carries timing lines past the 1,562,500-tick bound
+`tests/test_n64p9_frame_cost.py` reads a smoke log against, so the 36.2 ms moving frame is the number a later
+ticket has to bring down. That file also keeps the pass these tables replace, measured at HEAD `f7a7866` before
+`g_lines_on` gated the segment re-projection: the lines-off moving frame was then 1,383,239 ticks (29.5 ms) with
+`proj` 1,116,775, so the gate is what took 304,618 ticks (6.5 ms) of line maths out of a lines-off frame.
+
+Repeat: the four runs above are one pass; the same four commands logged 15 / 21 / 18 / 22 timing lines here
+against 16 / 22 / 18 / 22 in the pass they replace, and every figure the two passes report for the same frame kind
+and column sits within a few thousand ticks of the other.
 
 ### Emulator smoke test
 
@@ -438,6 +581,66 @@ What the packer puts in those records:
 fails on any byte of drift against the file already there, which is what `make rom`
 depends on: the same catalog always gives the same bytes.
 
+## constellations.bin format
+
+`tools/pack_constellations.py` writes `constellations.bin` (into `build/` by default, and
+into `rom/filesystem/` for the DragonFS image the ROM ships). It packs the stick figures
+staged in `data/constellations/constellations.lines.json` (see `data/README.md` for its
+source and BSD-3-Clause licence) into one record per line segment. It is a 16-byte header
+followed by fixed 16-byte records, all fields little-endian, i.e. the byte order the
+VR4300's own reader has to byte-assemble on its big-endian o64 ABI.
+
+Header, 16 bytes:
+
+| bytes | type | field |
+| --- | --- | --- |
+| 0-3 | `char[4]` | magic `N64C` |
+| 4-5 | `u16` | format version, `1` |
+| 6-7 | `u16` | record size, `16` |
+| 8-11 | `u32` | record count |
+| 12-15 | `u32` | reserved flags, always `0` — a reader refuses any other value |
+
+Record, 16 bytes — the two endpoints of one segment, the mirror of the segment struct the
+ROM loads it into:
+
+| bytes | type | field |
+| --- | --- | --- |
+| 0-3 | `f32` | J2000 right ascension of the first end, degrees (`ra1_deg`) |
+| 4-7 | `f32` | J2000 declination of the first end, degrees (`dec1_deg`) |
+| 8-11 | `f32` | J2000 right ascension of the second end, degrees (`ra2_deg`) |
+| 12-15 | `f32` | J2000 declination of the second end, degrees (`dec2_deg`) |
+
+What the packer puts in those records:
+
+- **Consecutive points become segments:** a `MultiLineString` line of `n` points gives
+  `n-1` records, and the record order is the file's own order — feature, line, point —
+  not a set order or a dict order, so two runs over the same GeoJSON are byte-identical.
+- **Endpoints stay J2000 degrees on disk:** the ROM divides `ra1_deg` and `ra2_deg` by
+  `15.0` and precesses each end once at startup, exactly as it does for the stars. No end
+  is resolved against `data/bsc5.dat.gz`: the lines are coordinates, and a line end that
+  does not sit on a catalog star is not snapped.
+- **Degenerate segments are skipped and counted:** an end that is NaN or infinite, an RA
+  outside `[-180, 180]`, a Dec outside `[-90, 90]`, or a pair whose two ends are the same
+  point (as read, or once both are float32) drops that record rather than queueing a
+  zero-length quad. A feature with `geometry: null`, an empty `MultiLineString` or a line
+  of one point contributes nothing and is not an error.
+- **Degenerate data and malformed data are different:** a file that is not a
+  `FeatureCollection`, a feature or geometry that is not an object, a geometry that is not
+  a `MultiLineString`, or a position that is not a pair of JSON numbers is a
+   `ConstellationFormatError` and exit 2 — the same unusable-input exit as
+   `tools/check_screenshot.py`.  A file that is not UTF-8 text, a feature that is not a
+   `Feature`, an id that is a `true`/`false`, a coordinate literal too large for a float,
+   or a staged file that cannot be read gets that exit too.
+- **Counts come from the file:** the committed GeoJSON gives 89 features, 150 lines, 893
+  points and 743 segments (0 skipped), i.e. an 11904-byte file, and the packer reports all
+  of it instead of a number written by hand.
+- **Every number is float32:** each value goes through `src/skymodel/precision.f32` and is
+  asserted finite, so `unpack_constellations(pack_constellations(...))` reproduces the
+  record values exactly, and no NaN coordinate reaches the console.
+
+`python3 tools/pack_constellations.py --check --out-dir DIR` regenerates the blob in memory
+and fails on any byte of drift against the file already there.
+
 ## Layout
 
 | path | responsibility |
@@ -464,13 +667,14 @@ depends on: the same catalog always gives the same bytes.
 | `src/render/` | the console render layer directory: `starfield.h` and `starfield.c` below, `src/sky/` units on its link reach, and the units `make test-c` builds into `build/c/render_harness` and `make rom` compiles for the VR4300 |
 | `src/render/starfield.h` | the render layer's public header: the packed catalog record, the `star_view` look direction, the `star_screen` result and the fixed 90 x 67.5 degree view on the 320x240 screen |
 | `src/render/starfield.c` | the gnomonic projection (`starfield_project`), the magnitude-to-point-size map (`starfield_magnitude_scale`, 1..3 px over the packed vmag range) and the analog-stick look control (`starfield_apply_view`); plain C99 on `<math.h>` and `src/sky/sky.h`, every angle, coordinate, magnitude and size float32 |
-| `rom/` | the console program: `rom/main.c` (DragonFS catalog load with header validation, the one fixed night at Beacon, the stick-panned frame loop and the `SIMULATED_PAN_FRAMES` measurement branch), `rom/Makefile` (the only Makefile that includes `n64.mk`; `N64_MKDFS_ROOT := filesystem`, `SIMULATED_PAN_FRAMES ?= 0`), `rom/filesystem/stars.bin` and `rom/rom.z64` as staged and built output — never committed, `make clean` removes them |
+| `rom/` | the console program: `rom/main.c` (DragonFS catalog load with header validation, the one fixed night at Beacon, the stick-panned frame loop, the constellation line stage with its C-down toggle and its `LINES_DEFAULT` initialiser, and the `SIMULATED_PAN_FRAMES` measurement branch), `rom/Makefile` (the only Makefile that includes `n64.mk`; `N64_MKDFS_ROOT := filesystem`, `SIMULATED_PAN_FRAMES ?= 0`, `LINES ?= 1`), `rom/filesystem/stars.bin`, `rom/filesystem/constellations.bin` and `rom/rom.z64` as staged and built output — never committed, `make clean` removes them |
 | `tools/generate_vectors.py` | writes `tests/vectors/`: byte-deterministic, host-independent, model called exactly the way the C port will call it |
 | `tools/pack_catalog.py` | writes `stars.bin` from the catalog module's own `StarRecord`s: the cut at `vmag < 6.5`, the `(vmag, hr)` order, the 16-byte header and records of [the format section](#starsbin-format), and `--check` for byte drift |
+| `tools/pack_constellations.py` | writes `constellations.bin` from the staged `data/constellations/constellations.lines.json` stick figures: consecutive points as float32 RA/Dec degree pairs, the non-finite, out-of-range and zero-length segments skipped and counted, the 16-byte header and records of [the format section](#constellationsbin-format), exit 2 on a malformed GeoJSON or a target file it cannot use, exit 3 when the pack stage itself fails, and `--check` for byte drift |
 | `tools/check_screenshot.py` | the checker `make smoke` runs on `build/smoke.png`: a stdlib PNG reader plus the three named-threshold rules (the 320x240 size, `MIN_LIT_PIXELS` lit pixels outside `TEXT_REGION_EXCLUDE`, and a black sky within `MAX_NONBLACK_FRACTION`); exits 0 on a pass, 1 on a threshold violation, 2 on an unusable input |
 | `tests/` | the pytest suite; `tests/oracle.py` is the Skyfield + DE421 oracle handle that every oracle test goes through |
 | `tests/vectors/` | the committed float32 vector contract (`instants.json`, `model_outputs.json`, `site_crosscheck.json` for the 78 N / 78 S cross-check) plus the generated C header `sky_vectors.h` the C port diffs against |
-| `tests/c/` | the host C harnesses: `main.c` (the whole `src/sky/` path at once) and `render_main.c` (the projection, look control and magnitude map of `src/render/starfield.c`), both of which `make test-c` builds and runs, plus the harnesses the pytest gates compile and run — per-unit `time_main.c`, `coords_main.c`, `sun_main.c`, `twilight_main.c`, `moon_main.c`, `planets_main.c`, `starfield_main.c`, the end-to-end `pipeline_main.c` (the packed `stars.bin` through the fixed-instant sky core into the opening-view projection), and the N64P-9 cost gate `n64p9_cost_main.c` (the cached unit-vector/basis path against `starfield_project` at the opening view and the views a pan walks it through) |
+| `tests/c/` | the host C harnesses: `main.c` (the whole `src/sky/` path at once) and `render_main.c` (the projection, look control and magnitude map of `src/render/starfield.c`), both of which `make test-c` builds and runs, plus the harnesses the pytest gates compile and run — per-unit `time_main.c`, `coords_main.c`, `sun_main.c`, `twilight_main.c`, `moon_main.c`, `planets_main.c`, `starfield_main.c`, the end-to-end `pipeline_main.c` (the packed `stars.bin` through the fixed-instant sky core into the opening-view projection), the constellation clip `constellation_clip_main.c` (the packed `constellations.bin` through the same fixed-instant sky core into the whole-segment clip of `src/render/starfield.c`), and the N64P-9 cost gate `n64p9_cost_main.c` (the cached unit-vector/basis path against `starfield_project` at the opening view and the views a pan walks it through) |
 | `tests/test_screenshot_checker.py` | the gate over `tools/check_screenshot.py`: `classify_pixels` on in-memory RGB arrays and `check_image`/`main` on PNGs written into `build/screenshot_fixtures/` by its own stdlib writer — the drawn field it must accept and the four refusals (all black, too few lit, mostly white, text only inside `TEXT_REGION_EXCLUDE`), each with its exit code, plus the calibration pin of `MIN_LIT_PIXELS` to the pipeline harness's drawn-star count; no PNG fixture is committed |
 | `data/` | `de421.bsp` (JPL DE421, 1900–2050), `bsc5.dat.gz` and its format description `bsc5-readme.txt`; see `data/README.md` |
 | `docs/` | `docs/PLAN.md` (plan, features, build order) and `docs/ACCURACY.md` (budgets and measured worst errors) |

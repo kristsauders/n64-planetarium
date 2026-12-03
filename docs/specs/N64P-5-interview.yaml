@@ -1,0 +1,155 @@
+schema_version: 1
+ticket_id: N64P-5
+artifact: interview
+status: approved
+generated_by:
+  winner_model: local/strata-flashnext
+  generated_at: '2026-12-03T00:43:34.433Z'
+  canonicalization: server_normalized
+questions:
+  - id: Q01
+    phase: Foundation
+    prompt: >-
+      Confirm the complete scope: this ticket delivers constellation stick-figure lines (packing, ROM
+      projection/drawing, C-down toggle, host tests, frame-time report, hardware note, and restoring N64P-9's gate
+      files). Constellation name labels, star colour, and any interaction between lines and individual stars are out of
+      scope. Are the lines shown by default in the opening view, with C-down toggling them off and back on? Is all of
+      that correct?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: 'yes'
+        label: 'Yes'
+      - id: 'no'
+        label: 'No'
+    answer:
+      skipped: false
+      selected_option_ids:
+        - 'yes'
+      free_text: >-
+        Yes. Lines are on in the opening view; C-down toggles them off and back on. Labels, star colour (N64P-10) and
+        line/star interaction are out of scope.
+      answered_by: user
+      answered_at: '2026-12-03T00:42:32.977Z'
+  - id: Q02
+    phase: Structure
+    prompt: >-
+      The ticket says to copy n64p9_cost_main.c and test_n64p9_frame_cost.py from ../_n64p9-final-test/ (relative to
+      repo root), but I confirmed neither the directory nor the files exist in or alongside this worktree. Where are
+      those files, or should they be reconstructed from the N64P-9 PRD/specs already in docs/specs/?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: They exist in a branch, stash, or commit I can point you to
+      - id: opt2
+        label: Reconstruct them from docs/specs/ N64P-9 measurements
+      - id: opt3
+        label: Skip the gate-restore for now; re-add it in a separate ticket
+    answer:
+      skipped: false
+      selected_option_ids:
+        - opt1
+      free_text: >-
+        Use the absolute path: /home/krists-auders/factory/repos/_n64p9-final-test/ contains tests/c/n64p9_cost_main.c
+        and tests/test_n64p9_frame_cost.py. The ticket's relative path was written for the main checkout, not this
+        worktree. Copy both unchanged into the same paths here; do not reconstruct them. They passed on N64P-9's final
+        commit (16 passed, 7 skipped).
+      answered_by: user
+      answered_at: '2026-12-03T00:42:32.977Z'
+  - id: Q03
+    phase: Assembly
+    prompt: >-
+      For thin, dim constellation lines drawn via rdpq (no native line primitive): should the implementation pick a
+      reasonable default style (e.g. 1-pixel quads, dark blue-grey, fixed opacity) and record it as a Decision in
+      docs/specs/, or do you want to specify the visual style?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: Agent picks a default and records it as a Decision
+      - id: opt2
+        label: User specifies the style (describe in notes)
+    answer:
+      skipped: false
+      selected_option_ids:
+        - opt1
+      free_text: >-
+        Pick a default and record it as a Decision. Keep the lines clearly dimmer than the faintest drawn stars so the
+        stars stay the focus: about 1 px wide, a muted blue-grey, no blending needed if a solid dim colour reads well.
+        Check the frame time stays within budget.
+      answered_by: user
+      answered_at: '2026-12-03T00:42:32.977Z'
+  - id: FF1
+    phase: Assembly
+    prompt: >-
+      Anything else to add before PRD generation? For example: constraints on the binary packer format (endianness,
+      alignment, max segment count), whether the hardware report date in docs/HARDWARE.md is verbatim or needs any
+      formatting, or anything about how the frame-time budget threshold should be stated in README.md. Note: after your
+      answer, coverage check may still create targeted follow-up questions if gaps are found, and there is still an
+      interview approval step before PRD drafting begins.
+    source: final_free_form
+    follow_up_round: null
+    answer_type: free_text
+    options: []
+    answer:
+      skipped: false
+      selected_option_ids: []
+      free_text: >-
+        Nothing new. Follow the existing stars.bin conventions (little-endian, header with magic/version/count,
+        validated on load, --check drift gate). Use the HARDWARE.md line verbatim. Frame-time budget: 16.7 ms at 60 fps,
+        as in N64P-9; report the measured number with lines on and off.
+      answered_by: user
+      answered_at: '2026-12-03T00:43:02.388Z'
+follow_up_rounds: []
+summary:
+  goals:
+    - >-
+      Python packer converts constellations.lines.json into a compact binary in the ROM filesystem, documented format,
+      round-trip tested, segment endpoints as J2000 RA/Dec float32 precessed like the stars
+    - >-
+      ROM projects both segment ends with the existing N64P-9 projection cache (re-project only when the view moves) and
+      draws thin, dim lines with rdpq
+    - Segments with an end below the horizon or behind the view are clipped or skipped, never drawn as garbage
+    - C-down toggles constellation lines on and off; lines on by default in the opening view
+    - Host tests cover the packer and segment clipping; make test, make rom and make smoke pass from a clean checkout
+    - >-
+      Restore N64P-9's end-to-end gate: copy tests/c/n64p9_cost_main.c and tests/test_n64p9_frame_cost.py unchanged into
+      the same paths in this repo
+    - >-
+      Record the user's first hardware report in docs/HARDWARE.md (create if missing), verbatim: 2026-12-02, N64P-9
+      preview ROM on an EverDrive 64 on a real N64: boots and runs; the star field draws; bright stars look square; star
+      colour is not noticeable
+    - Measure frame time with lines on (N64P-9's tick timing) and report it in README.md, with lines on and off
+  constraints:
+    - >-
+      Constellation data staged from /home/krists-auders/factory/repos/_assets/d3-celestial/ only; copy
+      constellations.lines.json and LICENSE into data/constellations/ with source, commit and licence documented in
+      data/README.md; download nothing
+    - >-
+      Packer binary format follows existing stars.bin conventions: little-endian, header with magic/version/count,
+      validated on load, --check drift gate
+    - On-console math is single precision (float, sinf, cosf)
+    - >-
+      Lines clearly dimmer than the faintest drawn stars; about 1 px wide, muted blue-grey, solid dim colour (no
+      blending needed); agent default recorded as a Decision in docs/specs/
+    - Frame-time budget 16.7 ms at 60 fps as in N64P-9; report measured number with lines on and off
+    - >-
+      Gate files copied unchanged from /home/krists-auders/factory/repos/_n64p9-final-test/ (absolute path; the ticket's
+      relative path was written for the main checkout); they passed on N64P-9's final commit with 16 passed, 7 skipped
+    - HARDWARE.md hardware report line used verbatim
+    - Generated binaries kept out of git except small test-vector files
+  non_goals:
+    - Constellation name labels
+    - Star colour (moved to N64P-10)
+    - Any interaction between lines and individual stars
+  final_free_form_answer: >-
+    Nothing new. Follow the existing stars.bin conventions (little-endian, header with magic/version/count, validated on
+    load, --check drift gate). Use the HARDWARE.md line verbatim. Frame-time budget: 16.7 ms at 60 fps, as in N64P-9;
+    report the measured number with lines on and off.
+approval:
+  approved_by: user
+  approved_at: '2026-12-03T00:45:31.500Z'

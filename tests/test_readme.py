@@ -190,6 +190,18 @@ STARS_BIN_CLAIMS = (
 
 STARS_BIN_FIELDS = ("ra_hours", "dec_degrees", "vmag", "bv")
 
+# The `### Frame time with the lines on and off (N64P-5)` subsection: the measured
+# `LINES=1` / `LINES=0` frame costs.  Rows are copied from the ROM's own
+# `stage: frame timing:` lines, so the gate reads them as numbers and re-derives the
+# milliseconds the way rom/main.c does (TICKS_TO_MS: ticks / (TICKS_PER_SECOND / 1000)).
+LINES_SUBSECTION = "### Frame time with the lines on and off (N64P-5)"
+LINES_TABLE_HEADER = "| stage | lines on ticks | lines on ms | lines off ticks | lines off ms |"
+MEASUREMENTS_PATH = ROOT / "docs" / "specs" / "N64P-9-measurements.md"
+TICKS_PER_MS = 46875
+BUDGET_60FPS = 781250
+BUDGET_30FPS = 1562500
+LINES_STAGES = ("cpu", "proj", "draw-queue", "rdp", "text", "total")
+
 
 @pytest.fixture(scope="module")
 def readme() -> str:
@@ -429,3 +441,124 @@ def test_readme_states_the_formula_sources(readme):
     sources = _section(readme, "### Formula sources")
     for phrase in REQUIRED_SOURCES:
         assert phrase in sources, f"formula sources omit {phrase!r}"
+
+
+def _lines_section(readme: str) -> str:
+    """The body of the `### Frame time with the lines on and off (N64P-5)` heading itself.
+    `_subsection` cannot be used here: README names that heading in prose before it is
+    written, so the heading is anchored on its own line."""
+    start = readme.index(f"\n{LINES_SUBSECTION}\n")
+    rest = readme[start + len(LINES_SUBSECTION) + 2 :]
+    ends = [pos for pos in (rest.find("\n## "), rest.find("\n### ")) if pos >= 0]
+    return rest if not ends else rest[: min(ends)]
+
+
+def _lines_tables(text: str) -> list[list[list[str]]]:
+    """Each lines-on/lines-off stage table as its rows of stripped cells (the `**` of a
+    bold total label stripped too), in the order the file prints them."""
+    lines = text.splitlines()
+    tables: list[list[list[str]]] = []
+    index = 0
+    while index < len(lines):
+        if lines[index].strip() == LINES_TABLE_HEADER:
+            rows: list[list[str]] = []
+            index += 2
+            while index < len(lines) and lines[index].startswith("|"):
+                row_text = lines[index].strip("|")
+                rows.append([cell.strip().strip("*").strip() for cell in row_text.split("|")])
+                index += 1
+            tables.append(rows)
+        else:
+            index += 1
+    return tables
+
+
+def _lines_totals(text: str) -> list[tuple[str, int, int]]:
+    """Each lines-on/lines-off table's total row as (frame kind, on ticks, off ticks)."""
+    totals: list[tuple[str, int, int]] = []
+    for rows in _lines_tables(text):
+        for row in rows:
+            if row[0] == "total":
+                totals.append(("total", int(row[1]), int(row[3])))
+    return totals
+
+
+def test_readme_reports_frame_time_with_the_lines_on_and_off(readme):
+    """The measured LINES=1 / LINES=0 frame costs, in the N64P-9 stage format: each of
+    the opening view, the frames whose view moved and the frames at rest after the pan
+    carries its projection, draw-queue, RDP drain, text and total, with ticks and ms for
+    the lines drawn and for the lines not drawn."""
+    section = _lines_section(readme)
+    tables = _lines_tables(section)
+    assert len(tables) >= 3, (
+        "README.md must carry a lines-on/lines-off stage table for the opening view, for "
+        "the frames whose view moves and for the frames at rest after the simulated pan"
+    )
+    for phrase in ("SIMULATED_PAN_FRAMES=120 LINES=0", "make smoke"):
+        assert phrase in section, f"the lines section does not name {phrase!r}"
+    for rows in tables:
+        names = [row[0] for row in rows]
+        for stage in LINES_STAGES:
+            assert any(stage in name for name in names), (
+                f"a lines on/off stage table has no row naming the {stage} stage: {names}"
+            )
+        for row in rows:
+            assert len(row) == 5, f"a lines on/off stage row is not stage/on/off: {row}"
+            for ticks, ms in ((row[1], row[2]), (row[3], row[4])):
+                assert int(ticks) >= 0 and int(ms) >= 0, f"a stage row has no numbers: {row}"
+                assert int(ms) == int(ticks) // TICKS_PER_MS, (
+                    f"{row}: {ms} ms is not {ticks} ticks through TICKS_TO_MS "
+                    f"({int(ticks) // TICKS_PER_MS})"
+                )
+
+
+def test_readme_lines_on_total_costs_more_ticks_than_lines_off(readme):
+    """The line stage is measured, not assumed: every reported frame kind costs more with
+    the stick figures queued than without them, in both columns of the same table."""
+    totals = _lines_totals(_lines_section(readme))
+    assert len(totals) >= 3, totals
+    for _kind, on_ticks, off_ticks in totals:
+        assert on_ticks > off_ticks, (
+            f"a frame kind is not more expensive with the lines on: {on_ticks} vs {off_ticks}"
+        )
+
+
+def test_readme_compares_the_lines_on_total_with_the_60fps_budget(readme):
+    """The bead's comparison, in numbers and in plain words: the lines-on totals are read
+    against TICKS_PER_SECOND / 60 = 781250 ticks (16.7 ms), any overrun is named with its
+    size, and the 30 fps fallback is stated for the frames past 60 fps."""
+    section = _lines_section(readme)
+    assert "TICKS_PER_SECOND" in section, "the lines section names no tick budget"
+    for figure in ("781,250", "1,562,500", "16.7 ms"):
+        assert figure in section, f"the lines section states no {figure!r}"
+    totals = _lines_totals(section)
+    under = [on for _kind, on, _off in totals if on < BUDGET_60FPS]
+    over = [on for _kind, on, _off in totals if on > BUDGET_60FPS]
+    assert under, "no lines-on frame kind is reported against the 781250-tick budget as under"
+    assert over, "no lines-on frame kind is reported against the 781250-tick budget as over"
+    assert "**over**" in section, "the lines section hides an overrun instead of stating it"
+    for ticks in over:
+        overrun = str(ticks - BUDGET_60FPS)
+        assert overrun in section.replace(",", ""), (
+            f"the section never states the {ticks}-tick frame's {overrun}-tick overrun"
+        )
+        if ticks > BUDGET_30FPS:
+            fallback = str(ticks - BUDGET_30FPS)
+            assert fallback in section.replace(",", ""), (
+                f"the {ticks}-tick frame is past the 1562500-tick 30 fps fallback and the "
+                f"section never states its {fallback}-tick overrun of that fallback"
+            )
+    assert "limiting stage" in section.lower(), "the lines section names no limiting stage"
+    assert "projection" in section.lower(), "the lines section does not name the stage it blames"
+
+
+def test_readme_lines_rows_are_mirrored_in_the_measurements_file(readme):
+    """README says these tables are copies of docs/specs/N64P-9-measurements.md, so the
+    rows have to be there row for row: the raw log evidence sits in that file, not here."""
+    rows = [row for table in _lines_tables(_lines_section(readme)) for row in table]
+    assert rows, "README carries no lines on/off stage row"
+    spec_rows = [row for table in _lines_tables(MEASUREMENTS_PATH.read_text(encoding="utf-8"))
+                 for row in table]
+    assert spec_rows, f"{MEASUREMENTS_PATH} carries no lines on/off stage row"
+    missing = [row for row in rows if row not in spec_rows]
+    assert not missing, f"README lines rows not in the measurements file: {missing}"

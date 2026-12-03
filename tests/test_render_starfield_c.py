@@ -100,6 +100,16 @@ SCREEN_HEIGHT = 240.0
 SCREEN_MAX_X = 319.0
 SCREEN_MAX_Y = 239.0
 
+# The guard band a drawable segment's projected endpoints must lie in (PRD N64P-5
+# "Whole-segment skipping"): the screen rectangle grown by 1000 px on every side, so
+# the drawn screen is inside it, an endpoint just past the edge is inside it, and a
+# tangent coordinate near the 90-degree asymptote is far outside it.  The header names
+# these four numbers; the tests below say the header states them.
+GUARD_BAND_MIN_X = -1000.0
+GUARD_BAND_MAX_X = 1320.0
+GUARD_BAND_MIN_Y = -1000.0
+GUARD_BAND_MAX_Y = 1240.0
+
 # The centre criterion, in pixels.  The float32 basis dot products of a star that
 # sits exactly on the look direction leave ~1e-7 of a unit vector, which is ~1.6e-5
 # px at the 160 px half-extent; a centre that is wrong (a swapped axis, an off-by-one
@@ -251,7 +261,8 @@ BASIS_RE = re.compile(
     re.MULTILINE,
 )
 COUNTER_RE = re.compile(
-    r"^(panpair|projection|view|magnitude|pair|unit|basis|catalog) mismatches (\d+) of (\d+)$",
+    r"^(panpair|projection|view|magnitude|pair|unit|basis|catalog|segment)"
+    r" mismatches (\d+) of (\d+)$",
     re.MULTILINE,
 )
 TOTAL_RE = re.compile(r"^starfield mismatches (\d+)$", re.MULTILINE)
@@ -270,6 +281,27 @@ CATALOG_SUMMARY_RE = re.compile(
     r" drawn_rows=(?P<drawn_rows>\d+) old_drawn=(?P<old_drawn>\d+)"
     r" new_drawn=(?P<new_drawn>\d+) max_dx=(?P<max_dx>-?[0-9.]+)"
     r" max_dy=(?P<max_dy>-?[0-9.]+)$",
+    re.MULTILINE,
+)
+
+# The whole-segment lines of the harness: the two endpoint places, the rule inputs the
+# harness read off the endpoint vectors and the basis (the forward component and the
+# site-frame up of each endpoint) and the raw projected pair, then the harness's own
+# answer, what starfield_project_segment_vector answered, and the coordinates it
+# answered with.  s_/e_ are the start and the end of the segment; band0/band1 say
+# whether each raw projected pair lies inside the guard band.
+SEGMENT_RE = re.compile(
+    r"^segment index=(?P<index>\d+) kind=(?P<kind>\w+)"
+    r" view_az=(?P<view_az>-?[0-9.]+) view_alt=(?P<view_alt>-?[0-9.]+)"
+    r" s_alt=(?P<s_alt>-?[0-9.]+) s_az=(?P<s_az>-?[0-9.]+)"
+    r" s_fwd=(?P<s_fwd>-?[0-9.]+) s_up=(?P<s_up>-?[0-9.]+)"
+    r" s_x=(?P<s_x>-?[0-9.]+) s_y=(?P<s_y>-?[0-9.]+)"
+    r" e_alt=(?P<e_alt>-?[0-9.]+) e_az=(?P<e_az>-?[0-9.]+)"
+    r" e_fwd=(?P<e_fwd>-?[0-9.]+) e_up=(?P<e_up>-?[0-9.]+)"
+    r" e_x=(?P<e_x>-?[0-9.]+) e_y=(?P<e_y>-?[0-9.]+)"
+    r" band0=(?P<band0>\d) band1=(?P<band1>\d) want=(?P<want>\d) got=(?P<got>\d)"
+    r" got_sx=(?P<got_sx>-?[0-9.]+) got_sy=(?P<got_sy>-?[0-9.]+)"
+    r" got_ex=(?P<got_ex>-?[0-9.]+) got_ey=(?P<got_ey>-?[0-9.]+)$",
     re.MULTILINE,
 )
 
@@ -668,6 +700,42 @@ def _catalog_summary(run: str) -> dict[str, float]:
     }
 
 
+def _segments(run: str) -> list[dict[str, object]]:
+    """One row per endpoint pair the harness projected as a segment."""
+    rows: list[dict[str, object]] = []
+    for match in SEGMENT_RE.finditer(run):
+        rows.append(
+            {
+                "index": int(match["index"]),
+                "kind": match["kind"],
+                "view_azimuth": float(match["view_az"]),
+                "view_altitude": float(match["view_alt"]),
+                "start_altitude": float(match["s_alt"]),
+                "start_azimuth": float(match["s_az"]),
+                "start_forward": float(match["s_fwd"]),
+                "start_up": float(match["s_up"]),
+                "start_x": float(match["s_x"]),
+                "start_y": float(match["s_y"]),
+                "end_altitude": float(match["e_alt"]),
+                "end_azimuth": float(match["e_az"]),
+                "end_forward": float(match["e_fwd"]),
+                "end_up": float(match["e_up"]),
+                "end_x": float(match["e_x"]),
+                "end_y": float(match["e_y"]),
+                "band_start": int(match["band0"]),
+                "band_end": int(match["band1"]),
+                "want": int(match["want"]),
+                "drawable": int(match["got"]),
+                "drawn_start_x": float(match["got_sx"]),
+                "drawn_start_y": float(match["got_sy"]),
+                "drawn_end_x": float(match["got_ex"]),
+                "drawn_end_y": float(match["got_ey"]),
+            }
+        )
+    assert rows, f"the starfield harness printed no segment rows:\n{run}"
+    return rows
+
+
 def _f32(value: float) -> float:
     """The float32 nearest of `value`: the number the C harness actually handed its
     entry points, so the double oracle is asked about the same angle the C file saw."""
@@ -928,8 +996,17 @@ def test_the_harness_walks_every_case_it_declares(starfield_run: str) -> None:
         f"the harness drew {summary['drawn_rows']} catalog stars but printed"
         f" {len(_catalog_rows(starfield_run))} parity rows"
     )
+    segment_misses, segment_walked = _counter(starfield_run, "segment")
+    segments = _segments(starfield_run)
+    assert len(segments) >= 6, f"the harness runs only {len(segments)} segment cases"
+    assert [row["index"] for row in segments] == list(range(len(segments))), (
+        "the segment cases are not printed in one unbroken run"
+    )
+    assert segment_walked == len(segments), (
+        f"the harness walked {segment_walked} segment cases but printed {len(segments)}"
+    )
     all_misses = (projection_misses, view_misses, magnitude_misses, pair_misses, pan_misses,
-                  unit_misses, basis_misses, catalog_misses)
+                  unit_misses, basis_misses, catalog_misses, segment_misses)
     assert all(misses == 0 for misses in all_misses), (
         f"the C harness failed its own checks:\n{starfield_run}"
     )
@@ -1725,3 +1802,354 @@ def test_the_basis_stores_the_two_fixed_half_field_tangents(starfield_run: str) 
         assert row["tan_half_fov_x"] > 0.0 and row["tan_half_fov_y"] > 0.0, (
             f"basis case {row['index']} stored a non-positive half-field tangent"
         )
+
+
+def _header_float_define(text: str, name: str) -> float:
+    """One float32 literal the header names, read from the define rather than from here."""
+    match = re.search(
+        rf"^#define\s+{re.escape(name)}\s+\(?\s*(-?[0-9.]+f)\s*\)?\s*$", text, re.MULTILINE
+    )
+    assert match is not None, f"src/render/starfield.h names no float32 {name}"
+    return float(match.group(1)[:-1])
+
+
+def _inside_guard_band(x: float, y: float) -> bool:
+    return (
+        GUARD_BAND_MIN_X <= x <= GUARD_BAND_MAX_X and GUARD_BAND_MIN_Y <= y <= GUARD_BAND_MAX_Y
+    )
+
+
+def _band_margin(x: float, y: float) -> float:
+    """How far a position is from the nearest guard-band edge, in pixels: positive
+    inside the band, negative outside, so one comparison states both."""
+    return max(
+        min(x - GUARD_BAND_MIN_X, GUARD_BAND_MAX_X - x),
+        min(y - GUARD_BAND_MIN_Y, GUARD_BAND_MAX_Y - y),
+    )
+
+
+def test_the_segment_types_and_guard_band_are_declared_in_the_header() -> None:
+    """Acceptance criterion: src/render/starfield.h declares the segment struct, both
+    segment entry points and the four named guard-band bounds as float32 literals, and
+    those bounds are the drawn screen grown by 1000 px on every side."""
+    header = STARFIELD_H.read_text(encoding="utf-8")
+
+    for name in (
+        "struct star_segment_screen",
+        "starfield_project_segment_vector",
+        "starfield_segment_in_guard_band",
+    ):
+        assert name in header, f"src/render/starfield.h declares no {name}"
+
+    for field in ("start_x", "start_y", "end_x", "end_y", "drawable"):
+        struct = re.search(r"struct star_segment_screen \{([^}]*)\}", header, re.S)
+        assert struct is not None, "src/render/starfield.h has no struct star_segment_screen body"
+        assert field in struct.group(1), f"struct star_segment_screen has no {field} field"
+
+    bounds = {
+        "STARFIELD_GUARD_BAND_MIN_X": _header_float_define(
+            header, "STARFIELD_GUARD_BAND_MIN_X"
+        ),
+        "STARFIELD_GUARD_BAND_MAX_X": _header_float_define(
+            header, "STARFIELD_GUARD_BAND_MAX_X"
+        ),
+        "STARFIELD_GUARD_BAND_MIN_Y": _header_float_define(
+            header, "STARFIELD_GUARD_BAND_MIN_Y"
+        ),
+        "STARFIELD_GUARD_BAND_MAX_Y": _header_float_define(
+            header, "STARFIELD_GUARD_BAND_MAX_Y"
+        ),
+    }
+    assert bounds == {
+        "STARFIELD_GUARD_BAND_MIN_X": GUARD_BAND_MIN_X,
+        "STARFIELD_GUARD_BAND_MAX_X": GUARD_BAND_MAX_X,
+        "STARFIELD_GUARD_BAND_MIN_Y": GUARD_BAND_MIN_Y,
+        "STARFIELD_GUARD_BAND_MAX_Y": GUARD_BAND_MAX_Y,
+    }, f"the header's guard band is {bounds}, want the screen grown by 1000 px per side"
+
+    assert bounds["STARFIELD_GUARD_BAND_MIN_X"] < 0.0
+    assert bounds["STARFIELD_GUARD_BAND_MIN_Y"] < 0.0
+    assert bounds["STARFIELD_GUARD_BAND_MAX_X"] - SCREEN_MAX_X >= 1000.0, (
+        "the guard band must reach at least 1000 px past the right screen edge"
+    )
+    assert bounds["STARFIELD_GUARD_BAND_MAX_Y"] - SCREEN_MAX_Y >= 1000.0, (
+        "the guard band must reach at least 1000 px past the bottom screen edge"
+    )
+    assert 0.0 - bounds["STARFIELD_GUARD_BAND_MIN_X"] >= 1000.0, (
+        "the guard band must reach at least 1000 px past the left screen edge"
+    )
+    assert 0.0 - bounds["STARFIELD_GUARD_BAND_MIN_Y"] >= 1000.0, (
+        "the guard band must reach at least 1000 px past the top screen edge"
+    )
+
+
+def test_the_segment_entry_points_are_defined_on_the_cached_projection() -> None:
+    """Acceptance criterion: src/render/starfield.c defines both segment entry points,
+    and the projection one builds on starfield_project_vector rather than redoing the
+    tangent-plane maths of its own."""
+    code = _source_code()
+    for signature in (
+        "void starfield_project_segment_vector(const struct star_unit_vector *start,",
+        "int starfield_segment_in_guard_band(const struct star_segment_screen *segment)",
+    ):
+        assert signature in code, f"src/render/starfield.c does not define {signature}"
+
+    body = _function_body(code, "starfield_project_segment_vector")
+    assert body.count("starfield_project_vector(") == 2, (
+        f"starfield_project_segment_vector calls starfield_project_vector "
+        f"{body.count('starfield_project_vector(')} times, want once per endpoint"
+    )
+    assert "starfield_segment_in_guard_band(" in body, (
+        "starfield_project_segment_vector does not consult the guard-band predicate"
+    )
+    assert "tan_half_fov" not in body, (
+        "starfield_project_segment_vector redoes the tangent divisions instead of "
+        "taking them from starfield_project_vector"
+    )
+
+
+def test_the_segment_rule_needs_no_trig_and_no_second_basis_maths() -> None:
+    """The whole-segment decision is three comparisons per endpoint -- a forward dot,
+    the sign of the site-frame up component and the band -- so it stays in the
+    dot-product and division pass the stars already use (PRD N64P-5)."""
+    code = _source_code()
+    for name in (
+        "starfield_project_segment_vector",
+        "starfield_segment_in_guard_band",
+        "endpoint_in_front",
+        "endpoint_above_horizon",
+    ):
+        body = _function_body(code, name)
+        for forbidden in (
+            "sky_sinf",
+            "sky_cosf",
+            "sky_sqrtf",
+            "sky_atan2f",
+            "sky_deg_to_rad",
+            "sky_rad_to_deg",
+            "sinf(",
+            "cosf(",
+            "tanf(",
+            "atan2f(",
+            "sqrtf(",
+        ):
+            assert forbidden not in body, f"{name} does trig of its own: {forbidden}"
+        assert DOUBLE_TOKEN.search(body) is None, f"{name} reaches double precision"
+
+    front = _function_body(code, "endpoint_in_front")
+    assert "enu_dot(" in front, "endpoint_in_front does not take the forward dot product"
+    assert "STARFIELD_CULL_FORWARD_EPSILON" in front, (
+        "endpoint_in_front must cull on the same named band starfield_project_vector does"
+    )
+    horizon = _function_body(code, "endpoint_above_horizon")
+    assert "->up" in horizon, "endpoint_above_horizon does not read the site-frame up component"
+
+
+SEGMENT_KINDS = (
+    "clean",
+    "edge",
+    "cull_start",
+    "cull_end",
+    "horizon_start",
+    "horizon_end",
+    "band_start",
+    "band_end",
+)
+
+# Every segment case must sit clear of the two boundaries its rules compare against, so
+# a comparison decides rather than a coin toss of float32 rounding: half a degree of
+# separation from the 90-degree asymptote, half a degree of altitude from the horizon,
+# and ten pixels from a guard-band edge.
+SEG_SEPARATION_MARGIN_DEGREES = 0.4
+SEG_ALTITUDE_MARGIN_DEGREES = 0.5
+SEG_BAND_MARGIN_PX = 10.0
+
+
+def _segment_endpoint_oracle(row: dict[str, object], which: str) -> tuple[float, float, float]:
+    """The double-precision position and separation of one endpoint of a segment row."""
+    x, y, _, separation = _oracle_projection(
+        row["view_azimuth"],
+        row["view_altitude"],
+        row[f"{which}_azimuth"],
+        row[f"{which}_altitude"],
+    )
+    return float(x), float(y), float(separation)
+
+
+def test_the_segment_cases_cover_every_rule_at_both_endpoints(starfield_run: str) -> None:
+    """The harness set is not vacuous: every rule of the whole-segment decision appears
+    once at each endpoint, and every case is far enough from the boundary it tests."""
+    rows = _segments(starfield_run)
+    kinds = [row["kind"] for row in rows]
+    for kind in SEGMENT_KINDS:
+        assert kind in kinds, f"the harness runs no segment case of kind {kind}"
+
+    for row in rows:
+        for which in ("start", "end"):
+            _, _, separation = _segment_endpoint_oracle(row, which)
+            assert abs(separation - 90.0) >= SEG_SEPARATION_MARGIN_DEGREES, (
+                f"segment case {row['index']} ({row['kind']}): the {which} endpoint is "
+                f"{separation} degrees from the look direction, within "
+                f"{SEG_SEPARATION_MARGIN_DEGREES} degrees of the cull boundary"
+            )
+            altitude = row[f"{which}_altitude"]
+            assert altitude != 0.0 or row[f"{which}_up"] == 0.0, (
+                f"segment case {row['index']} ({row['kind']}): the {which} endpoint is on the"
+                f" horizon but starfield_unit_vector gave up={row[f'{which}_up']}"
+            )
+            if altitude != 0.0:
+                assert abs(altitude) >= SEG_ALTITUDE_MARGIN_DEGREES, (
+                    f"segment case {row['index']} ({row['kind']}): the {which} endpoint is at"
+                    f" altitude {altitude}, within {SEG_ALTITUDE_MARGIN_DEGREES} degrees of"
+                    " the horizon"
+                )
+
+
+def test_a_segment_is_drawable_only_when_both_endpoints_pass_the_rule(starfield_run: str) -> None:
+    """Acceptance criterion, checked against the double oracle rather than against the
+    C file: drawable exactly when both endpoints are in front of the view, both above the
+    horizon, and both projected pairs inside the guard band."""
+    rows = _segments(starfield_run)
+    for row in rows:
+        want = 1
+        for which, band_key in (("start", "band_start"), ("end", "band_end")):
+            x, y, separation = _segment_endpoint_oracle(row, which)
+            in_front = separation < 90.0
+            above_horizon = row[f"{which}_altitude"] > 0.0
+            inside_band = _inside_guard_band(x, y)
+            assert abs(_band_margin(x, y)) >= SEG_BAND_MARGIN_PX, (
+                f"segment case {row['index']} ({row['kind']}): the {which} endpoint is at"
+                f" ({x}, {y}), within {SEG_BAND_MARGIN_PX} px of a guard-band edge"
+            )
+            assert row[band_key] == int(inside_band), (
+                f"segment case {row['index']} ({row['kind']}): the harness says the {which}"
+                f" endpoint at ({row[f'{which}_x']}, {row[f'{which}_y']}) is"
+                f" {'inside' if row[band_key] else 'outside'} the guard band, the oracle"
+                f" position ({x}, {y}) is {'inside' if inside_band else 'outside'} it"
+            )
+            want = want and int(in_front and above_horizon and inside_band)
+
+        assert row["want"] == want, (
+            f"segment case {row['index']} ({row['kind']}): the harness reads the rule as"
+            f" {row['want']}, the oracle positions and separations give {want}"
+        )
+        assert row["drawable"] == want, (
+            f"segment case {row['index']} ({row['kind']}): starfield_project_segment_vector"
+            f" answered drawable={row['drawable']}, the whole-segment rule gives"
+            f" drawable={want}"
+        )
+
+
+def test_a_drawable_segment_keeps_the_pixels_of_its_two_endpoint_projections(
+    starfield_run: str,
+) -> None:
+    """A drawable segment carries exactly what starfield_project_vector gave the two
+    endpoints -- the same pixel a star at that direction is drawn on -- and those pixels
+    are the oracle's within the band the cached path is already held to."""
+    rows = [row for row in _segments(starfield_run) if row["drawable"]]
+    assert rows, "no segment case came back drawable, so nothing was checked here"
+    for row in rows:
+        for which in ("start", "end"):
+            oracle_x, oracle_y, _ = _segment_endpoint_oracle(row, which)
+            printed_x = row[f"{which}_x"]
+            printed_y = row[f"{which}_y"]
+            drawn_x = row[f"drawn_{which}_x"]
+            drawn_y = row[f"drawn_{which}_y"]
+            for name, printed, oracle in (
+                ("x", printed_x, oracle_x),
+                ("y", printed_y, oracle_y),
+            ):
+                assert abs(printed - oracle) <= max(
+                    PAIR_TOL_PX, TOL_OFF_SCREEN_REL * abs(oracle)
+                ), (
+                    f"segment case {row['index']} ({row['kind']}): the {which} endpoint's {name}"
+                    f" is {printed}, the double oracle gives {oracle}"
+                )
+            assert abs(drawn_x - printed_x) <= 1e-5 and abs(drawn_y - printed_y) <= 1e-5, (
+                f"segment case {row['index']} ({row['kind']}): the drawable segment carries"
+                f" ({drawn_x}, {drawn_y}) for the {which} endpoint instead of the"
+                f" ({printed_x}, {printed_y}) its projection gave it"
+            )
+
+
+def test_an_endpoint_past_the_screen_edge_keeps_the_segment_drawable(starfield_run: str) -> None:
+    """The one thing that separates a segment from a star here: the 320x240 bounds are
+    not part of the rule, so a stick figure runs off the edge instead of vanishing when
+    one of its stars nears it (PRD N64P-5 "Whole-segment skipping")."""
+    edge = [row for row in _segments(starfield_run) if row["kind"] == "edge"]
+    assert edge, "the harness runs no segment case with an endpoint past the screen edge"
+    for row in edge:
+        off_screen = (
+            row["start_x"] < 0.0
+            or row["start_x"] > SCREEN_MAX_X
+            or row["start_y"] < 0.0
+            or row["start_y"] > SCREEN_MAX_Y
+            or row["end_x"] < 0.0
+            or row["end_x"] > SCREEN_MAX_X
+            or row["end_y"] < 0.0
+            or row["end_y"] > SCREEN_MAX_Y
+        )
+        assert off_screen, (
+            f"segment case {row['index']}: both endpoints are inside the screen, so this case"
+            " tests nothing about the edge"
+        )
+        assert row["drawable"] == 1, (
+            f"segment case {row['index']}: an endpoint at ({row['start_x']}, {row['start_y']})"
+            " is past the screen edge and the segment came back not drawable; the scissor"
+            " clips the line, so this must stay drawable"
+        )
+        assert row["band_start"] == 1 and row["band_end"] == 1, (
+            f"segment case {row['index']}: an endpoint past the edge also left the guard band"
+            f" ({row['start_x']}, {row['start_y']}) / ({row['end_x']}, {row['end_y']})"
+        )
+
+    clean = [row for row in _segments(starfield_run) if row["kind"] == "clean"]
+    assert clean, "the harness runs no clean segment case"
+    for row in clean:
+        assert row["drawable"] == 1, f"segment case {row['index']}: a clean segment is not drawable"
+        for which in ("start", "end"):
+            assert _inside_bounds(row[f"{which}_x"], row[f"{which}_y"]), (
+                f"segment case {row['index']}: the clean case's {which} endpoint left the"
+                f" screen at ({row[f'{which}_x']}, {row[f'{which}_y']})"
+            )
+
+
+def test_a_skipped_segment_leaves_no_coordinate_for_the_rasteriser(starfield_run: str) -> None:
+    """Every rejected case names the endpoint and the rule that rejected it, and the
+    rejected segment carries 0 in all four coordinates rather than the asymptote-sized
+    number its projection produced (PRD N64P-5 "Whole-segment skipping")."""
+    rows = [row for row in _segments(starfield_run) if row["drawable"] == 0]
+    assert len(rows) >= 6, f"only {len(rows)} segment cases came back not drawable"
+    for row in rows:
+        kind = str(row["kind"])
+        assert kind.endswith(("_start", "_end")), (
+            f"segment case {row['index']}: the kind {kind} does not say which endpoint failed"
+        )
+        which = "start" if kind.endswith("_start") else "end"
+        if kind.startswith("cull"):
+            assert row[f"{which}_forward"] <= PAIR_CULL_FORWARD_EPSILON, (
+                f"segment case {row['index']} ({kind}): the {which} endpoint's forward"
+                f" component is {row[f'{which}_forward']}, so it is not the cull that skipped"
+                " the segment"
+            )
+        elif kind.startswith("horizon"):
+            assert row[f"{which}_up"] <= 0.0, (
+                f"segment case {row['index']} ({kind}): the {which} endpoint's site-frame up"
+                f" component is {row[f'{which}_up']}, so it is above the horizon"
+            )
+        elif kind.startswith("band"):
+            band_key = "band_start" if which == "start" else "band_end"
+            assert row[band_key] == 0, (
+                f"segment case {row['index']} ({kind}): the {which} endpoint at"
+                f" ({row[f'{which}_x']}, {row[f'{which}_y']}) is inside the guard band, so it"
+                " is not the band that skipped the segment"
+            )
+        else:
+            raise AssertionError(f"segment case {row['index']}: unknown rejection kind {kind}")
+
+        for name in ("drawn_start_x", "drawn_start_y", "drawn_end_x", "drawn_end_y"):
+            assert row[name] == 0.0, (
+                f"segment case {row['index']} ({kind}): the skipped segment left"
+                f" {row[name]} in {name}, where a caller could turn it into a fixed-point"
+                " coordinate and draw it"
+            )

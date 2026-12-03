@@ -64,6 +64,18 @@
  * STARFIELD_SIZE_MIN px.  The B-V colour index packed in the fourth field of
  * struct star_entry is not consulted here at all: part 1 sizes dots and does not
  * tint them (PRD "Magnitude mapping").
+ *
+ * The segment layer (starfield_project_segment_vector and
+ * starfield_segment_in_guard_band) is the same cached projection taken twice,
+ * once per constellation endpoint, with a whole-segment decision on top
+ * (docs/specs/N64P-5-prd.yaml "Whole-segment skipping"): drawable only when
+ * both endpoints are in front of the view, above the horizon and inside the
+ * guard band the header names, and all four coordinates at 0 otherwise, so a
+ * skipped segment never leaves an asymptote-sized coordinate for the rasteriser
+ * to turn into fixed point.  The 320x240 screen bounds are not part of that
+ * decision -- an endpoint past the edge stays at its projected position and the
+ * RDP scissor clips the line -- which is the one thing that separates a segment
+ * from a star here.
  */
 
 #include <stddef.h>
@@ -308,6 +320,92 @@ void starfield_project_vector(const struct star_unit_vector *vec,
 
     out->visible = (out->x >= 0.0f && out->x <= STARFIELD_SCREEN_MAX_X
                     && out->y >= 0.0f && out->y <= STARFIELD_SCREEN_MAX_Y) ? 1 : 0;
+}
+
+/* 1 when the endpoint direction is in front of the look basis: its forward
+ * component is clearly positive, which is the one decision
+ * starfield_project_vector culls on (STARFIELD_CULL_FORWARD_EPSILON), restated
+ * here because a segment needs the cull on its own rather than mixed with the
+ * screen bounds the segment rule leaves to the scissor. */
+static int endpoint_in_front(const struct star_unit_vector *vec,
+                             const struct star_basis *basis)
+{
+    return enu_dot(vec, &basis->forward) > STARFIELD_CULL_FORWARD_EPSILON;
+}
+
+/* 1 when the endpoint direction points above the horizon: struct
+ * star_unit_vector's up component is the sine of the altitude in the site
+ * frame, so its sign is the sign of the altitude, and > 0 is the same keep rule
+ * the star path applies to an alt/az place. */
+static int endpoint_above_horizon(const struct star_unit_vector *vec)
+{
+    return vec->up > 0.0f;
+}
+
+int starfield_segment_in_guard_band(const struct star_segment_screen *segment)
+{
+    assert(segment != NULL);
+
+    /* Four coordinates against four finite bounds: a NaN -- only reachable from
+     * input outside the documented ranges -- fails every comparison it touches,
+     * so an unusable endpoint is never inside the band. */
+    return segment->start_x >= STARFIELD_GUARD_BAND_MIN_X
+           && segment->start_x <= STARFIELD_GUARD_BAND_MAX_X
+           && segment->start_y >= STARFIELD_GUARD_BAND_MIN_Y
+           && segment->start_y <= STARFIELD_GUARD_BAND_MAX_Y
+           && segment->end_x >= STARFIELD_GUARD_BAND_MIN_X
+           && segment->end_x <= STARFIELD_GUARD_BAND_MAX_X
+           && segment->end_y >= STARFIELD_GUARD_BAND_MIN_Y
+           && segment->end_y <= STARFIELD_GUARD_BAND_MAX_Y;
+}
+
+void starfield_project_segment_vector(const struct star_unit_vector *start,
+                                      const struct star_unit_vector *end,
+                                      const struct star_basis *basis,
+                                      struct star_segment_screen *out)
+{
+    struct star_screen start_screen;
+    struct star_screen end_screen;
+    int drawable;
+
+    assert(start != NULL);
+    assert(end != NULL);
+    assert(basis != NULL);
+    assert(out != NULL);
+
+    /* Both endpoints go through the cached per-vector path untouched, so a
+     * segment endpoint lands bit for bit on the pixel the same direction is
+     * drawn at as a star, and the whole-segment work stays what it is written
+     * to be: three dot products, a forward-component cull and two divisions per
+     * endpoint, no trig of its own and no second basis maths. */
+    starfield_project_vector(start, basis, &start_screen);
+    starfield_project_vector(end, basis, &end_screen);
+
+    out->start_x = start_screen.x;
+    out->start_y = start_screen.y;
+    out->end_x = end_screen.x;
+    out->end_y = end_screen.y;
+
+    /* The whole-segment rule, decided per endpoint and combined: in front of the
+     * view, above the horizon, and inside the guard band.  starfield_project_vector's
+     * visible flag is deliberately not consulted -- it folds the screen bounds into
+     * the cull, and a segment keeps an endpoint past the screen bounds so the RDP
+     * scissor clips the line at the edge instead of the line disappearing whenever a
+     * star of the stick figure nears that edge. */
+    drawable = endpoint_in_front(start, basis) && endpoint_in_front(end, basis)
+               && endpoint_above_horizon(start) && endpoint_above_horizon(end)
+               && starfield_segment_in_guard_band(out);
+
+    if (!drawable) {
+        out->start_x = 0.0f;
+        out->start_y = 0.0f;
+        out->end_x = 0.0f;
+        out->end_y = 0.0f;
+        out->drawable = 0;
+        return;
+    }
+
+    out->drawable = 1;
 }
 
 float starfield_magnitude_scale(float vmag)

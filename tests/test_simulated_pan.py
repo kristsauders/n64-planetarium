@@ -288,17 +288,20 @@ def test_a_default_build_compiles_no_pan_code_at_all():
 
 
 def test_the_frame_loop_gains_a_pan_line_but_no_control_and_no_extra_line_per_frame():
-    """main() keeps the shape tests/test_rom_source.py pins -- four ``debugf`` calls and the
-    three ``joypad_*`` calls it already had -- and reaches the pan line through one guarded
-    call in the measurement branch, so a simulated-pan ROM logs one line per measurement
-    window rather than paying for a line on every frame it measures."""
+    """main() keeps the shape tests/test_rom_source.py pins -- four ``debugf`` calls and
+    the input calls it already had, plus the one C-down read N64P-5 adds -- and reaches the
+    pan line through one guarded call in the measurement branch, so a simulated-pan ROM logs
+    one line per measurement window rather than paying for a line on every frame it
+    measures."""
     body = _main_body(_MAIN_C)
     assert body.count("debugf(") == 4, "the pan line must not become a fifth debugf in main"
     assert sorted(set(re.findall(r"\bjoypad_\w+(?=\()", body))) == [
+        "joypad_get_buttons_pressed",
         "joypad_get_inputs",
         "joypad_init",
         "joypad_poll",
-    ], "the pan is a build-time define, so no input call may appear"
+    ], "the pan is a build-time define, so it may add no input call of its own; the only "
+    "input call beyond the stick trio is the C-down line toggle tests/test_rom_source.py pins"
     after_timing = body[body.index("g_tick_last_timing_log = frame_tick;") :]
     assert after_timing.startswith(
         "g_tick_last_timing_log = frame_tick;\n#if SIMULATED_PAN_FRAMES > 0\n"
