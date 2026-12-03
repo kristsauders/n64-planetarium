@@ -4,7 +4,8 @@
  *
  *   1. Load the packed catalog that tools/pack_catalog.py stages into the ROM's
  *      DragonFS image (rom/Makefile's N64_MKDFS_ROOT), validating its header
- *      before a single record is trusted.
+ *      before a single record is trusted, and the packed stick figures
+ *      tools/pack_constellations.py stages into the same image the same way.
  *   2. Compute the sky once, at the instant docs/specs/N64P-3-prd.yaml fixes
  *      (2026-11-29T03:00:00Z) over SKY_OBSERVER_BEACON, and keep the stars above
  *      the horizon in a static table of alt/az places.  Nothing here calls
@@ -72,6 +73,86 @@ static struct star_entry g_stars[STARS_MAX_RECORDS] __attribute__((aligned(8)));
 static int g_star_count;
 
 /* ---------------------------------------------------------------------------
+ * The constellation asset, exactly as tools/pack_constellations.py writes it.
+ * ------------------------------------------------------------------------- */
+
+/* The name the packed stick figures have inside the same DragonFS image the
+ * catalog comes from: rom/Makefile's N64_MKDFS_ROOT is staged with both, so this
+ * path needs no "rom:/" prefix and no directory either. */
+#define CONSTELLATIONS_PATH "constellations.bin"
+
+/* Header magic, format revision, header size and record size of the format
+ * tools/pack_constellations.py commits and README.md's constellations.bin section
+ * documents (magic 4 + version 2 + record_size 2 + record_count 4 + reserved
+ * flags 4 = 16 bytes, magic "N64C", version 1, 16-byte records). */
+#define CONSTELLATIONS_MAGIC "N64C"
+#define CONSTELLATIONS_FORMAT_VERSION 1
+#define CONSTELLATIONS_HEADER_BYTES 16
+#define CONSTELLATIONS_RECORD_BYTES 16
+
+/* The reserved flags the format's header carries at bytes 12-15 and always writes as
+ * zero (tools/pack_constellations.py's RESERVED_FLAGS, and the same check
+ * tests/c/constellation_clip_main.c's loader applies).  A non-zero value means the file
+ * sets a flag this reader does not implement, so it is refused rather than drawn. */
+#define CONSTELLATIONS_RESERVED_FLAGS 0u
+
+/* One packed segment: the two endpoints of one pair of consecutive GeoJSON
+ * points, as J2000 RA and Dec in degrees (docs/specs/N64P-5-prd.yaml's data
+ * model: the endpoints stay degrees on disk, and the ROM does the hours
+ * conversion).  Four consecutive float32 fields, 16 bytes, in the order the
+ * header's record_size (16) is packed in. */
+struct constellation_segment {
+    float ra1_degrees;  /* first endpoint, right ascension, degrees */
+    float dec1_degrees; /* first endpoint, declination, degrees */
+    float ra2_degrees;  /* second endpoint, right ascension, degrees */
+    float dec2_degrees; /* second endpoint, declination, degrees */
+};
+
+/* The header's record_size and this program's record type must be the same size,
+ * or the single dfs_read that fills g_segments would not land one record per
+ * struct constellation_segment (the same guarantee STARS_RECORD_BYTES gives the
+ * catalog). */
+_Static_assert(sizeof(struct constellation_segment) == CONSTELLATIONS_RECORD_BYTES,
+               "struct constellation_segment does not have the record size constellations.bin declares");
+
+/* How many segments this program can hold at all, named and above the segment
+ * count of the committed data: docs/PLAN.md's "about 700" stick-figure segments
+ * are 743 in data/constellations/constellations.lines.json as
+ * tools/pack_constellations.py packs them, so the cap leaves room for the file
+ * growing while a header claiming more than this stays a file this ROM says no
+ * to instead of overflowing g_segments (the same shape as STARS_MAX_RECORDS). */
+#define CONSTELLATIONS_MAX_RECORDS 1024
+
+/* The packed segments, in the file's order, as host-order floats after
+ * constellation_load.  Static and aligned for the same two reasons the catalog
+ * table is: the frame loop allocates nothing, and dfs_read DMA's straight into
+ * it. */
+static struct constellation_segment g_segments[CONSTELLATIONS_MAX_RECORDS]
+    __attribute__((aligned(8)));
+static int g_segment_count;
+
+/* The frame loop's half of a stick figure: the site-frame unit vector of one
+ * precessed endpoint, built once at startup through the same star render path a
+ * star's vector is built by (starfield_unit_vector), and read unchanged by every
+ * frame.  above_horizon is the endpoint's classification against the geometric
+ * horizon at the fixed instant -- the same altitude test sky_precompute applies
+ * to a star -- stored because the whole-segment rule of src/render/starfield.h
+ * asks for both ends of a segment above the horizon, so the endpoint's own
+ * classification travels with it rather than being re-derived per frame.
+ *
+ * Two endpoints per segment, at 2 * i and 2 * i + 1 for the segment at index i of
+ * g_segments, i.e. in record order with the two ends of one segment adjacent.
+ * Static and aligned like the tables above, and sized 2 * CONSTELLATIONS_MAX_RECORDS
+ * so a full segment table cannot put an endpoint past the end of this one. */
+struct constellation_endpoint {
+    struct star_unit_vector vector;
+    int above_horizon;
+};
+
+static struct constellation_endpoint g_segment_endpoints[2 * CONSTELLATIONS_MAX_RECORDS]
+    __attribute__((aligned(8)));
+
+/* ---------------------------------------------------------------------------
  * The screen.
  * ------------------------------------------------------------------------- */
 
@@ -104,6 +185,47 @@ static int g_star_count;
  * a bigger, whiter dot.  Alpha is always opaque. */
 #define STARS_GREY_MIN 96
 #define STARS_GREY_MAX 255
+
+/* The one colour of the stick figures, as docs/specs/N64P-5-prd.yaml's US-4 Decision
+ * names it: RGBA32(56, 68, 96, 255), a muted blue-grey whose Rec.601 luma
+ * (0.299R + 0.587G + 0.114B, the luma tools/check_screenshot.py counts with) is about
+ * 67 -- below STARS_GREY_MIN, so a line is dimmer than the faintest star it crosses,
+ * and above BLACK_LUMINANCE_MAX (32 there), so the smoke checker still sees it.
+ * Blue is the largest component because the night is blue; alpha is opaque because the
+ * line stage blends nothing -- RDPQ_COMBINER_FLAT writes the primitive colour out. */
+#define STARS_LINE_R 56
+#define STARS_LINE_G 68
+#define STARS_LINE_B 96
+
+/* Half the width of a line quad, in screen pixels: the quad is the segment pushed this
+ * far to each side of itself, so the pair of offsets makes a 1 px wide line -- the
+ * "about 1 px wide" of docs/specs/N64P-5-prd.yaml's US-4 acceptance criteria, and thin
+ * enough that the stars drawn over it after this stage still read as points. */
+#define STARS_LINE_HALF_WIDTH 0.5f
+
+/* Whether the frame queues the stick figures at all: the state of the C-down toggle,
+ * on by default so the opening view is the line-drawn field docs/PLAN.md describes
+ * before a single button is pressed (docs/specs/N64P-5-prd.yaml's reliability
+ * constraint).  File scope rather than a local of the frame loop because the toggle is
+ * the one thing that has to carry over from one frame to the next, exactly like the
+ * stage ticks below it.  Only the line stage hangs off this flag: the stars, the frame
+ * time text, the stage timing and the stick pan are drawn the same way with the lines
+ * off as with them on (docs/specs/N64P-5-prd.yaml's "toggling lines off reproduces the
+ * pre-ticket picture exactly").
+ *
+ * Its initialiser is the measurement knob rom/Makefile names LINES (its own default 1, so
+ * `make rom` builds the ROM that opens with the stick figures drawn), and
+ * `make rom LINES=0` builds one whose first frame already skips the line stage without
+ * anybody pressing C-down on an emulated console mid-capture.  The knob is the initialiser
+ * and nothing else: the C-down branch below still flips this same flag in every build, and
+ * LINES_DEFAULT names no stage, no clip and no draw call, so it is a measurement aid rather
+ * than a player-facing feature. */
+
+#ifndef LINES_DEFAULT
+#define LINES_DEFAULT 1
+#endif
+
+static int g_lines_on = LINES_DEFAULT;
 
 /* The fixed night: 2026-11-29T03:00:00Z, the instant
  * docs/specs/N64P-3-prd.yaml fixes for part 1, over Beacon, NY. */
@@ -199,6 +321,29 @@ static struct star_view g_view = {
  * Static and aligned like the three tables above, because the frame loop allocates
  * nothing. */
 static struct star_screen g_star_screen[STARS_MAX_RECORDS] __attribute__((aligned(8)));
+
+/* The stick figures' half of the same cache: where segment i of g_segments lands on
+ * the screen for the look direction in g_view_stamp, i.e. one struct
+ * star_segment_screen per segment, in the segment table's own order, sized
+ * CONSTELLATIONS_MAX_RECORDS so a full segment table has a slot per segment.
+ *
+ * It is a separate table from g_star_screen because a segment is not a star: the
+ * render layer projects a segment as a pair of endpoints and decides the whole-
+ * segment rule (src/render/starfield.h), so what the frame caches for it is both
+ * screen coordinates plus the drawable flag rather than one position.  The index is
+ * the segment index all the same, so segment i's endpoints in g_segment_endpoints
+ * at 2 * i and 2 * i + 1 land in the slot of the same i.
+ *
+ * The cache holds the segment table for exactly the same look direction, and for
+ * exactly the same reason, the star table does: a stick figure is made of endpoints
+ * the night never moves, so its screen place depends on nothing but the look
+ * direction it was seen through.  docs/specs/N64P-5-prd.yaml states this as the
+ * rule -- lines reuse g_view_stamp and g_view_cache_valid, and the segment table is
+ * rebuilt only when the cached view is stale, never per frame while idle -- which is
+ * why there is no second stamp and no second validity flag here. */
+static struct star_segment_screen g_segment_screen[CONSTELLATIONS_MAX_RECORDS]
+    __attribute__((aligned(8)));
+
 static struct star_view g_view_stamp;
 static int g_view_cache_valid;
 
@@ -291,7 +436,9 @@ static int g_view_cache_valid;
 /* The tick the last timing line was measured at: the gate above compares every
  * frame against it and moves it to that frame's own start tick when it logs, so
  * the window is one second of frame starts and the cost of debugf itself falls
- * outside the window it is gating. */
+ * outside the window it is gating.  main() sets it once before the first frame,
+ * which is what keeps the startup stage lines ahead of the measurement lines;
+ * see the anchor above the frame loop. */
 static uint32_t g_tick_last_timing_log;
 
 /* The stage ticks of the frame that last logged, i.e. the last measurement this
@@ -516,6 +663,110 @@ static void catalog_load(void)
     g_star_count = record_count;
 }
 
+/* Converts the file-order bytes dfs_read put into g_segments into host-order
+ * records, on the same rule catalog_convert follows: each record's bytes are
+ * copied out before its fields are written, so a record never reads bytes its own
+ * conversion has already overwritten. */
+static void constellation_convert(int count)
+{
+    const uint8_t *raw = (const uint8_t *)g_segments;
+
+    for (int i = 0; i < count; i++) {
+        uint8_t bytes[CONSTELLATIONS_RECORD_BYTES];
+
+        memcpy(bytes, raw + (size_t)i * CONSTELLATIONS_RECORD_BYTES, sizeof(bytes));
+        g_segments[i].ra1_degrees = le_f32(bytes);
+        g_segments[i].dec1_degrees = le_f32(bytes + 4);
+        g_segments[i].ra2_degrees = le_f32(bytes + 8);
+        g_segments[i].dec2_degrees = le_f32(bytes + 12);
+    }
+}
+
+/* ---------------------------------------------------------------------------
+ * Loading the stick figures: the header first, and the records only once the
+ * header has been believed.
+ *
+ * The checks are the ones docs/specs/N64P-5-prd.yaml's api_contracts names for
+ * constellations.bin -- magic, version, record size, the reserved flags the format
+ * writes as 0, count-versus-size consistency, a zero count and an over-cap count --
+ * and they are the same ones,
+ * in the same order and the same fail(headline, detail) style, catalog_load
+ * applies to stars.bin: a wrong record size would slice the segments at the wrong
+ * stride, and a count that does not follow from dfs_size would read past the end
+ * of the file or leave segments unread, either of which would draw a line between
+ * coordinates that were never packed.
+ * ------------------------------------------------------------------------- */
+
+static void constellation_load(void)
+{
+    uint8_t header[CONSTELLATIONS_HEADER_BYTES];
+    int handle;
+    int size;
+    int record_count;
+    int body_bytes;
+
+    handle = dfs_open(CONSTELLATIONS_PATH);
+    if (handle < 0) {
+        fail("constellations.bin missing",
+             "dfs_open returned no handle for constellations.bin");
+    }
+
+    size = dfs_size((uint32_t)handle);
+    if (size < CONSTELLATIONS_HEADER_BYTES) {
+        fail("constellations.bin too short",
+             "the file is shorter than its 16-byte header");
+    }
+
+    if (dfs_read(header, 1, CONSTELLATIONS_HEADER_BYTES, (uint32_t)handle)
+        != CONSTELLATIONS_HEADER_BYTES) {
+        fail("constellations.bin unreadable", "the header bytes could not be read");
+    }
+    if (memcmp(header, CONSTELLATIONS_MAGIC, sizeof(CONSTELLATIONS_MAGIC) - 1) != 0) {
+        fail("constellations.bin is not a packed line set", "the magic is not N64C");
+    }
+    if (le_u16(header + 4) != CONSTELLATIONS_FORMAT_VERSION) {
+        fail("constellations.bin has another version",
+             "this ROM reads version 1 only");
+    }
+    if (le_u16(header + 6) != CONSTELLATIONS_RECORD_BYTES) {
+        fail("constellations.bin has another record size",
+             "this ROM reads 16-byte records only");
+    }
+    if (le_u32(header + 12) != CONSTELLATIONS_RESERVED_FLAGS) {
+        fail("constellations.bin has reserved flags",
+             "the header's reserved flags are not the 0 this format writes");
+    }
+
+    body_bytes = size - CONSTELLATIONS_HEADER_BYTES;
+    if (body_bytes % CONSTELLATIONS_RECORD_BYTES != 0) {
+        fail("constellations.bin is truncated", "the records do not fill a whole record");
+    }
+    record_count = (int)le_u32(header + 8);
+    if (record_count != body_bytes / CONSTELLATIONS_RECORD_BYTES) {
+        fail("constellations.bin count does not match its size",
+             "record_count is not (file size - 16) / record_size");
+    }
+    if (record_count <= 0) {
+        fail("constellations.bin has no records", "there are no segments to draw");
+    }
+    if (record_count > CONSTELLATIONS_MAX_RECORDS) {
+        fail("constellations.bin has too many records", "this ROM holds at most 1024");
+    }
+
+    if (dfs_read(g_segments, CONSTELLATIONS_RECORD_BYTES, record_count,
+                 (uint32_t)handle)
+        != record_count * CONSTELLATIONS_RECORD_BYTES) {
+        fail("constellations.bin is truncated", "fewer record bytes than the header says");
+    }
+
+    /* The read is complete, so the handle has nothing left to give.  The failure
+     * paths above never get here: fail() holds its error frame forever. */
+    dfs_close((uint32_t)handle);
+
+    constellation_convert(record_count);
+    g_segment_count = record_count;
+}
+
 /* ---------------------------------------------------------------------------
  * The night, computed once.
  * ------------------------------------------------------------------------- */
@@ -545,6 +796,51 @@ static void sky_precompute(void)
         g_sky_stars[g_sky_star_count].altaz = horizon;
         g_sky_stars[g_sky_star_count].vmag = g_stars[i].vmag;
         g_sky_star_count++;
+    }
+}
+
+/* One packed endpoint of a stick figure, into the site frame at the fixed
+ * instant: the degrees-to-hours conversion the packed RA needs before
+ * sky_precess (which takes hours, and docs/specs/N64P-5-prd.yaml's data model
+ * keeps degrees on disk), the one sky_precess call from J2000 to the equator and
+ * equinox of the date, the one horizon conversion, and the unit vector the frame
+ * loop projects through -- starfield_unit_vector, the same star render path
+ * draw_precompute builds a star's vector with, so a segment endpoint and a star
+ * land in one and the same frame.
+ *
+ * The classification is kept rather than used to drop the endpoint, which is
+ * where a stick figure differs from a star: sky_precompute can throw a below-
+ * horizon star away because nothing about it is ever drawn, while the segment it
+ * belongs to still has its other endpoint, and src/render/starfield.h's
+ * whole-segment rule is what skips the segment on the strength of this flag. */
+static void endpoint_precompute(float ra_degrees, float dec_degrees,
+                                struct constellation_endpoint *out)
+{
+    struct sky_radec of_date;
+    struct sky_altaz horizon;
+
+    sky_precess(ra_degrees / 15.0f, dec_degrees, &g_time, &of_date);
+    horizon = sky_altaz_from_equatorial(of_date.ra_hours, of_date.dec_degrees,
+                                        &g_time, &SKY_OBSERVER_BEACON);
+    starfield_unit_vector(horizon.altitude_degrees, horizon.azimuth_degrees,
+                          &out->vector);
+    out->above_horizon = horizon.altitude_degrees > 0.0f;
+}
+
+/* The stick figures of the night, computed once, in exactly the shape
+ * sky_precompute gives the stars: the one fixed instant is already in g_time, and
+ * every packed endpoint is precessed here -- one sky_precess per endpoint, twice
+ * per segment -- and never again.  A frame of a run that re-precessed them would
+ * pay the same precession and the same horizon conversion 60 times a second for
+ * coordinates the night never moves, which is the cost this whole startup stage
+ * exists to take out of the frame loop. */
+static void constellation_precompute(void)
+{
+    for (int i = 0; i < g_segment_count; i++) {
+        endpoint_precompute(g_segments[i].ra1_degrees, g_segments[i].dec1_degrees,
+                            &g_segment_endpoints[2 * i]);
+        endpoint_precompute(g_segments[i].ra2_degrees, g_segments[i].dec2_degrees,
+                            &g_segment_endpoints[2 * i + 1]);
     }
 }
 
@@ -671,7 +967,20 @@ static void draw_precompute(void)
  * paths over the packed catalog is what tests/c/pipeline_main.c compares).  A reused
  * cache leaves g_basis and g_star_screen exactly as the frame that built them left
  * them, which is the whole point of the cache and the reason a frame with the stick
- * at rest projects nothing at all. */
+ * at rest projects nothing at all.
+ *
+ * The rebuild is both tables at once: after the stars, one
+ * starfield_project_segment_vector per loaded segment through the same g_basis, from
+ * the two precessed endpoint vectors constellation_precompute built at startup, into
+ * the slot of the same index in g_segment_screen.  One basis for the frame is what
+ * makes that free -- the segments need no trig of their own, no second basis and no
+ * second look direction, and the whole-segment rule the render layer applies there
+ * (src/render/starfield.h) is decided from the endpoint vectors, not from anything
+ * this function recomputes.  It is inside the same early exit for the same reason: a
+ * frame whose look direction did not move re-projects no segments either, so the
+ * steady-state cost of the stick figures is the drawing of cached coordinates and
+ * nothing else (docs/specs/N64P-5-prd.yaml: "the segment screen table is rebuilt only
+ * when the cached view is stale, never per frame while idle"). */
 static void view_cache_refresh(void)
 {
     if (g_view_cache_valid && g_view.azimuth_degrees == g_view_stamp.azimuth_degrees &&
@@ -685,8 +994,99 @@ static void view_cache_refresh(void)
         starfield_project_vector(&g_star_draw[i].vector, &g_basis, &g_star_screen[i]);
     }
 
+    /* The segments are projected only while the stick figures are on: with the lines
+     * hidden -- by C-down or by the LINES=0 build the measurements are taken with --
+     * nothing reads g_segment_screen this frame, so projecting it would make the
+     * lines-off frame pay for line maths the frame does not draw.  A toggle invalidates
+     * the cache, so the frame that turns the lines back on re-projects them. */
+    if (g_lines_on) {
+        for (int i = 0; i < g_segment_count; i++) {
+            starfield_project_segment_vector(&g_segment_endpoints[2 * i].vector,
+                                             &g_segment_endpoints[2 * i + 1].vector,
+                                             &g_basis, &g_segment_screen[i]);
+        }
+    }
+
     g_view_stamp = g_view;
     g_view_cache_valid = 1;
+}
+
+/* Every drawable stick-figure segment of the frame, as one thin quad.
+ *
+ * rdpq has no line primitive (docs/specs/N64P-5-prd.yaml's constraint), so a segment is
+ * drawn as a quad made of two rdpq_triangle calls in the TRIFMT_FILL format that
+ * rdpq_tri.h documents as the solid-filled triangle taking a (float){X, Y} pair per
+ * vertex: the quad's two long edges are the segment itself moved STARS_LINE_HALF_WIDTH
+ * to either side of itself, which is the 1 px wide line the US-4 criteria ask for.
+ * The quad is not axis-aligned -- a stick figure runs in any direction -- so the
+ * perpendicular offset is the segment's unit normal times that half width, and the two
+ * triangles tile the quad from its four corners rather than overlapping on a diagonal.
+ *
+ * The mode is the standard one with the flat combiner and one primitive colour, set once
+ * for the whole stage rather than per segment: every line of the frame is the same
+ * colour, so the primitive colour is a per-frame state here.  rdpq_set_mode_fill is
+ * restored by the frame loop right after this returns, before draw_stars, so the star
+ * rectangles and the frame-time text still run in the fill mode they were written for.
+ *
+ * Like draw_stars, this stage projects nothing: it reads the cached screen pair
+ * view_cache_refresh wrote for this look direction, and it queues nothing for a segment
+ * the render layer did not mark drawable -- the culled (behind the view), below-horizon
+ * and out-of-band ends are all already decided there (src/render/starfield.h), and the
+ * guard-band check is re-applied here because starfield_segment_in_guard_band documents
+ * itself as what the draw stage consults "on the coordinates it is about to convert to
+ * fixed point".  Coordinates outside the 320x240 screen are left alone on purpose: the
+ * RDP scissor clips them, so a line runs off the edge instead of vanishing when a star
+ * nears it (the same spec Decision). */
+static void draw_constellations(void)
+{
+    rdpq_mode_combiner(RDPQ_COMBINER_FLAT);
+    rdpq_set_prim_color(RGBA32(STARS_LINE_R, STARS_LINE_G, STARS_LINE_B, 255));
+
+    for (int i = 0; i < g_segment_count; i++) {
+        const struct star_segment_screen segment = g_segment_screen[i];
+        float dx;
+        float dy;
+        float length;
+        float offset_x;
+        float offset_y;
+        float start_left[2];
+        float start_right[2];
+        float end_left[2];
+        float end_right[2];
+
+        if (!segment.drawable) {
+            continue;
+        }
+        if (!starfield_segment_in_guard_band(&segment)) {
+            continue;
+        }
+
+        dx = segment.end_x - segment.start_x;
+        dy = segment.end_y - segment.start_y;
+        length = sky_sqrtf(dx * dx + dy * dy);
+
+        /* A segment whose two endpoints project onto the same point has no direction to
+         * take a normal from, and a quad of zero width would draw nothing anyway; it is
+         * skipped rather than divided by. */
+        if (length <= 0.0f) {
+            continue;
+        }
+
+        offset_x = (dy / length) * STARS_LINE_HALF_WIDTH;
+        offset_y = (-dx / length) * STARS_LINE_HALF_WIDTH;
+
+        start_left[0] = segment.start_x + offset_x;
+        start_left[1] = segment.start_y + offset_y;
+        start_right[0] = segment.start_x - offset_x;
+        start_right[1] = segment.start_y - offset_y;
+        end_left[0] = segment.end_x + offset_x;
+        end_left[1] = segment.end_y + offset_y;
+        end_right[0] = segment.end_x - offset_x;
+        end_right[1] = segment.end_y - offset_y;
+
+        rdpq_triangle(&TRIFMT_FILL, start_left, end_left, end_right);
+        rdpq_triangle(&TRIFMT_FILL, start_right, end_right, start_left);
+    }
 }
 
 /* Every visible star of the night, as a filled rectangle.
@@ -772,9 +1172,15 @@ int main(void)
     }
     catalog_load();
     debugf("%s: records=%d\n", STAGE_LOG_CATALOG, g_star_count);
+    constellation_load();
     sky_precompute();
     debugf("%s: above_horizon=%d of %d\n", STAGE_LOG_SKY, g_sky_star_count,
            g_star_count);
+
+    /* The stick figures get the same startup treatment the stars got above: the
+     * instant sky_precompute built is the one their endpoints are precessed to,
+     * so this runs after it and before any frame is drawn. */
+    constellation_precompute();
 
     /* The night's fixed half of the draw maths, once the night itself is known:
      * every kept star gets its direction, its point size and its grey here, so
@@ -786,9 +1192,19 @@ int main(void)
      * frame would bury both in a stream of lines. */
     int first_frame = 1;
 
+    /* The once-per-second window is anchored here, at the entry to the frame loop,
+     * rather than left counting from boot.  Startup is where the catalog is read, the
+     * sky is precessed, and docs/specs/N64P-5-prd.yaml puts the precession of every
+     * constellation endpoint; a window that starts at boot lets that startup work make
+     * the very first frame a measurement frame, and the log then puts the first frame's
+     * own startup line between the stage timing lines -- and the pan lines printed on
+     * them -- that the gates read as one consecutive run. */
+    g_tick_last_timing_log = TICKS_READ();
+
     while (1) {
         surface_t *surface = display_get();
         joypad_inputs_t inputs;
+        joypad_buttons_t pressed;
         float delta_time;
         float stick_azimuth;
         float stick_altitude;
@@ -800,6 +1216,29 @@ int main(void)
 
         joypad_poll();
         inputs = joypad_get_inputs(JOYPAD_PORT_1);
+
+        /* C-down toggles the stick figures on and off.  The button reading is the
+         * transition one -- joypad.h:563 declares joypad_get_buttons_pressed as the
+         * buttons that went from released to pressed during this frame -- so one press
+         * flips g_lines_on once and a button held through several frames flips it once,
+         * because the later frames report the button as held rather than as pressed.
+         * That is why no previous-button static is kept here: the transition API already
+         * is the edge detector, and a hand-rolled copy of it would be a second state to
+         * keep in step with joypad_poll (docs/specs/N64P-5-prd.yaml's Decision).
+         *
+         * The stick axes above stay untouched: panning the sky is not a way to hide the
+         * lines, so the toggle lives in a button branch of its own. */
+        pressed = joypad_get_buttons_pressed(JOYPAD_PORT_1);
+        if (pressed.c_down) {
+            g_lines_on = !g_lines_on;
+
+            /* The line stage projects from the view cache only while the lines are on,
+             * so the frame that turns them on has to be allowed to rebuild it: the stamp
+             * may still name the look direction the cache holds, while the segment half of
+             * that cache has been left alone for every frame the lines were hidden. */
+            g_view_cache_valid = 0;
+        }
+
         /* The frame's own time, for both the pan and the readout.  This is a
          * libdragon preview API: rom/Makefile gets it because n64.mk:8 defaults
          * LIBDRAGON_PREVIEW to 2, which is the value that declares it usable
@@ -822,12 +1261,14 @@ int main(void)
 
         /* The frame's projection stage: move the look direction, then let the view
          * cache decide whether this frame has to see the field through a new look
-         * direction at all.  When it does, view_cache_refresh rebuilds g_basis from
-         * g_view once and re-projects every kept star through it -- the frame's only
-         * view maths, and the reason the frame loop does no trig per star (docs/
-         * specs/N64P-9-prd.yaml "Steady-state per-star work").  When the look
-         * direction is the one the cache already holds, it returns having read two
-         * floats, and this frame projects nothing. */
+          * direction at all.  When it does, view_cache_refresh rebuilds g_basis from
+          * g_view once and re-projects every kept star and every loaded segment through
+          * it -- the frame's only view maths, and the reason the frame loop does no trig
+          * per star or per segment (docs/specs/N64P-9-prd.yaml "Steady-state per-star
+          * work", docs/specs/N64P-5-prd.yaml's rule that the segment table is rebuilt
+          * only when the cached view is stale).  When the look
+          * direction is the one the cache already holds, it returns having read two
+          * floats, and this frame projects nothing. */
         view_cache_refresh();
 
         /* The projection stage ends here: what precedes this read is the look
@@ -837,9 +1278,20 @@ int main(void)
         g_ticks_proj = TICKS_DISTANCE(frame_tick, proj_tick);
 
         /* The pattern savedoodle.c draws: attach and clear (which fills the
-         * surface with opaque black), fill-mode rectangles for the stars, then
-         * hand the surface to the VI. */
+         * surface with opaque black), the stick figures as thin quads in the standard
+         * mode with the flat combiner, fill-mode rectangles for the stars, then hand the
+         * surface to the VI.  The lines come first so the stars overwrite the crossings
+         * (docs/specs/N64P-5-prd.yaml's US-4 ordering), and fill mode is re-entered
+         * before them rather than left over from the previous frame's text pass.  The
+         * line stage is the one the C-down toggle switches: with g_lines_on 0 the frame
+         * queues no triangle at all and is the pre-ticket frame, so standard mode is
+         * still entered -- it is the mode the frame is written for, and skipping it for
+         * one stage would make the draw order depend on the toggle. */
         rdpq_attach_clear(surface, NULL);
+        rdpq_set_mode_standard();
+        if (g_lines_on) {
+            draw_constellations();
+        }
         rdpq_set_mode_fill(RGBA32(0, 0, 0, 255));
         draw_stars();
 
