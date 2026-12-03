@@ -59,6 +59,18 @@
  *      magnitude-scaled size and coordinates agreeing within PAIR_TOLERANCE_PX.
  *      argv[1] is the path to that stars.bin, and a missing or malformed one is a
  *      failure rather than a skipped section.
+ *  10. the whole-segment rule of PRD N64P-5 "Whole-segment skipping", over eight
+ *      endpoint pairs at the opening view: want=%d is the harness's own answer -- a
+ *      forward component clearly positive at both endpoints, a positive site-frame up
+ *      component at both endpoints, and both projected pairs inside the guard band the
+ *      header names -- and got=%d is what starfield_project_segment_vector answered.
+ *      The two must agree with each other and with the answer the case states; a
+ *      drawable segment must carry the coordinates starfield_project_vector gave the
+ *      two endpoints bit for bit; a skipped one must carry 0 in all four; the band
+ *      predicate must agree with the harness's own reading of the header's bounds; and
+ *      the rule each case is built to trip really is tripped by the endpoint it names
+ *      -- including the edge case, which is off the 320x240 rectangle, inside the
+ *      guard band, and drawable.
  *
  * Exit status 0 means every one of those held.  The lines are also the data the
  * Python gate compares against its oracle.
@@ -1028,6 +1040,227 @@ static void run_catalog_cases(int argc, char **argv)
     printf("catalog mismatches %d of %d\n", mismatches, above_horizon);
 }
 
+/* The segment cases (docs/specs/N64P-5-prd.yaml "Whole-segment skipping"): pairs
+ * of endpoint places at one look direction, written so that every rule of the
+ * whole-segment decision has a case of its own -- one case per rule failing at
+ * the first endpoint, one per rule failing at the second, one pair that must stay
+ * drawable with an endpoint past the screen edge, and a clean pair.  Every endpoint
+ * is an alt/az place because that is how a precessed endpoint reaches the render
+ * layer: as a site-frame struct star_unit_vector. */
+#define SEG_BOTH (-1)
+#define SEG_RULE_NONE 0
+#define SEG_RULE_CULL 1
+#define SEG_RULE_HORIZON 2
+#define SEG_RULE_BAND 3
+#define SEG_RULE_EDGE 4
+
+static const char *const SEG_KIND_NAMES[] = {
+    "clean", "edge", "cull_start", "cull_end", "horizon_start",
+    "horizon_end", "band_start", "band_end",
+};
+
+/* The look direction the segments are projected at: rom/main.c's opening view
+ * again, so an endpoint's site-frame altitude and its position on the screen are
+ * both in play in the same case. */
+static const struct star_view k_segment_view = {
+    .azimuth_degrees = 180.0f,
+    .altitude_degrees = 30.0f,
+};
+
+/* The screen rectangle the harness measures the edge case against, restated here
+ * from the PRD rather than from src/render/starfield.c's private bounds: the point
+ * of the edge case is that the segment rule does not consult these numbers. */
+#define SEG_SCREEN_MAX_X 319.0f
+#define SEG_SCREEN_MAX_Y 239.0f
+
+struct SegCase {
+    int kind;          /* index into SEG_KIND_NAMES */
+    int endpoint;      /* the endpoint the case makes fail: 0, 1, or SEG_BOTH */
+    int rule;          /* SEG_RULE_*: which rule that endpoint must trip */
+    int want_drawable; /* what the whole-segment rule must answer */
+    float start_altitude;
+    float start_azimuth;
+    float end_altitude;
+    float end_azimuth;
+};
+
+static const struct SegCase SEG_CASES[] = {
+    /* kind, endpoint, rule, want, start alt/az, end alt/az */
+    {0, SEG_BOTH, SEG_RULE_NONE, 1, 36.0f, 172.0f, 24.0f, 188.0f},
+    /* start projects at column ~352: past the screen edge, inside the guard band,
+     * in front of the view and above the horizon, so the segment stays drawable. */
+    {1, 0, SEG_RULE_EDGE, 1, 30.0f, 240.0f, 30.0f, 180.0f},
+    /* azimuth 0 against a look azimuth of 180: 180 degrees away, forward component
+     * clearly negative, so the whole segment is skipped with zeroed coordinates. */
+    {2, 0, SEG_RULE_CULL, 0, 30.0f, 0.0f, 30.0f, 180.0f},
+    /* the same cull at the other endpoint, at an altitude the start does not share. */
+    {3, 1, SEG_RULE_CULL, 0, 30.0f, 180.0f, 45.0f, 0.0f},
+    /* 3 degrees below the horizon but in front of the view and inside both the
+     * screen and the guard band: the horizon rule alone skips it. */
+    {4, 0, SEG_RULE_HORIZON, 0, -3.0f, 180.0f, 40.0f, 180.0f},
+    /* exactly on the horizon: up is 0, and 0 is not above the horizon -- the same
+     * keep rule the star path applies to an alt/az place. */
+    {5, 1, SEG_RULE_HORIZON, 0, 35.0f, 175.0f, 0.0f, 180.0f},
+    /* 1 degree above the horizon and 89.5 degrees from the look direction: in front
+     * of the view, above the horizon, and at a coordinate far past the guard band. */
+    {6, 0, SEG_RULE_BAND, 0, 1.0f, 90.0f, 30.0f, 180.0f},
+    /* the same near-asymptote endpoint at the other end of the segment. */
+    {7, 1, SEG_RULE_BAND, 0, 30.0f, 180.0f, 1.0f, 270.0f},
+};
+
+#define SEG_CASE_COUNT ((int)(sizeof(SEG_CASES) / sizeof((SEG_CASES)[0])))
+
+/* The band test the harness holds starfield_segment_in_guard_band against, written
+ * from the bounds the header names rather than from the function being checked. */
+static int band_is_inside(float x, float y)
+{
+    return x >= STARFIELD_GUARD_BAND_MIN_X && x <= STARFIELD_GUARD_BAND_MAX_X
+           && y >= STARFIELD_GUARD_BAND_MIN_Y && y <= STARFIELD_GUARD_BAND_MAX_Y;
+}
+
+static int segment_endpoint_is_in_front(const struct star_unit_vector *vec,
+                                        const struct star_basis *basis)
+{
+    return enu_cross_dot(vec, &basis->forward) > PAIR_CULL_FORWARD_EPSILON;
+}
+
+static int segment_endpoint_is_above_horizon(const struct star_unit_vector *vec)
+{
+    return vec->up > 0.0f;
+}
+
+static int segment_is_off_the_screen(const struct star_screen *start,
+                                     const struct star_screen *end)
+{
+    return start->x < 0.0f || start->x > SEG_SCREEN_MAX_X || start->y < 0.0f
+           || start->y > SEG_SCREEN_MAX_Y || end->x < 0.0f || end->x > SEG_SCREEN_MAX_X
+           || end->y < 0.0f || end->y > SEG_SCREEN_MAX_Y;
+}
+
+static int segment_coordinates_are_zero(const struct star_segment_screen *segment)
+{
+    return segment->start_x == 0.0f && segment->start_y == 0.0f
+           && segment->end_x == 0.0f && segment->end_y == 0.0f;
+}
+
+static int segment_coordinates_are_finite(const struct star_segment_screen *segment)
+{
+    return isfinite(segment->start_x) && isfinite(segment->start_y)
+           && isfinite(segment->end_x) && isfinite(segment->end_y);
+}
+
+static void run_segment_cases(void)
+{
+    int index;
+    int mismatches = 0;
+
+    for (index = 0; index < SEG_CASE_COUNT; ++index) {
+        const struct SegCase *cas = &SEG_CASES[index];
+        struct star_basis basis;
+        struct star_unit_vector start;
+        struct star_unit_vector end;
+        struct star_screen start_screen;
+        struct star_screen end_screen;
+        struct star_segment_screen raw;
+        struct star_segment_screen segment;
+        float start_forward;
+        float end_forward;
+        int band_start;
+        int band_end;
+        int want;
+        int bad;
+
+        starfield_build_basis(&k_segment_view, &basis);
+        starfield_unit_vector(cas->start_altitude, cas->start_azimuth, &start);
+        starfield_unit_vector(cas->end_altitude, cas->end_azimuth, &end);
+
+        /* The endpoints projected on their own first: a drawable segment must land on
+         * exactly these pixels, and the rules are decided on these coordinates. */
+        starfield_project_vector(&start, &basis, &start_screen);
+        starfield_project_vector(&end, &basis, &end_screen);
+
+        start_forward = enu_cross_dot(&start, &basis.forward);
+        end_forward = enu_cross_dot(&end, &basis.forward);
+        band_start = band_is_inside(start_screen.x, start_screen.y);
+        band_end = band_is_inside(end_screen.x, end_screen.y);
+
+        raw.start_x = start_screen.x;
+        raw.start_y = start_screen.y;
+        raw.end_x = end_screen.x;
+        raw.end_y = end_screen.y;
+        raw.drawable = 0;
+
+        want = segment_endpoint_is_in_front(&start, &basis)
+               && segment_endpoint_is_in_front(&end, &basis)
+               && segment_endpoint_is_above_horizon(&start)
+               && segment_endpoint_is_above_horizon(&end) && band_start && band_end;
+
+        starfield_project_segment_vector(&start, &end, &basis, &segment);
+
+        printf("segment index=%d kind=%s view_az=%.6f view_alt=%.6f s_alt=%.6f"
+               " s_az=%.6f s_fwd=%.6f s_up=%.6f s_x=%.6f s_y=%.6f e_alt=%.6f"
+               " e_az=%.6f e_fwd=%.6f e_up=%.6f e_x=%.6f e_y=%.6f band0=%d band1=%d"
+               " want=%d got=%d got_sx=%.6f got_sy=%.6f got_ex=%.6f got_ey=%.6f\n",
+               index, SEG_KIND_NAMES[cas->kind], k_segment_view.azimuth_degrees,
+               k_segment_view.altitude_degrees, cas->start_altitude, cas->start_azimuth,
+               (double)start_forward, (double)start.up, (double)start_screen.x,
+               (double)start_screen.y, cas->end_altitude, cas->end_azimuth,
+               (double)end_forward, (double)end.up, (double)end_screen.x,
+               (double)end_screen.y, band_start, band_end, want, segment.drawable,
+               (double)segment.start_x, (double)segment.start_y, (double)segment.end_x,
+               (double)segment.end_y);
+
+        bad = segment.drawable != cas->want_drawable || want != cas->want_drawable
+              || !segment_coordinates_are_finite(&raw)
+              || starfield_segment_in_guard_band(&raw) != (band_start && band_end)
+              || (segment.drawable && (segment.start_x != start_screen.x
+                                       || segment.start_y != start_screen.y
+                                       || segment.end_x != end_screen.x
+                                       || segment.end_y != end_screen.y
+                                       || !segment_coordinates_are_finite(&segment)
+                                       || !band_is_inside(segment.start_x, segment.start_y)
+                                       || !band_is_inside(segment.end_x, segment.end_y)))
+              || (!segment.drawable
+                  && !segment_coordinates_are_zero(&segment));
+
+        switch (cas->rule) {
+        case SEG_RULE_NONE:
+            break;
+        case SEG_RULE_CULL:
+            bad = bad || (cas->endpoint == 0 ? start_forward > PAIR_CULL_FORWARD_EPSILON
+                                             : end_forward > PAIR_CULL_FORWARD_EPSILON);
+            break;
+        case SEG_RULE_HORIZON:
+            bad = bad || (cas->endpoint == 0 ? segment_endpoint_is_above_horizon(&start)
+                                             : segment_endpoint_is_above_horizon(&end));
+            break;
+        case SEG_RULE_BAND:
+            bad = bad || (cas->endpoint == 0 ? band_start : band_end);
+            break;
+        case SEG_RULE_EDGE:
+            bad = bad || !segment_is_off_the_screen(&start_screen, &end_screen)
+                  || !band_start || want != 1;
+            break;
+        default:
+            bad = 1;
+            break;
+        }
+
+        if (bad) {
+            ++mismatches;
+            ++failures;
+            printf("segment mismatch index=%d kind=%s endpoint=%d rule=%d want=%d"
+                   " got=%d s_fwd=%.6f s_up=%.6f e_fwd=%.6f e_up=%.6f band0=%d"
+                   " band1=%d\n",
+                   index, SEG_KIND_NAMES[cas->kind], cas->endpoint, cas->rule, want,
+                   segment.drawable, (double)start_forward, (double)start.up,
+                   (double)end_forward, (double)end.up, band_start, band_end);
+        }
+    }
+
+    printf("segment mismatches %d of %d\n", mismatches, SEG_CASE_COUNT);
+}
+
 int main(int argc, char **argv)
 {
     run_projection_cases();
@@ -1037,6 +1270,7 @@ int main(int argc, char **argv)
     run_basis_cases();
     run_view_cases();
     run_magnitude_cases();
+    run_segment_cases();
     run_catalog_cases(argc, argv);
     printf("starfield mismatches %d\n", failures);
     return failures == 0 ? 0 : 1;

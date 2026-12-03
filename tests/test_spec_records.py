@@ -32,7 +32,7 @@ SPECS_README = SPECS_DIR / "README.md"
 TICKET_ARTIFACTS = ROOT / ".ticket"
 
 # The recorded tickets: the index rows and the spec copies must move together.
-RECORDED_TICKETS = ("N64P-3", "N64P-4", "N64P-9")
+RECORDED_TICKETS = ("N64P-3", "N64P-4", "N64P-9", "N64P-5")
 
 # The one-sentence summary each index row carries, as approved for that ticket.
 EXPECTED_SUMMARY = {
@@ -46,6 +46,13 @@ EXPECTED_SUMMARY = {
         "precomputed star vectors, a cull before division, cached redraws when the "
         "view is idle, and conditional brightness batching toward 60 fps."
     ),
+    "N64P-5": (
+        "Packs d3-celestial constellation stick figures into a documented compact "
+        "constellations.bin shipped in DragonFS, projects both segment ends through "
+        "N64P-9's cached view projection, draws thin dim rdpq line quads that skip "
+        "segments with a culled or below-horizon endpoint, toggles them with C-down, "
+        "and reports frame time with lines on and off."
+    ),
 }
 
 # The title each index row carries for its ticket.
@@ -53,6 +60,7 @@ EXPECTED_TITLE = {
     "N64P-3": "First ROM: packed star catalog and a pannable star field",
     "N64P-4": "Emulator smoke test (ares screenshot) and hardware fixes",
     "N64P-9": "60 fps star field: measure and cut per-frame cost",
+    "N64P-5": "Coloured stars and constellation lines (build order step 4, part 1)",
 }
 
 # SHA-256 of every committed spec copy, taken from the `.ticket/` artifacts at
@@ -64,6 +72,8 @@ RECORDED_SHA256 = {
     "N64P-4-interview.yaml": "04e55df48d2cdb7d833da0d1a04d99012549317cac28dd652e57fdffeadd3254",
     "N64P-9-prd.yaml": "b92bbe9c26d13c69e16421dc3b91995af2af45c2f730b92c158702f5addcd1fc",
     "N64P-9-interview.yaml": "86b837881960b6d2384f93d181a6f44b5d0c00021ecd238a0c2b739f00f459aa",
+    "N64P-5-prd.yaml": "4c400d1e94f821a1d5e492f705e283042b60d1170c2f5b11948c7c46bbc2e4c4",
+    "N64P-5-interview.yaml": "6b8e57278dc4afee946a49fcb00a5fe72d329f492dcde95d982e21bcfe900417",
 }
 
 TICKET_ID_RE = re.compile(r"N64P-\d+")
@@ -105,6 +115,15 @@ def test_specs_readme_n64p9_row_is_present_and_approved() -> None:
     cells = _index_rows()["N64P-9"]
     assert cells[1] == EXPECTED_TITLE["N64P-9"], cells
     assert cells[2] == EXPECTED_SUMMARY["N64P-9"], cells
+
+
+def test_specs_readme_n64p5_row_is_present_and_approved() -> None:
+    """The acceptance criterion itself: grep -q '^| N64P-5 |' docs/specs/README.md."""
+    text = SPECS_README.read_text(encoding="utf-8")
+    assert any(line.startswith("| N64P-5 |") for line in text.splitlines()), text
+    cells = _index_rows()["N64P-5"]
+    assert cells[1] == EXPECTED_TITLE["N64P-5"], cells
+    assert cells[2] == EXPECTED_SUMMARY["N64P-5"], cells
 
 
 def test_adding_a_row_leaves_the_earlier_rows_untouched() -> None:
