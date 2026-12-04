@@ -1,0 +1,359 @@
+schema_version: 1
+ticket_id: N64P-13
+artifact: prd
+status: approved
+source_interview:
+  content_sha256: 515111d83c8598cd99cdfdd0fb2a5207871676c3c9009afdcc08ee61c82298df
+product:
+  problem_statement: >-
+    The render layer (src/render/starfield.c and starfield.h, ~700 lines) and its rom/main.c callers hold hand-written
+    gnomonic projection, a cached view basis, magnitude sizing, whole-segment culling and guard-band rules decided by
+    N64P-3, N64P-5 and N64P-9. No independent review has checked their signs, axes, units, constants and bounds against
+    those specs, and no wall-clock measurement exists of how long the reviewer-hy4 subagent takes on one small area.
+  target_users:
+    - Project owner deciding whether the render layer is trustworthy for later tickets
+    - Future ticket agents building on the starfield.h contracts
+    - LoopTroop operators evaluating the reviewer-hy4 subagent
+scope:
+  in_scope:
+    - >-
+      Exactly one reviewer-hy4 subagent call over src/render/starfield.c, src/render/starfield.h and the render-layer
+      callers in rom/main.c, briefed with docs/specs/N64P-3-prd.yaml, docs/specs/N64P-5-prd.yaml,
+      docs/specs/N64P-9-prd.yaml and make test
+    - >-
+      docs/reviews/N64P-13-render.md holding the reviewer findings verbatim (trimmed to findings and verdict), the
+      measured wall time of that call, and per-finding verdicts (confirmed / rejected / open) with a one-line reason
+      each
+    - >-
+      Host-side fixes for confirmed high or medium findings where the code plainly contradicts the spec or is plainly
+      wrong (sign, axis, unit, bounds, projection, culling, clipping), each paired with a host test that fails before
+      the fix and passes after
+    - Keeping make test, make rom and make smoke passing at the end
+  out_of_scope:
+    - New features or new functionality in the render layer or ROM
+    - Fixing low, rejected or unsure findings; changing correct code to satisfy a rejected finding
+    - Changing spec constants or smoke thresholds (FOV, SIZE_MIN/MAX, cull epsilon, guard-band bounds, STARS_LINE_*)
+    - A second reviewer-hy4 call or splitting the review into several calls
+    - Performance re-tuning beyond what a confirmed defect fix requires
+technical_requirements:
+  architecture_constraints:
+    - >-
+      src/render stays host-portable with no libdragon headers (tests/test_c_source_rules.py:
+      test_render_unit_stays_portable, test_render_unit_include_allow_list)
+    - >-
+      On-console math is single precision float through src/sky/sky.h helpers (sky_sinf, sky_cosf, sky_tanf,
+      sky_deg_to_rad); no double in the render path
+    - >-
+      Three paths stay in parity: reference starfield_project, cached starfield_build_basis plus
+      starfield_project_vector, and starfield_project_segment_vector
+    - >-
+      The pinned rom frame-loop token order and the draw_constellations call in the frame loop stay intact
+      (tests/test_rom_source.py)
+    - >-
+      Decision: fixes stay inside src/render/ and the render-layer callers in rom/main.c; src/sky, the packing tools and
+      the harness build layout are not restructured
+  data_model:
+    - >-
+      src/render/starfield.h types: star_view, star_screen, star_unit_vector (north/east/up), star_basis
+      (forward/right/up plus tan_half_fov_x/tan_half_fov_y), star_segment_screen (start_x/start_y/end_x/end_y plus
+      drawable)
+    - >-
+      rom/main.c caches: g_segments (RA/dec degrees per endpoint), g_segment_endpoints (star_unit_vector plus
+      above_horizon), g_segment_screen[CONSTELLATIONS_MAX_RECORDS], refreshed only when the view stamp changes
+    - >-
+      Packed DragonFS inputs stars.bin and constellations.bin; segment endpoints are drawn as given with no catalog
+      lookup (N64P-5 Decision)
+  api_contracts:
+    - >-
+      Review targets in src/render/starfield.h: starfield_apply_view, starfield_unit_vector, starfield_build_basis,
+      starfield_project_vector, starfield_project, starfield_project_segment_vector, starfield_segment_in_guard_band,
+      starfield_magnitude_scale
+    - >-
+      All existing starfield_* function signatures remain unchanged unless a confirmed defect requires a narrow fix; no
+      new public API is introduced
+    - >-
+      Constants to hold to spec: STARFIELD_FOV_X_DEGREES 90.0f and STARFIELD_FOV_Y_DEGREES 67.5f, STARFIELD_SIZE_MIN
+      1.0f and STARFIELD_SIZE_MAX 3.0f, STARFIELD_CULL_DEGREES 90.0f, STARFIELD_CULL_FORWARD_EPSILON 1e-6f, guard band
+      -1000.0f..1320.0f by -1000.0f..1240.0f, STARS_LINE_R/G/B and STARS_LINE_HALF_WIDTH in rom/main.c
+    - >-
+      Cached projection must match starfield_project within the tolerances and drawn counts asserted by
+      tests/test_catalog_render_pipeline.py, with identical visible flags
+  security_constraints:
+    - 'ROM constraints only: static arrays, no dynamic allocation in the render or constellation path (N64P-3 Decision)'
+    - No network access in any gate; all inputs committed in the repo
+  performance_constraints:
+    - One reviewer-hy4 call; under 45 minutes is good, up to 2 hours acceptable
+    - >-
+      If no verdict arrives within 2 hours: stop waiting, record 'no verdict' with elapsed time and any partial
+      findings, finish the ticket, and never call the reviewer again
+    - >-
+      Decision: the wall time is measured around the single subagent call with a host clock and written into the review
+      doc; it is reported, never a gate
+    - A confirmed fix must not push per-frame projection cost past what docs/specs/N64P-9-measurements.md records
+  reliability_constraints:
+    - make test (lint, vectors-check, pytest, test-c), make rom and make smoke pass when the ticket is Done
+    - >-
+      Render gates to use for regression tests: tests/c/render_main.c via tests/test_render_harness_c.py,
+      tests/c/starfield_main.c via tests/test_render_starfield_c.py, tests/c/pipeline_main.c via
+      tests/test_catalog_render_pipeline.py, tests/c/constellation_clip_main.c via tests/test_constellation_clip.py
+  error_handling_rules:
+    - >-
+      A finding that is a code-versus-spec conflict, or that needs a spec constant or smoke threshold changed, is
+      recorded as 'open: needs owner decision' with its evidence and is not fixed
+    - >-
+      Confirm a finding only after checking it against both the code and the governing spec; record 'rejected' with why
+      the code is correct, and record 'unsure' without fixing it
+    - >-
+      Each fix needs a host test that fails before the fix and passes after it, and the test must not restate the
+      implementation's own formula
+    - If no finding is confirmed, the review record is the only change in the ticket
+  tooling_assumptions:
+    - >-
+      Commands come from the root Makefile: test, test-c, rom, smoke; host flags HOST_CFLAGS with -std=c99 -Wall -Wextra
+      -Werror -O2
+    - N64_INST=/opt/libdragon for make rom; ares, Xvfb, ImageMagick available for make smoke
+    - docs/reviews/ does not exist in this worktree yet and is created by this ticket
+    - >-
+      Decision: source_interview.content_sha256 is left empty because this agent has no hashing tool; LoopTroop fills it
+      from the canonical interview artifact
+    - >-
+      The reviewer-hy4 subagent is invoked once from this session with the review file list, the three spec paths and
+      make test in its brief
+epics:
+  - id: EPIC-1
+    title: Single reviewer-hy4 review call and timing measurement
+    objective: Obtain one independent review of the render layer and its ROM callers, and measure how long that call takes.
+    implementation_steps:
+      - >-
+        Compose one brief: files src/render/starfield.c, src/render/starfield.h, rom/main.c; specs
+        docs/specs/N64P-3-prd.yaml, docs/specs/N64P-5-prd.yaml, docs/specs/N64P-9-prd.yaml; command make test
+      - >-
+        Ask for functional defects only (wrong signs, axes, units, constants, projection, culling, clipping, bounds,
+        tests that cannot fail or mirror the implementation, unchecked error paths), each with severity, file:line, why,
+        minimal fix, ending APPROVE or REQUEST_CHANGES
+      - Start a host clock, call the reviewer-hy4 subagent once, capture the returned text and the elapsed wall time
+      - If 2 hours elapse with no verdict, stop waiting and keep whatever partial findings were returned
+    user_stories:
+      - id: US-1
+        title: One reviewer call returns findings and a verdict, or a timed-out no-verdict record
+        acceptance_criteria:
+          - Exactly one reviewer-hy4 call is made in this ticket; no retry, no split
+          - >-
+            The reviewer output ends with APPROVE or REQUEST_CHANGES, or the record states 'no verdict' with elapsed
+            time and partial findings
+          - The measured wall time is captured for the record
+          - Elapsed time beyond 45 minutes does not abort the ticket; only the 2-hour cap stops the wait
+        implementation_steps:
+          - Issue the single subagent call with the EPIC-1 brief and nothing else
+          - Record start and end timestamps around the call and compute elapsed wall time
+          - Store the reviewer's raw findings text for verbatim transcription into the review doc
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+            - cwd: .
+              env: {}
+              mode: process
+              program: test
+              args:
+                - -f
+                - docs/reviews/N64P-13-render.md
+  - id: EPIC-2
+    title: Review record with per-finding verdicts
+    objective: Write docs/reviews/N64P-13-render.md so every reviewer finding has a checked verdict and a reason.
+    implementation_steps:
+      - Create docs/reviews/ and the file N64P-13-render.md
+      - >-
+        Transcribe each finding verbatim, trimmed to its severity, file:line, why and minimal fix, plus the reviewer's
+        verdict line
+      - >-
+        For each finding, re-check the cited code range against the governing spec and add one of confirmed, rejected
+        (with why), open (needs owner decision), or unsure
+      - State the reviewer wall time and, when applicable, 'no verdict'
+    user_stories:
+      - id: US-2
+        title: Review doc lists every finding with severity, location and verdict
+        acceptance_criteria:
+          - docs/reviews/N64P-13-render.md exists and covers every finding the reviewer returned
+          - >-
+            Each entry shows severity, file:line, the reviewer's reason, and one of confirmed / rejected / open / unsure
+            with a one-line justification
+          - The reviewer's wall-clock time appears in the doc
+          - Rejected entries name the spec passage or code line that proves the code is correct
+        implementation_steps:
+          - Extract findings from the captured reviewer text into one section per finding
+          - >-
+            Read the cited starfield.c or starfield.h or rom/main.c range and the matching spec section before assigning
+            a verdict
+          - >-
+            Assign confirmed only for plainly wrong code (sign, axis, unit, bounds, cull) or a clear contradiction of a
+            spec rule
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+      - id: US-3
+        title: Code-versus-spec conflicts are parked as open instead of fixed
+        acceptance_criteria:
+          - >-
+            Any finding needing a spec constant or smoke threshold change is marked 'open: needs owner decision' with
+            its evidence
+          - No spec constant or smoke threshold is modified anywhere in this ticket
+          - Open findings produce no code or test changes
+        implementation_steps:
+          - Compare the disputed constant against src/render/starfield.h and the N64P-3 / N64P-5 / N64P-9 spec text
+          - Write the conflict, both readings and the gate impact into the review doc under an Open section
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+  - id: EPIC-3
+    title: Fix confirmed high and medium defects with failing-before-fix host tests
+    objective: Close confirmed high and medium render defects, each proven by a host test that fails on the unfixed code.
+    implementation_steps:
+      - >-
+        For each confirmed high or medium finding, add the failing host case first in the harness that owns the
+        behaviour and its pytest gate
+      - Run the gate on the unfixed code and confirm the new case fails for the finding's reason
+      - Apply the minimal fix in src/render/starfield.c or in the rom/main.c caller only
+      - Rerun the gate and confirm the case passes with drawn and skipped counts unchanged for unrelated views
+    user_stories:
+      - id: US-4
+        title: Projection, cull and magnitude defects get independent host regressions
+        acceptance_criteria:
+          - >-
+            Each confirmed projection, basis, cull or magnitude finding has a host case that fails before the fix and
+            passes after
+          - Expected values come from the spec or from a Python reference, not from the implementation formula
+          - >-
+            tests/test_render_harness_c.py and tests/test_render_starfield_c.py still report every documented harness
+            row passing
+          - Cached-path parity with starfield_project still holds inside the existing tolerances
+        implementation_steps:
+          - >-
+            Encode the expected value from the spec constants (FOV 90 x 67.5, SIZE_MIN 1 / SIZE_MAX 3, CULL 90,
+            FORWARD_EPSILON 1e-6)
+          - >-
+            Add a check function in tests/c/render_main.c or tests/c/starfield_main.c and assert its row in the matching
+            pytest gate
+          - Fix starfield.c only after the failing run is observed
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test-c
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_render_harness_c.py
+                - tests/test_render_starfield_c.py
+                - tests/test_catalog_render_pipeline.py
+      - id: US-5
+        title: Segment clipping, horizon and guard-band defects get host regressions
+        acceptance_criteria:
+          - Each confirmed segment finding has a host case that fails before the fix and passes after
+          - No drawn segment keeps a culled or below-horizon endpoint, and skipped segments keep non-garbage coordinates
+          - Guard-band decisions use only the existing STARFIELD_GUARD_BAND_* constants; their values are unchanged
+          - Lines still run off the screen edge rather than vanishing when the whole segment is inside the guard band
+        implementation_steps:
+          - >-
+            Extend tests/c/constellation_clip_main.c classification buckets and tests/test_constellation_clip.py
+            expectations
+          - Verify the drawn and skipped counts against the Python reference before and after the fix
+          - Apply the fix in starfield_project_segment_vector, starfield_segment_in_guard_band or draw_constellations
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_constellation_clip.py
+  - id: EPIC-4
+    title: Gate preservation across host, ROM and smoke
+    objective: Leave the tree with host tests, ROM build and emulator smoke all green, with the review doc as the record.
+    implementation_steps:
+      - Run make test and resolve any lint, vector or harness failure introduced by fixes
+      - Run make rom and confirm the ROM and packed data still build
+      - Run make smoke; treat a Vulkan init failure as an environment gap, not a render defect
+      - Record the gate results in docs/reviews/N64P-13-render.md
+    user_stories:
+      - id: US-6
+        title: Host, ROM and smoke gates pass after the review and any fixes
+        acceptance_criteria:
+          - make test exits 0, covering lint, vectors-check, pytest and both host harnesses
+          - make rom exits 0 and produces the ROM without committing binaries
+          - make smoke exits 0, or a non-zero exit is recorded as an environment gap with its evidence
+          - No source rule test (forbidden includes, placeholder markers, ROM token order) regresses
+        implementation_steps:
+          - Run the three gates in order after the last code change
+          - Update tests/test_rom_source.py only if a confirmed fix legitimately moves a render call in the frame loop
+          - Append the gate results to the review doc
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - rom
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+risks:
+  - >-
+    The single reviewer-hy4 call may produce no verdict within 2 hours; the ticket still finishes with 'no verdict'
+    recorded, so real defects may remain unreviewed
+  - >-
+    Reviewer findings can look convincing yet be wrong; a wrong confirmation rewrites correct code, so each confirmation
+    must cite the governing spec
+  - >-
+    Host harnesses can mirror the implementation formula and never fail before a fix; only the perturbation scratch
+    builds in tests/test_render_harness_c.py currently guard against this
+  - >-
+    Segment clipping and guard-band rules interact with cached basis state, so a fix can flip drawn and skipped counts
+    asserted in tests/test_constellation_clip.py and change smoke pixels
+  - >-
+    Open ambiguity in the source: the ticket is titled review-only yet mandates code fixes for confirmed findings; fixes
+    are limited to plainly wrong code and can read as scope creep to a later reader
+  - >-
+    Unresolved contradiction: N64P-9 measurements target a tick budget while N64P-5 records the lines-on moving frame as
+    over budget; a confirmed fix must not be judged against only one of them
+  - >-
+    make smoke depends on a Vulkan driver in ares; 'Vulkan init failed' exits 2 and must be reported as an environment
+    gap rather than blamed on the render layer
+approval:
+  approved_by: user
+  approved_at: '2026-12-03T22:45:35.138Z'
