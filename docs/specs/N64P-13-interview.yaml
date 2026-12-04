@@ -1,0 +1,148 @@
+schema_version: 1
+ticket_id: N64P-13
+artifact: interview
+status: approved
+generated_by:
+  winner_model: local/strata-flashnext-b
+  generated_at: '2026-12-03T22:36:58.689Z'
+  canonicalization: server_normalized
+questions:
+  - id: Q01
+    phase: Foundation
+    prompt: >-
+      I interpret "review-only: no new features" as: no new functionality, but confirmed high or medium review findings
+      may be fixed with a host test that fails before the fix and passes after; low, rejected, and unsure findings are
+      only recorded. Is that correct?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: 'yes'
+        label: 'Yes'
+      - id: 'no'
+        label: 'No'
+    answer:
+      skipped: false
+      selected_option_ids: []
+      free_text: >-
+        Yes. No new functionality. Confirmed high or medium findings are fixed, each with a host test that fails before
+        the fix and passes after. Low, rejected and unsure findings are only recorded in the review doc.
+      answered_by: user
+      answered_at: '2026-12-03T22:35:11.194Z'
+  - id: Q02
+    phase: Foundation
+    prompt: >-
+      For the one-call reviewer-hy4 timing test, what wall-clock duration do you consider reasonable, and if the single
+      call exceeds it, should I record the measured time and continue the review-only workflow or treat the ticket as
+      blocked/not Done?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: Reasonable if under 5 minutes; if exceeded, record and continue.
+      - id: opt2
+        label: Reasonable if under 10 minutes; if exceeded, record and continue.
+      - id: opt3
+        label: Reasonable if under 20 minutes; if exceeded, record and continue.
+      - id: opt4
+        label: No hard time limit; measure and report only.
+      - id: opt5
+        label: If exceeded, treat the ticket as blocked or not Done.
+    answer:
+      skipped: false
+      selected_option_ids: []
+      free_text: >-
+        Under 45 minutes is good; up to 2 hours is acceptable. Whatever happens, record the measured wall time. Do not
+        treat a slow call as blocking: if the single reviewer-hy4 call has no verdict after 2 hours, stop waiting,
+        record 'no verdict' with the time and any partial findings, and finish the ticket with the review doc. Do not
+        call it a second time.
+      answered_by: user
+      answered_at: '2026-12-03T22:35:11.194Z'
+  - id: Q03
+    phase: Structure
+    prompt: >-
+      If a confirmed high or medium finding reveals a conflict between the render code and the N64P-3/N64P-5/N64P-9
+      specs, or requires changing a spec constant or smoke threshold, may I choose the interpretation that keeps
+      existing gates passing and document the conflict, or should I stop and ask before changing code or thresholds?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: Proceed without asking if existing gates pass, and document the conflict.
+      - id: opt2
+        label: Stop and ask before changing code if specs conflict.
+      - id: opt3
+        label: Stop and ask only before changing smoke thresholds or spec constants.
+      - id: opt4
+        label: Do not fix conflicting findings at all; record them only.
+    answer:
+      skipped: false
+      selected_option_ids: []
+      free_text: >-
+        Do not change spec constants or smoke thresholds. If a finding is a conflict between code and spec, or needs a
+        spec/threshold change, record it in the review doc as 'open: needs owner decision' with the evidence, and do not
+        fix it. Only fix findings where the code clearly contradicts the spec or is plainly wrong (e.g. sign, axis,
+        unit, bounds errors) and all existing gates still pass.
+      answered_by: user
+      answered_at: '2026-12-03T22:35:11.194Z'
+  - id: FINAL
+    phase: Assembly
+    prompt: >-
+      Anything else to add before PRD generation? The next step is interview coverage check, which may still create
+      targeted follow-up questions if gaps are found, and there is still an interview approval step before PRD drafting
+      begins.
+    source: final_free_form
+    follow_up_round: null
+    answer_type: free_text
+    options: []
+    answer:
+      skipped: false
+      selected_option_ids: []
+      free_text: >-
+        Keep the review scoped to src/render/ and the rom/main.c code that calls it. The review doc
+        docs/reviews/N64P-13-render.md must list each finding with severity, file:line, the verdict (confirmed /
+        rejected / open) and a one-line reason, plus the reviewer wall time. make test, make rom and make smoke must
+        pass at the end.
+      answered_by: user
+      answered_at: '2026-12-03T22:35:53.151Z'
+follow_up_rounds: []
+summary:
+  goals:
+    - >-
+      Perform a deep independent review of src/render/ and the rom/main.c code that calls it against
+      docs/specs/N64P-3-prd.yaml, N64P-5, and N64P-9.
+    - >-
+      Record the reviewer findings in docs/reviews/N64P-13-render.md with each finding's severity, file:line, verdict,
+      one-line reason, and the reviewer wall time.
+    - >-
+      Fix confirmed high or medium findings where the code clearly contradicts the spec or is plainly wrong, with host
+      tests that fail before the fix and pass after.
+    - Keep make test, make rom, and make smoke passing at the end.
+  constraints:
+    - Call reviewer-hy4 once; do not call it a second time.
+    - Under 45 minutes is good for the reviewer call; up to 2 hours is acceptable.
+    - >-
+      If no verdict is returned after 2 hours, stop waiting, record 'no verdict' with the elapsed time and any partial
+      findings, and finish the ticket with the review doc.
+    - Do not change spec constants or smoke thresholds.
+    - >-
+      If a finding requires a spec or threshold change, or is an ambiguous code/spec conflict, record it as 'open: needs
+      owner decision' and do not fix it.
+    - Review scope is limited to src/render/ and the rom/main.c code that calls it.
+  non_goals:
+    - No new features or new functionality.
+    - Do not fix low, rejected, or unsure findings.
+    - Do not change correct code to satisfy rejected findings.
+    - Do not split the reviewer-hy4 test into multiple reviewer calls.
+    - >-
+      Do not treat a slow reviewer call as blocking unless it fails to produce a verdict after 2 hours, in which case
+      record no verdict and finish.
+  final_free_form_answer: >-
+    Keep the review scoped to src/render/ and the rom/main.c code that calls it. The review doc
+    docs/reviews/N64P-13-render.md must list each finding with severity, file:line, the verdict (confirmed / rejected /
+    open) and a one-line reason, plus the reviewer wall time. make test, make rom and make smoke must pass at the end.
+approval:
+  approved_by: user
+  approved_at: '2026-12-03T22:37:41.165Z'
