@@ -1,0 +1,390 @@
+schema_version: 1
+ticket_id: N64P-10
+artifact: prd
+status: approved
+source_interview:
+  content_sha256: 3d408d949ec5362655ed1371df84d66d0d762aac5d4c5bcf68c39571f0a4a137
+product:
+  problem_statement: >-
+    On real hardware (EverDrive on a CRT) stars read as grey squares: bright stars look square and the packed B-V colour
+    index is loaded but never drawn, so colour is not noticeable. This ticket makes stars look like stars by drawing
+    stars larger than about 2 px as small filled round discs while single-pixel stars stay single pixels, and by tinting
+    every star from its packed B-V index with a documented, moderately saturated B-V to RGB tint that is visible on a
+    CRT, keeping the existing grey brightness ramp as the luminance budget.
+  target_users:
+    - N64 players panning a star field with the analog stick on a CRT
+    - Host developers who run make test and make test-c to gate the render maths
+    - The operator who runs make smoke and reads README.md frame-time and hue counts
+scope:
+  in_scope:
+    - >-
+      A documented, host-unit-tested B-V to RGB tint function in the portable render layer, with a saturation boost and
+      NaN-safe behaviour
+    - >-
+      Drawing stars whose size is greater than about 2 px as small filled round discs; stars of about 1 px stay single
+      pixels
+    - Applying the B-V tint per star in draw_stars instead of a pure grey fill, scaling luma to the existing grey level
+    - >-
+      Preserving brightness ordering: a brighter star never draws smaller and never draws lower Rec. 601 luma than a
+      fainter one
+    - >-
+      A modest hue-separation check in tools/check_screenshot.py counting blue-white and orange-red lit pixels outside
+      the text box
+    - >-
+      Recording the mapping and source, the saturation boost, the disc sizes, measured at-rest and moving frame ticks,
+      and the hue-check counts in README.md
+  out_of_scope:
+    - >-
+      Any change to constellation lines, the C-down toggle, controls, the text overlay or the draw order (lines first,
+      then stars)
+    - Changing the packed stars.bin layout, tools/pack_catalog.py or the BSC5 parsing in src/skymodel/catalog.py
+    - Re-deriving the 781250-tick (60 fps) or 1562500-tick (30 fps) gates
+    - Re-deriving check_screenshot.py luma thresholds unless the measured lit-pixel or luma values actually change
+    - Photometric colour accuracy or per-star texture sampling
+    - >-
+      Fixing the pre-existing moving-frame overrun (N64P-9/N64P-5 addendum: lines-on moving frame already exceeds both
+      tick gates); this ticket must not worsen the at-rest frame past 781250 but does not attempt to fix the moving
+      overrun
+technical_requirements:
+  architecture_constraints:
+    - >-
+      B-V to RGB mapping lives in the portable render layer (src/render/starfield.c, declared in src/render/starfield.h)
+      so ROM and host tests share one documented mapping; it is plain float32 C99, no libdragon or platform header.
+    - 'starfield_magnitude_scale stays independent of bv and colour: sizing must not read the colour field.'
+    - >-
+      Console math is single precision (float/sinf/cosf); host tests compare the C mapping against Python references
+      within a stated tolerance written next to each test.
+    - >-
+      draw_stars reads cached g_star_screen positions and cached g_star_draw size/grey; it projects nothing and calls no
+      starfield entry point per frame. The colour tint is precomputed into g_star_draw at draw_precompute time.
+    - >-
+      Decision: stacked rdpq_fill_rectangle strips are the default disc shape (cheapest, no TMEM/sprite-upload state);
+      rdpq_sprite_upload/rdpq_sprite_blit from rdpq_sprite.h is only adopted if a make smoke tick measurement shows a
+      per-size sprite is measurably cheaper. No invented APIs.
+    - >-
+      Only stars larger than about 2 px become discs; size <= 2 px keeps the existing single-rectangle path with only
+      the colour changed.
+    - >-
+      Rec. 601 luma weights are (0.299, 0.587, 0.114), matching tools/check_screenshot.py LUMA_WEIGHTS; all ordering and
+      tint-scaling assertions use these weights.
+  data_model:
+    - >-
+      struct star_entry keeps four float32 (ra_hours, dec_degrees, vmag, bv); bv carries a float32 NaN sentinel for a
+      blank B-V (tools/pack_catalog.py).
+    - >-
+      struct star_screen (x, y, size, visible) and struct star_draw_data (vector, size, grey) are the cached draw
+      inputs; a derived packed RGB triple for each star is added to the draw table at startup, computed from bv and
+      grey_level(size), never packed from stars.bin.
+  api_contracts:
+    - >-
+      A new public entry point in src/render/starfield.h maps a finite or NaN B-V and a grey level to three uint8 RGB
+      channels, documented with its B-V input range, clamping, saturation boost and NaN handling.
+    - NaN bv maps to white; the function must never emit NaN, a negative channel or a channel above 255.
+    - >-
+      tools/check_screenshot.py keeps exit codes 0/1/2 and its 320x240 size rule; new hue counts are additional rules,
+      not replacements for lit/sky rules. An unusable capture (missing file, broken PNG beyond both decode routes) exits
+      2.
+  security_constraints:
+    - 'No change to network behaviour: no gate may reach the network or download ephemerides.'
+  performance_constraints:
+    - >-
+      The 781250-tick (60 fps) and 1562500-tick (30 fps) gates stay hard and are not re-derived; measured at rest at
+      current HEAD the total is about 276115 ticks (lines off) and 548729 (lines on).
+    - >-
+      Use the cheapest round shape that reads as round; cap disc geometry until gates are green if a round shape pushes
+      past them. Only stars larger than about 2 px become discs, bounding the added RDP primitives.
+  reliability_constraints:
+    - >-
+      No drawn dot may be thinner than the single pixel rdpq_fill_rectangle would drop (rdpq_rect.h: rect with x0+3 >=
+      x1 or y0+3 >= y1 is dropped), so every disc strip must be at least 1 px wide and tall.
+    - >-
+      Brightness ordering: for any two stars with vmag_a <= vmag_b (a brighter), size_a >= size_b, and Rec. 601
+      luma(color_a) >= luma(color_b) - 1 LSB within rounding, so a brighter star never draws smaller or dimmer.
+  error_handling_rules:
+    - 'NaN or missing bv: emit white (no crash, no garbage channel).'
+    - >-
+      bv outside the documented finite B-V input range: clamp to the nearest mapped endpoint, matching the existing
+      clamping style of starfield_magnitude_scale.
+    - >-
+      Disc clamping at the screen edge keeps every drawn primitive inside the 320x240 surface, as the current x1/y1
+      clamp does.
+  tooling_assumptions:
+    - >-
+      make test runs lint, vectors-check, python3 -m pytest -q tests, then make test-c; make test-c builds and runs
+      tests/c/render_main.c against src/render/starfield.c and the src/sky/ units it reaches.
+    - >-
+      make smoke builds the ROM and boots it in ares under Xvfb, writing build/smoke.png checked by
+      tools/check_screenshot.py; it needs ares/Xvfb/ImageMagick/xwininfo and is not part of make test.
+    - make rom stages stars.bin/constellations.bin and delegates to rom/Makefile which includes n64.mk.
+epics:
+  - id: EPIC-1
+    title: Documented B-V to RGB tint in the render layer
+    objective: >-
+      Give ROM and host tests one documented, NaN-safe, saturation-boosted B-V to RGB mapping that does not touch
+      sizing.
+    implementation_steps:
+      - >-
+        Add a public float32 B-V to RGB entry point in src/render/starfield.c and declare it in src/render/starfield.h
+        with its B-V range, clamping, boost and NaN rule.
+      - >-
+        Document the chosen mapping and its source (and the saturation-boost factor) so README.md can cite them; keep
+        numbers derived from the mapping, not from memory.
+      - >-
+        Extend tests/c/render_main.c and tests/test_render_starfield_c.py to compare C channels against a Python oracle
+        within a stated tolerance across finite, extreme blue/red, clamped and NaN bv cases.
+    user_stories:
+      - id: US-1
+        title: Map B-V to an RGB tint, NaN-safe and boost-limited
+        acceptance_criteria:
+          - >-
+            A finite blue-white bv and a finite orange-red bv each map to three channels in [0,255] with the blue-white
+            star bluer than red and the orange-red star redder than blue.
+          - bv NaN maps to white (three equal channels, no NaN in any output).
+          - bv beyond the documented input range clamps to the nearest mapped endpoint.
+          - >-
+            The saturation boost reaches its stated limits: at both boost extremes the mapping stays within [0,255] and
+            the boost effect is monotonic in boost strength.
+          - C channel outputs match the Python oracle within the tolerance stated next to each host test.
+        implementation_steps:
+          - >-
+            Decision: use the Mitchell Charbonneau 2015 cubic B-V to RGB approximation as the documented base mapping
+            (cited in src/render/starfield.h); coefficients are derived and verified by host tests, not taken from
+            memory.
+          - >-
+            Decision: boost chroma by scaling each channel's deviation from the mean by a fixed factor (target ~1.5,
+            validated by host tests); the factor is a named constant so both limits are assertable.
+          - >-
+            Implement as pure float32 arithmetic over the documented bv range; clamp each channel to [0,255] and round
+            to integer. Detect NaN bv first and return white before any arithmetic.
+          - Expose the boost limit values as named constants so host tests assert both limits.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_render_starfield_c.py
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test-c
+  - id: EPIC-2
+    title: Round-disc drawing for stars larger than about 2 px
+    objective: Draw big stars as small filled round discs and keep single-pixel stars as single pixels.
+    implementation_steps:
+      - >-
+        In draw_stars branch on g_star_draw[i].size: stars of about 1 px stay one rdpq_fill_rectangle; larger stars draw
+        a small filled disc from a fixed per-size strip table (rows of varying width, wider in the middle).
+      - >-
+        Precompute the chosen disc shape and the per-star RGB tint in draw_precompute so the per-frame loop queues
+        primitives without new maths.
+      - >-
+        Keep the existing x1/y1 edge clamp generalized to the disc's bounding box so no primitive leaves the 320x240
+        surface.
+      - >-
+        Update tests/test_rom_source.py deliberately so it pins the new round geometry (no dot thinner than the RDP
+        would drop) instead of the single-rectangle contract, while keeping one fill-colour change per drawn star.
+    user_stories:
+      - id: US-2
+        title: Bright stars read as round dots; faint stars stay single pixels
+        acceptance_criteria:
+          - >-
+            A star whose size exceeds about 2 px is drawn as a filled disc whose width and height both meet its size,
+            not as a single axis-aligned square.
+          - A star of about 1 px is still drawn as a single pixel (one 1-px fill), unchanged apart from its tint.
+          - No drawn strip or blit is thinner than 1 px, so none is dropped by the rdpq subpixel rule.
+          - make rom builds and make smoke produces a non-black star field passing the checker.
+        implementation_steps:
+          - >-
+            Select the disc primitive (stacked fills vs per-size sprite) by measuring tick cost with make smoke
+            SIMULATED_PAN_FRAMES and the N64P-9 timing line.
+          - >-
+            Emit the disc strips centred on the cached x/y, each strip at least 1 px tall and at least 1 px wide, with
+            widths varying per row to approximate a circle.
+          - Reuse the current clamp so the disc's far edge is capped at STARS_SCREEN_WIDTH/HEIGHT.
+          - Set the fill colour once per drawn star before its primitives so brighter neighbours keep their own colour.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - rom
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_rom_source.py
+  - id: EPIC-3
+    title: Brightness-ordered tint that respects the grey ramp
+    objective: >-
+      Tint each star from B-V while keeping its Rec. 601 luma equal to its grey level and preserving size/luma ordering,
+      using a startup monotonicity pass to guard against cross-colour inversion.
+    implementation_steps:
+      - >-
+        Scale the mapped RGB so its Rec. 601 luma (weights 0.299, 0.587, 0.114) equals grey_level(size) within rounding;
+        let individual channels exceed the grey value but clamp each at 255.
+      - >-
+        Run a startup pass over the draw table ordered by grey to enforce non-decreasing luma: where 255 clamping causes
+        a brighter star's luma to dip below its fainter neighbour, reduce that star's tint magnitude until ordering
+        holds. This guards against cross-colour inversion (blue stars clamping channels) that per-bv monotonicity alone
+        would miss.
+      - >-
+        Add host tests (render harness and pytest) asserting luma ordering and size ordering follow magnitude across the
+        packed sweep, and that tint stays within the grey budget.
+    user_stories:
+      - id: US-3
+        title: Brighter stars never draw smaller or dimmer after tinting
+        acceptance_criteria:
+          - For two packed stars with vmag_a <= vmag_b, size_a >= size_b.
+          - >-
+            For the same pair, Rec. 601 luma(color_a) >= luma(color_b) within rounding, including where a channel clamps
+            at 255.
+          - >-
+            Each tinted star's luma equals its grey_level(size) within rounding except where 255 clamping allows a small
+            drop for the brightest stars.
+          - starfield_magnitude_scale still ignores bv and produces the same 1..3 px sizes as before.
+        implementation_steps:
+          - >-
+            Compute untinted RGB from bv, then scale channel deviations about the grey value so luma equals grey before
+            clamping.
+          - >-
+            Clamp channels to 255, then run the startup monotonicity pass: iterate stars ordered by brightness and nudge
+            tint down only where clamping caused a luma dip below the previous (fainter) star.
+          - Store the resulting tinted channels in the draw table at startup; draw_stars only reads them.
+          - >-
+            Assert monotonicity against a magnitude sweep in the render harness and a Python oracle within a stated
+            tolerance.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+  - id: EPIC-4
+    title: Smoke hue gate and README measurement report
+    objective: Prove measurable colour separation in the smoke gate and record mapping, boost, disc sizes, ticks and hue counts.
+    implementation_steps:
+      - >-
+        Extend tools/check_screenshot.py to count lit pixels outside the text box that are distinctly blue-white (B > R
+        by a named margin) and distinctly orange-red (R > B by a named margin), each against a minimum around half the
+        measured count, keeping existing size/lit/sky rules and exit codes.
+      - >-
+        Update tests/test_screenshot_checker.py to cover the new hue classification for dim and bright coloured fixtures
+        and its threshold reporting.
+      - >-
+        Recalibrate luma thresholds only if make smoke's measured lit-pixel or max-luma values actually change,
+        recording new numbers; baseline: 1772 lit (lines on) / 977 lit (lines off) of 69120 with max luma 248.
+      - >-
+        Run make smoke and make smoke SIMULATED_PAN_FRAMES=120, then record in README.md the mapping and source,
+        saturation boost, disc sizes, measured at-rest and moving total_ticks, and hue-check counts.
+    user_stories:
+      - id: US-4
+        title: Smoke gate counts blue-white and orange-red stars
+        acceptance_criteria:
+          - >-
+            check_screenshot.py reports a distinct blue-white lit count and a distinct orange-red lit count outside the
+            text box, each at or above its minimum.
+          - Existing size, lit-count and sky rules and exit codes 0/1/2 are unchanged.
+          - >-
+            Luma thresholds are edited only when a make smoke run shows measured values changed, with new numbers
+            recorded.
+          - tests/test_screenshot_checker.py passes with dim and bright coloured fixtures classified correctly.
+        implementation_steps:
+          - >-
+            Classify a lit pixel by hue: B > R + margin is blue-white, R > B + margin is orange-red; count both outside
+            the text box.
+          - >-
+            Gate against MIN_BLUEWHITE_PIXELS and MIN_ORANGERED_PIXELS set near half the measured counts so the gate is
+            not brittle.
+          - >-
+            Re-measure with make smoke after the ROM change; only rewrite
+            LIT_LUMINANCE_MIN/BLACK_LUMINANCE_MAX/MIN_LIT_PIXELS if measured values shifted.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_screenshot_checker.py
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+      - id: US-5
+        title: README records the mapping, boost, disc sizes, ticks and hue counts
+        acceptance_criteria:
+          - >-
+            README.md names the B-V to RGB mapping and its source, the saturation boost factor, and the disc sizes used
+            for >2 px stars.
+          - >-
+            README.md reports measured at-rest and moving total_ticks (not estimates), stating both stay within
+            781250/1562500 or how geometry was capped.
+          - README.md records the measured blue-white and orange-red hue counts from make smoke.
+          - docs/specs/README.md lists the N64P-10 spec record consistent with the existing index format.
+        implementation_steps:
+          - Copy measured total_ticks and hue counts from fresh make smoke runs rather than inventing them.
+          - >-
+            Document the mapping formula, its source citation, the boost factor and the chosen disc primitive with
+            per-size shapes.
+          - Add an N64P-10 row to docs/specs/README.md naming its interview and prd copies.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+                - SIMULATED_PAN_FRAMES=120
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_n64p5_end_to_end.py
+risks:
+  - >-
+    Round discs add RDP primitives; if a chosen shape pushes the at-rest total past 781250 ticks, geometry must be
+    capped (fewer strips or single fill) rather than re-deriving the gates.
+  - >-
+    Cross-colour luma inversion is the hardest correctness risk: blue stars can clamp a channel and drop luma below a
+    fainter neighbour. The startup monotonicity pass and a catalog-wide Python-oracle comparison must prove
+    non-decreasing luma across colours, not just per-bv monotonicity.
+  - >-
+    Colour changes lit-pixel counts and luma, which could move check_screenshot.py measurements; thresholds may only be
+    edited after an actual make smoke run shows a shift, with tests updated in step.
+  - >-
+    The lines-on moving frame already exceeds both tick gates (N64P-9/N64P-5 addendum); this ticket must not worsen the
+    at-rest frame past 781250 but does not attempt to fix the moving overrun.
+  - >-
+    Decision: source_interview.content_sha256 is carried from the winning draft's interview record; LoopTroop supplies
+    the real hash when the artifact is recorded in docs/specs/.
+  - >-
+    tests/test_rom_source.py currently pins a single rdpq_fill_rectangle and single rdpq_set_fill_color contract that
+    round discs break; it must be deliberately rewritten to the new geometry.
+approval:
+  approved_by: user
+  approved_at: '2026-12-04T01:21:47.244Z'

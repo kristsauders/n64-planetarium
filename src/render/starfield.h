@@ -3,9 +3,9 @@
  * Host-testable C99 that turns packed alt/az stars into screen positions for
  * the fixed 90 x 67.5 degree gnomonic view over a 320x240 screen, and maps
  * visual magnitude to point size.  It is plain C99: it includes no libdragon,
- * OS or other platform header, only "src/sky/sky.h" and <stddef.h>, allocates
- * nothing, and returns no status code; entry points are declared here so the
- * .c files only implement.
+ * OS or other platform header, only "src/sky/sky.h", <stddef.h> and <stdint.h>,
+ * allocates nothing, and returns no status code; entry points are declared here
+ * so the .c files only implement.
  *
  * Math is single precision (float) everywhere; no double appears in these
  * types or entry points.
@@ -20,6 +20,7 @@
 #define SKYFIELD_STARFIELD_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "src/sky/sky.h"
 
@@ -42,6 +43,20 @@
  * RANGE magnitude: starfield_magnitude_scale maps the packed vmag range onto
  *   1..3 px and clamps at both packed range endpoints; the returned size is
  *   within [1, 3] pixels (STARFIELD_SIZE_MIN/MAX bounds: 1 and 3).
+ * RANGE B-V colour index: the packed B-V range is [-0.4, 4.0] -- the packed
+ *   stars.bin values span -0.28 .. 3.86, plus the float32 NaN sentinel for a
+ *   blank B-V (STARFIELD_BV_MIN/MAX bounds: -0.4 and 4.0).
+ *   starfield_bv_to_rgb clamps at both ends, so a B-V past either end takes the
+ *   colour of the end it is past.  The clamp also keeps the Ballesteros
+ *   denominators positive: the nearer one, STARFIELD_BV_TEMP_FACTOR * bv +
+ *   STARFIELD_BV_TEMP_OFFSET_FAR, vanishes at bv = -0.67, below STARFIELD_BV_MIN.
+ * RANGE grey level: starfield_bv_to_rgb's grey is the untinted 8-bit grey the
+ *   star would be drawn at.  It is clamped onto [0, 255] before any of the tint
+ *   maths -- a grey below 0 is drawn black and a grey above 255 gets the colour
+ *   grey 255 gets -- because the cap that keeps a tinted channel out of the
+ *   negatives divides by a channel deviation, and a negative grey would make that
+ *   limit negative.  Every channel of the RGB triple it writes is within [0, 255]
+ *   too (STARFIELD_CHANNEL_MIN/MAX bounds: 0 and 255).
  * ------------------------------------------------------------------------- */
 
 /* One packed star record, mirroring the stars.bin little-endian layout byte
@@ -247,5 +262,164 @@ void starfield_project_segment_vector(const struct star_unit_vector *start,
  * the coordinates it is about to convert to fixed point.
  * RANGE finite angles: every float field of segment must be finite. */
 int starfield_segment_in_guard_band(const struct star_segment_screen *segment);
+
+/* ---------------------------------------------------------------------------
+ * Colour: the B-V colour index of a star to the RGB its dot is drawn in
+ * (src/render/starfield.c).
+ *
+ * The mapping is two published fits of the Planckian locus, both stated as
+ * float32 literals in src/render/starfield.c rather than derived per call:
+ *
+ *   1. Ballesteros 2012 (Astronomical Outreach note 1, "Color of a blackbody
+ *      and temperature") turns a B-V colour index into the effective
+ *      temperature of the blackbody that matches its colour, as two reciprocal
+ *      terms in the B-V index: STARFIELD_BV_TEMP_SCALE times
+ *      (1 / (FACTOR * bv + OFFSET_NEAR) + 1 / (FACTOR * bv + OFFSET_FAR)).
+ *   2. Helland 2012 ("Color Temperature RGB conversion", the reference
+ *      implementation of the piecewise fit on 100 K units) turns that
+ *      temperature into the red, green and blue channel of an 8-bit colour.
+ *
+ * They are fits, not a colour-managed transform: they are what a 320x240 dot
+ * can be tinted with on the N64, and their accuracy is the accuracy of a blackbody
+ * approximation of a stellar photosphere -- good enough to put Betelgeuse on the
+ * red side and Rigel on the blue side, not to reproduce a spectrum.  About
+ * 6500 K (B-V of roughly 0.47, near the Sun's 0.65) comes out near-neutral, so a
+ * solar-coloured star stays the grey the magnitude layer sized.
+ * ------------------------------------------------------------------------- */
+
+/* Writes the tinted 8-bit red, green and blue of the star of colour index bv
+ * drawn at the untinted grey level grey into out[0], out[1] and out[2], in that
+ * order.  out is caller-provided and nothing is allocated.
+ *
+ * What it does, in order: clamps bv onto the packed B-V range; turns the clamped
+ * index into a blackbody temperature (Ballesteros) and that temperature into
+ * three channels (Helland), each inside [0, 255]; scales each channel's deviation
+ * from the luma of that triple by STARFIELD_CHROMA_BOOST -- the "gentle but
+ * noticeable" saturation the PRD asks for, bounded by STARFIELD_CHROMA_BOOST_MIN
+ * (no tint at all) and STARFIELD_CHROMA_BOOST_MAX (the widest tint the layer
+ * produces), and capped below MAX for a star whose grey cannot pay for the full
+ * tint at the dark end of the range; then puts that chroma on grey, and clamps and
+ * rounds each channel to an 8-bit value.
+ *
+ * The deviations are taken from the luma rather than from the mean of the triple
+ * because the luma-neutral set is what preserves brightness: the weights sum to 1,
+ * so grey plus any scale of them has the luma grey, at every boost.  A star
+ * therefore keeps the brightness the grey level says at every colour -- the tint
+ * trades luma between channels rather than adding or removing it -- and its luma
+ * is never above its grey, so a star cannot be made brighter by being coloured.
+ *
+ * One channel of an extreme colour can be pushed past 255 (a cool star at the top
+ * of the grey ramp has a red channel far past it).  That channel is clamped, and a
+ * clamped channel cannot carry its share of the luma: the star ends up under its
+ * grey -- tens of units for the rarest colours at the very top of the ramp, nothing
+ * for a star that fits, and never enough to invert the order the grey ramp gives
+ * the stars (docs/specs/N64P-10-interview.yaml, luma ordering).  The 0 end is
+ * capped rather than clamped for that reason.
+ *
+ * A NaN bv -- the packed sentinel of a star with no B-V in BSC5 -- is detected
+ * before any of the maths, off the bits of the float32 rather than by comparing it
+ * with itself so that the detection survives the console build's -ffast-math (see
+ * src/render/starfield.c), and gives three channels equal to grey: the untinted
+ * colour, i.e. white at the star's own brightness, which keeps its luma equal to
+ * grey like every other star instead of brightening a star that has no colour.
+ * Infinity is not a B-V the packer emits; it reaches the clamp and takes the
+ * colour of the end it is past.
+ * RANGE B-V colour index / RANGE grey level: bv is kept within the packed B-V
+ * range or is the NaN sentinel -- an index outside it is clamped to the end it is
+ * past -- and grey is clamped onto [0, 255]. */
+void starfield_bv_to_rgb(float bv, float grey, uint8_t out[3]);
+
+/* The Rec. 601 luma of a tinted triple, on the same weighting starfield_bv_to_rgb
+ * keeps its luma at grey with and tools/check_screenshot.py compares a screenshot on
+ * (src/render/starfield.c holds the three weights; they sum to 1).  It is public so
+ * that a caller holding a table of tinted records can check each record's channels
+ * against the grey it was tinted from -- the pairing starfield_bv_to_rgb promises and
+ * starfield_luma_order_pass preserves -- without restating the weights. */
+float starfield_luma(uint8_t red, uint8_t green, uint8_t blue);
+
+/* ---------------------------------------------------------------------------
+ * Cross-colour luma ordering (src/render/starfield.c).
+ *
+ * The tint is luma-neutral while it fits the grey it sits on, but a channel that
+ * does not fit is clamped at 255 and stops carrying its share of the luma, so that
+ * star ends up under its grey (see the "Colour" section above).  The size of that
+ * drop is a property of the colour, not of the grey, and that is what the ordering
+ * of the greys alone cannot catch: a blue-white star at the top of the grey ramp
+ * clamps its blue channel and loses far more luma than the near-neutral star one
+ * step fainter, which keeps its luma almost exactly at its own grey.  Ordered by
+ * grey the two are in the right order; measured on luma the brighter one is the
+ * dimmer dot.  This is the cross-colour inversion docs/specs/N64P-10-prd.yaml
+ * EPIC-3 names, and per-B-V monotonicity (each colour's luma rising along its own
+ * grey ramp, which starfield_bv_to_rgb does hold) cannot see it because the two
+ * stars are different colours.
+ *
+ * The pass below is the guard: it walks the array from its faintest record back to
+ * its brightest and, where a brighter record's Rec. 601 luma sits under its fainter
+ * neighbour's, scales that brighter record's chroma toward its grey -- multiplying
+ * each channel's deviation from grey by a factor in [0, 1] -- until the pair is
+ * ordered again.  The luma clamping took away is paid for with tint, never with
+ * brightness: the factor is never above 1 (no record is ever tinted harder or made
+ * brighter than its grey), the record's grey is never touched, and a record whose
+ * pair was already ordered is written back byte for byte unchanged, so the guard
+ * is enforced only where clamping caused a dip.
+ * ------------------------------------------------------------------------- */
+
+/* The luma band the pass treats as rounding rather than as an inversion: a pair
+ * whose lumas differ by less than this is left alone, because the byte rounding of
+ * a triple moves its luma by up to half a channel weight sum.  It is the "1 LSB
+ * within rounding" of docs/specs/N64P-10-prd.yaml "Brightness ordering", stated as
+ * a float32 literal like every other bound here. */
+#define STARFIELD_LUMA_ORDER_TOLERANCE (1.0f)
+
+/* One star's drawn colour as the startup draw table holds it: the untinted 8-bit
+ * grey level the magnitude layer gave the star (rom/main.c's grey_level of
+ * starfield_magnitude_scale's size), and the tinted triple it is filled with, which
+ * starfield_bv_to_rgb wrote from the star's B-V index and that grey.  The order of
+ * the array of these the pass walks is the order of brightness, not of any star's
+ * identity, so the grey is carried in the record: it is what the chroma is scaled
+ * about, and it is the ceiling the luma of a repaired record can be raised to. */
+struct star_colour_record {
+    int grey;       /* untinted grey level, [0, 255] */
+    uint8_t rgb[3]; /* the tinted channels, each within [0, 255] */
+};
+
+/* Repairs the luma ordering of a caller-provided array of draw records, in place
+ * and allocating nothing.
+ *
+ * The array is ordered from brightest to faintest: for every i, records[i].grey is
+ * within [0, 255] and is not below records[i + 1].grey -- the order the magnitude
+ * layer produces, since grey_level is an increasing function of the point size and
+ * starfield_magnitude_scale is a decreasing function of magnitude.  A record whose
+ * grey is below its fainter neighbour's is outside that contract, and nothing here
+ * promises anything about it.
+ *
+ * What it guarantees afterwards, for every pair (records[i], records[j]) with i < j -- the
+ * pairs docs/specs/N64P-10-prd.yaml "Brightness ordering" speaks of, any two records and not
+ * only neighbours -- with luma() the Rec. 601 luma of the record's channels as the pass left
+ * it and max_fainter() the largest luma over the records fainter than the one named:
+ *
+ *   1. records[i] is unchanged, byte for byte, whenever
+ *      luma(records[i]) + STARFIELD_LUMA_ORDER_TOLERANCE >= max_fainter(records[i]),
+ *      i.e. wherever no clamping caused a dip;
+ *   2. otherwise luma(records[i]) >= max_fainter(records[i]), or records[i] is left at its
+ *      untinted grey -- the ceiling a chroma scale can reach -- when that grey is itself
+ *      under max_fainter(records[i]), which happens only when a fainter record of the same
+ *      grey has a byte rounding putting its luma above that grey.  The residual dip there is
+ *      inside STARFIELD_LUMA_ORDER_TOLERANCE.
+ *
+ * The walk runs from the faintest record to the brightest, one record at a time, and measures
+ * each repair against max_fainter -- the brightest luma among the records already settled --
+ * rather than against the immediate neighbour: measuring against the neighbour alone leaves a
+ * record whose every neighbour dip sits inside the rounding band where it is, while the dips
+ * add up along the array into a pair that is not inside it.  Repairing a record raises its
+ * luma and could otherwise break the pairs above it: taken this way, every repair is made
+ * against records that will not move again, and no repair can undo a pair the pass already
+ * settled.  One walk is therefore enough.  The pass neither reads nor writes any point size,
+ * so the size ordering starfield_magnitude_scale produced is untouched by it.
+ *
+ * count 0 or 1 is nothing to do.  records is caller-provided.
+ * RANGE grey level: every records[i].grey and every channel of records[i].rgb is
+ * within [0, 255]. */
+void starfield_luma_order_pass(size_t count, struct star_colour_record *records);
 
 #endif /* SKYFIELD_STARFIELD_H */

@@ -5,10 +5,10 @@ What this decides
 
 ``python3 tools/check_screenshot.py --image build/smoke.png`` answers one question about
 the 320x240 picture ``make smoke`` crops out of the ares window: *did the ROM draw its
-star field?*  It answers statistically rather than by comparing against a reference
-image (docs/specs/N64P-4-interview.yaml Q01), so it survives an ares or ImageMagick
-version change: the rules are counts of pixels against named thresholds, and every
-threshold is a module constant with its derivation written next to it, in the repo's
+star field, and did it draw it coloured?*  It answers statistically rather than by comparing
+against a reference image (docs/specs/N64P-4-interview.yaml Q01), so it survives an ares or
+ImageMagick version change: the rules are counts of pixels against named thresholds, and
+every threshold is a module constant with its derivation written next to it, in the repo's
 tolerance-next-to-the-test convention.
 
 =====  ===================================================================
@@ -18,8 +18,12 @@ size   the captured picture is the 320x240 the ROM renders, not chrome,
        a scaled variant or a crop gone wrong
 lit    enough pixels are lit to be stars, counted outside the frame-time
        text box so drawn text alone cannot pass
-sky    the rest of the picture is black, i.e. a lit star field on a black
-       fill rather than a white or garbage frame
+ sky    the rest of the picture is black, i.e. a lit star field on a black
+        fill rather than a white or garbage frame
+ hue    enough lit pixels are distinctly blue-white (blue over red by a
+        named margin) and enough are distinctly orange-red (red over blue
+        by the same margin): the two ends of the B-V tint starfield_bv_to_rgb
+        puts on the stars, counted on the already-decoded RGB
 =====  ===================================================================
 
 Exit codes follow the Makefile gate convention the PRD's api_contracts records: 0 pass,
@@ -58,10 +62,14 @@ if TYPE_CHECKING:
 
 __all__ = [
     "BLACK_LUMINANCE_MAX",
+    "BLUEWHITE_BLUE_OVER_RED_MARGIN",
     "LIT_LUMINANCE_MIN",
     "LUMA_WEIGHTS",
     "MAX_NONBLACK_FRACTION",
+    "MIN_BLUEWHITE_PIXELS",
     "MIN_LIT_PIXELS",
+    "MIN_ORANGERED_PIXELS",
+    "ORANGERED_RED_OVER_BLUE_MARGIN",
     "PICTURE_HEIGHT",
     "PICTURE_WIDTH",
     "TEXT_REGION_EXCLUDE",
@@ -120,6 +128,38 @@ MAX_NONBLACK_FRACTION = 0.10
 # removes a little): the half is the headroom for capture scaling, overlap and a view
 # that has been panned before the capture.
 MIN_LIT_PIXELS = 600
+
+# The hue margins.  A lit pixel is distinctly blue-white when its blue channel is more than
+# this much above its red, and distinctly orange-red when its red is more than this much
+# above its blue -- a strict comparison, so a pixel exactly at the margin is neither -- both
+# compared on the RGB the decoder already produced.
+#
+# 48 is the smallest multiple of 8 above the constellation-line colour's own channel gap:
+# STARS_LINE_R 56 and STARS_LINE_B 96 in rom/main.c are B - R = 40, and lines are lit (their
+# Rec. 601 luma is 68, over LIT_LUMINANCE_MIN), so a margin at or under 40 would let the
+# stick figures carry the blue-white count -- make smoke's 320x240 capture has 800 lit pixels
+# at exactly B - R = 40 and only 218 above 48.  Above the line colour the count is the stars'
+# B-V tint: the render harness's tint rows put the blue-white end (B-V -0.4..0.1) at
+# B - R = 69..130 and the orange-red end (B-V 1.0..2.0) at R - B = 87..201, all over 48,
+# while the near-neutral B-V 0.47 sits at |B - R| = 6 and is counted as neither.  Both sides
+# share one number so the two counts measure the same colour distance.
+BLUEWHITE_BLUE_OVER_RED_MARGIN = 48
+ORANGERED_RED_OVER_BLUE_MARGIN = 48
+
+# At least this many lit pixels outside the text box must be distinctly blue-white.  Half the
+# count make smoke measured on the lines-on ROM at the round-tinted-star HEAD, rounded down to
+# a multiple of 50: 218 blue-white pixels of 1,748 lit, so 100 is 46% of the measured count,
+# i.e. the blue-white end of the tint of the ~800 stars the opening view draws.  The half is
+# the headroom for a view panned before the capture and for a catalogue cut, the same headroom
+# MIN_LIT_PIXELS states.
+MIN_BLUEWHITE_PIXELS = 100
+
+# At least this many lit pixels outside the text box must be distinctly orange-red.  Half the
+# count the same make smoke run measured, again rounded down to a multiple of 50: 415 orange-red
+# pixels of 1,748 lit, so 200 is 48% of the measured count -- the cool end of the B-V
+# distribution is the wider part of a bright-star catalogue, which is why this minimum is above
+# MIN_BLUEWHITE_PIXELS rather than the two being one number.
+MIN_ORANGERED_PIXELS = 200
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _IHDR = struct.Struct("!IIBBBBB")
@@ -429,7 +469,9 @@ class PixelCounts:
 
     ``lit_pixels`` and ``nonblack_pixels`` are the counts that face the thresholds; the
     ``*_in_text_region`` fields carry what the excluded box held, so a report can show
-    that the frame-time text was seen and still not counted.
+    that the frame-time text was seen and still not counted.  ``bluewhite_pixels`` and
+    ``orangered_pixels`` are the hue counts: subsets of ``lit_pixels`` outside the box
+    whose channels pass the two margins, so a grey-lit picture scores 0 on both.
     """
 
     total_pixels: int
@@ -440,6 +482,8 @@ class PixelCounts:
     nonblack_pixels: int
     nonblack_fraction: float
     max_luminance: int
+    bluewhite_pixels: int
+    orangered_pixels: int
 
 
 @dataclass(frozen=True)
@@ -477,7 +521,11 @@ def classify_pixels(rgb: bytes, width: int, height: int) -> PixelCounts:
     *rgb* is the row-major RGB the decoder returns, exactly ``width * height * 3`` bytes.
     A pixel is lit when its luma reaches :data:`LIT_LUMINANCE_MIN` and non-black when it
     is above :data:`BLACK_LUMINANCE_MAX`; both counts, and the fraction, are taken over
-    the pixels outside the excluded box, so text drawn in that box raises no count.
+    the pixels outside the excluded box, so text drawn in that box raises no count.  A lit
+    pixel is additionally counted as blue-white when its blue channel is more than
+    :data:`BLUEWHITE_BLUE_OVER_RED_MARGIN` above its red and as orange-red when its red is
+    more than :data:`ORANGERED_RED_OVER_BLUE_MARGIN` above its blue -- hue is a property of
+    a lit pixel only, so the black sky is never a colour and a grey star is neither hue.
 
     :raises ScreenshotError: on a buffer whose length is not the one the dimensions say,
     or on non-positive dimensions.
@@ -498,12 +546,16 @@ def classify_pixels(rgb: bytes, width: int, height: int) -> PixelCounts:
     lit_in_box = 0
     nonblack = 0
     max_luma = 0
+    bluewhite = 0
+    orangered = 0
     for row in range(height):
         in_box_row = box_y0 <= row < box_y1
         base = row * width * 3
         for column in range(width):
             index = base + column * 3
-            luminance = _luma(rgb[index], rgb[index + 1], rgb[index + 2])
+            red = rgb[index]
+            blue = rgb[index + 2]
+            luminance = _luma(red, rgb[index + 1], blue)
             total += 1
             if in_box_row and box_x0 <= column < box_x1:
                 excluded += 1
@@ -515,6 +567,10 @@ def classify_pixels(rgb: bytes, width: int, height: int) -> PixelCounts:
                 max_luma = luminance
             if luminance >= LIT_LUMINANCE_MIN:
                 lit += 1
+                if blue > red + BLUEWHITE_BLUE_OVER_RED_MARGIN:
+                    bluewhite += 1
+                elif red > blue + ORANGERED_RED_OVER_BLUE_MARGIN:
+                    orangered += 1
             if luminance > BLACK_LUMINANCE_MAX:
                 nonblack += 1
     # A picture with nothing outside the text box has no black sky to show at all, so it
@@ -529,15 +585,20 @@ def classify_pixels(rgb: bytes, width: int, height: int) -> PixelCounts:
         nonblack_pixels=nonblack,
         nonblack_fraction=fraction,
         max_luminance=max_luma,
+        bluewhite_pixels=bluewhite,
+        orangered_pixels=orangered,
     )
 
 
 def check_image(path: Path) -> ImageCheck:
     """Return the verdict for the PNG *path*: every rule with its measured number.
 
-    The rules are the three the PRD's US-5 states: the picture is the 320x240 the ROM
+    The rules are the three the PRD's US-5 states -- the picture is the 320x240 the ROM
     renders, it has at least :data:`MIN_LIT_PIXELS` lit pixels outside the frame-time box,
-    and those pixels sit on a black sky.  A failure to read the picture is a
+    and those pixels sit on a black sky -- plus the two hue counts docs/specs/N64P-10-prd.yaml
+    US-4 adds: enough of the lit pixels are distinctly blue-white and enough are distinctly
+    orange-red.  The hue rules are additional, not replacements: every one of them has to
+    hold for the picture to pass.  A failure to read the picture is a
     :class:`ScreenshotError`, not a rule failure: an absent or unreadable capture is an
     unusable input (exit 2), while a readable picture that draws too little is a
     threshold failure (exit 1).
@@ -566,6 +627,26 @@ def check_image(path: Path) -> ImageCheck:
             threshold=f"<= {MAX_NONBLACK_FRACTION}",
             meaning="the lit pixels are a star field on black, not a white or garbage frame",
         ),
+        RuleCheck(
+            name="bluewhite_pixels",
+            passed=counts.bluewhite_pixels >= MIN_BLUEWHITE_PIXELS,
+            measured=str(counts.bluewhite_pixels),
+            threshold=f">= {MIN_BLUEWHITE_PIXELS}",
+            meaning=(
+                "lit pixels reach a blue channel more than "
+                f"{BLUEWHITE_BLUE_OVER_RED_MARGIN} over red: the tint's blue-white end is drawn"
+            ),
+        ),
+        RuleCheck(
+            name="orangered_pixels",
+            passed=counts.orangered_pixels >= MIN_ORANGERED_PIXELS,
+            measured=str(counts.orangered_pixels),
+            threshold=f">= {MIN_ORANGERED_PIXELS}",
+            meaning=(
+                "lit pixels reach a red channel more than "
+                f"{ORANGERED_RED_OVER_BLUE_MARGIN} over blue: the tint's orange-red end is drawn"
+            ),
+        ),
     )
     return ImageCheck(
         path=str(path),
@@ -584,6 +665,8 @@ def summarise(result: ImageCheck) -> str:
         f"{result.width}x{result.height}, {counts.lit_pixels} lit of {counts.counted_pixels} "
         f"counted pixels ({counts.excluded_pixels} excluded in the text box, "
         f"{counts.lit_pixels_in_text_region} lit there), "
+        f"{counts.bluewhite_pixels} blue-white and {counts.orangered_pixels} orange-red of "
+        f"the lit pixels, "
         f"non-black fraction {counts.nonblack_fraction:.4f}, "
         f"max luma {counts.max_luminance}"
     )
@@ -601,8 +684,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"against the named thresholds in this file: the picture is "
             f"{PICTURE_WIDTH}x{PICTURE_HEIGHT}, it has at least {MIN_LIT_PIXELS} pixels of "
             f"luma at or above {LIT_LUMINANCE_MIN} outside the {TEXT_REGION_EXCLUDE} "
-            f"frame-time box, and at most {MAX_NONBLACK_FRACTION} of the pixels outside "
-            f"that box are above {BLACK_LUMINANCE_MAX}.  Exits 0 when every rule holds, 1 "
+            f"frame-time box, at most {MAX_NONBLACK_FRACTION} of the pixels outside "
+            f"that box are above {BLACK_LUMINANCE_MAX}, and at least "
+            f"{MIN_BLUEWHITE_PIXELS} of its lit pixels have blue more than "
+            f"{BLUEWHITE_BLUE_OVER_RED_MARGIN} over red while at least "
+            f"{MIN_ORANGERED_PIXELS} have red more than "
+            f"{ORANGERED_RED_OVER_BLUE_MARGIN} over blue.  Exits 0 when every rule holds, 1 "
             "when a threshold was violated, 2 when the image is missing, is not a PNG, or "
             "is a PNG neither this reader nor the convert fallback can produce pixels from."
         )

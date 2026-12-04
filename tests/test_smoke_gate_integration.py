@@ -61,6 +61,30 @@ SURFACE_W, SURFACE_H = 768, 576
 SURFACE_X, SURFACE_Y = 236, 177
 BLOCK_SPACING, BLOCK_SIZE = 32, 8
 
+# The synthetic field's colours: the two hue ends of the tint src/render/starfield.c
+# compiles, put on a grey near the top of rom/main.c's STARS_GREY_MIN..STARS_GREY_MAX ramp,
+# through the double restatement tests/test_render_harness_c.py pins to that mapping.  At the
+# very top of the ramp a blue tint clamps its blue channel at 255 and stops clearing the
+# checker's blue-white margin, which is why the block grey is 240 and not 255.
+TESTS = ROOT / "tests"
+if str(TESTS) not in sys.path:
+    sys.path.insert(0, str(TESTS))
+
+import test_render_harness_c as tintgate  # noqa: E402
+
+HUE_BLUEWHITE_BV = -0.4
+HUE_ORANGERED_BV = 2.0
+HUE_BLOCK_GREY = 240
+
+
+def _tinted(bv: float, grey: int) -> tuple[int, int, int]:
+    red, green, blue = tintgate._tint_reference(bv, grey)
+    return int(red), int(green), int(blue)
+
+
+def _hex(colour: tuple[int, int, int]) -> str:
+    return "#{:02x}{:02x}{:02x}".format(*colour)
+
 
 def _read(relative: str) -> str:
     return (ROOT / relative).read_text(encoding="utf-8")
@@ -97,8 +121,19 @@ def test_picture_size_is_one_contract_across_all_files() -> None:
     assert starfield_size == checker_size
 
 
-def _draw_star_field() -> str:
-    parts = []
+def _draw_star_field() -> list[str]:
+    """convert arguments drawing the synthetic field, alternating the two hue-end fills.
+
+    The blocks are painted with the blue-white and orange-red ends of the render layer's own
+    tint instead of white, because a grey-scale field lights the picture yet carries neither
+    hue, and the checker now requires both hue counts to clear their minima.
+    """
+    fills = (
+        _hex(_tinted(HUE_BLUEWHITE_BV, HUE_BLOCK_GREY)),
+        _hex(_tinted(HUE_ORANGERED_BV, HUE_BLOCK_GREY)),
+    )
+    parts: list[str] = []
+    index = 0
     row = BLOCK_SIZE
     while row <= SURFACE_H - 2 * BLOCK_SIZE:
         column = BLOCK_SIZE
@@ -107,10 +142,11 @@ def _draw_star_field() -> str:
             y0 = SURFACE_Y + row
             x1 = x0 + BLOCK_SIZE
             y1 = y0 + BLOCK_SIZE
-            parts.append(f"rectangle {x0},{y0} {x1},{y1}")
+            parts += ["-fill", fills[index % 2], "-draw", f"rectangle {x0},{y0} {x1},{y1}"]
+            index += 1
             column += BLOCK_SPACING
         row += BLOCK_SPACING
-    return " ".join(parts)
+    return parts
 
 
 def _run_convert(*args: str) -> None:
@@ -125,8 +161,13 @@ def _build_scaled_capture(name: str, *, lit: bool) -> Path:
     cropped = FIXTURE_ROOT / f"{name}_crop.png"
     scaled = FIXTURE_ROOT / f"{name}_240.png"
     if lit:
-        _run_convert("-size", f"{CAPTURE_W}x{CAPTURE_H}", "xc:black",
-                     "-fill", "white", "-draw", _draw_star_field(), str(capture))
+        _run_convert(
+            "-size",
+            f"{CAPTURE_W}x{CAPTURE_H}",
+            "xc:black",
+            *_draw_star_field(),
+            str(capture),
+        )
     else:
         _run_convert("-size", f"{CAPTURE_W}x{CAPTURE_H}", "xc:black", str(capture))
     _run_convert(str(capture), "-crop", f"{SURFACE_W}x{SURFACE_H}+{SURFACE_X}+{SURFACE_Y}",
@@ -143,6 +184,8 @@ def test_crop_and_rescale_chain_passes_a_lit_field() -> None:
     assert (result.width, result.height) == (checker.PICTURE_WIDTH, checker.PICTURE_HEIGHT)
     assert result.counts.lit_pixels >= checker.MIN_LIT_PIXELS
     assert result.counts.nonblack_fraction <= checker.MAX_NONBLACK_FRACTION
+    assert result.counts.bluewhite_pixels >= checker.MIN_BLUEWHITE_PIXELS
+    assert result.counts.orangered_pixels >= checker.MIN_ORANGERED_PIXELS
     assert result.passed, checker.summarise(result)
 
 
