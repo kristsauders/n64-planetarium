@@ -23,6 +23,10 @@ field, so the gate feeds it pictures it builds here rather than any committed sc
 * ``MIN_LIT_PIXELS`` is pinned to the calibrated fraction of the harness ``drawn`` count
   (docs/specs/N64P-4-prd.yaml Decision, CFU1), so raising or lowering it cannot quietly
   make the gate vacuous.
+* the hue fixtures are synthetic fields of tinted dots: dim-only blue-white and orange-red
+  at the ROM's dimmest star grey, with one 2x2 tint on a grey under the lit floor that
+  stays unlit and carries no hue; one hue end only, which fails the other rule; and a
+  grey-only field that holds the size, lit and sky rules while both hue rules read 0.
 * the thresholds themselves are pinned as named module constants, and the CLI is asserted
   to carry no threshold-tuning flag (docs/specs/N64P-4-interview.yaml Q04).
 
@@ -52,6 +56,7 @@ if str(TESTS) not in sys.path:
 
 import check_screenshot as checker  # noqa: E402
 import test_catalog_render_pipeline as pipeline  # noqa: E402
+import test_render_harness_c as tintgate  # noqa: E402
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -74,6 +79,35 @@ CALIBRATED_LIT_PIXELS_PER_DRAWN_STAR = 0.75
 CALIBRATION_TOLERANCE_PX = 8
 CALIBRATED_AREA_FRACTION = 0.5
 CALIBRATED_AREA_FRACTION_TOLERANCE = 0.1
+
+# The hue calibration (docs/specs/N64P-10-prd.yaml US-4): the two counts make smoke
+# measured on build/smoke.png at the round-tinted-star HEAD -- `make smoke` printed 218
+# blue-white and 415 orange-red of 1,748 lit pixels outside the text box, and the same run
+# with the lines off printed 206 and 419, which is what shows the counts are the stars'
+# B-V tint rather than the constellation lines' own blue-grey.  The two minima sit at half
+# those measurements rounded down to a multiple of 50, the same half-headroom MIN_LIT_PIXELS
+# is calibrated with.
+SMOKE_BLUEWHITE_PIXELS = 218
+SMOKE_ORANGERED_PIXELS = 415
+HUE_CALIBRATED_FRACTION = 0.5
+HUE_CALIBRATED_FRACTION_TOLERANCE = 0.15
+
+# The colours the fixtures paint their stars with.  Every one is a B-V of the colour sweep
+# tests/c/render_main.c measures, put on a grey through the double restatement of
+# starfield_bv_to_rgb that tests/test_render_harness_c.py pins to the compiled mapping, so
+# no RGB triple here is invented and a tint change moves these fixtures with the tint.
+HUE_BLUEWHITE_BV = -0.4
+HUE_ORANGERED_BV = 2.0
+HUE_NEUTRAL_BV = 0.47
+# The B-Vs the known-good field cycles its stars through: the two hue ends, the near-neutral
+# colour the Sun has, and the two mid-range colours between them.
+HUE_SWEEP_BVS = (HUE_BLUEWHITE_BV, 0.0, HUE_NEUTRAL_BV, 1.0, HUE_ORANGERED_BV)
+# The bright fixture grey is STARS_GREY_MAX - 15 = 240 rather than STARS_GREY_MAX, because at
+# grey 252 or above a blue tint clamps its blue channel at 255 and its B - R gap falls under
+# the checker's margin -- the grey-ramp rows tests/c/render_main.c prints for B-V -0.4 give
+# B - R = 55 at grey 240, 43 at 252 and 40 at 255.  The bright fixture is a star one step
+# below the top of the ramp, which is what the clamping means for the gate.
+HUE_BRIGHT_GREY_BELOW_MAX = 15
 
 
 def _chunk(kind: bytes, body: bytes) -> bytes:
@@ -109,17 +143,63 @@ def _put(rgb: bytearray, width: int, x: int, y: int, grey: int) -> None:
     rgb[index + 2] = grey
 
 
-def _dots(rgb: bytearray, width: int, height: int, count: int, grey: int = 200) -> int:
-    """Light non-overlapping 2x2 dots below the text box until *count* pixels are lit."""
+def _put_colour(rgb: bytearray, width: int, x: int, y: int, colour: tuple[int, int, int]) -> None:
+    """Paint one pixel of *rgb* with an RGB triple."""
+    index = (y * width + x) * 3
+    rgb[index : index + 3] = bytes(colour)
+
+
+def _tinted(bv: float, grey: int) -> tuple[int, int, int]:
+    """starfield_bv_to_rgb's triple for (bv, grey), through the double restatement in
+    tests/test_render_harness_c.py that its own gate pins to the compiled mapping."""
+    red, green, blue = tintgate._tint_reference(bv, grey)
+    return int(red), int(green), int(blue)
+
+
+def _rom_grey_bounds() -> tuple[int, int]:
+    """STARS_GREY_MIN and STARS_GREY_MAX as rom/main.c defines them."""
+    source = (ROOT / "rom" / "main.c").read_text()
+    return int(_grep_define(source, "STARS_GREY_MIN")), int(_grep_define(source, "STARS_GREY_MAX"))
+
+
+def _hue_palette() -> tuple[tuple[int, int, int], ...]:
+    """The two hue ends at the ROM's own grey ends: dim and bright blue-white, then dim and
+    bright orange-red.  Every entry is a tint the render layer produces, not a chosen RGB."""
+    grey_min, grey_max = _rom_grey_bounds()
+    bright = grey_max - HUE_BRIGHT_GREY_BELOW_MAX
+    return (
+        _tinted(HUE_BLUEWHITE_BV, grey_min),
+        _tinted(HUE_BLUEWHITE_BV, bright),
+        _tinted(HUE_ORANGERED_BV, grey_min),
+        _tinted(HUE_ORANGERED_BV, bright),
+    )
+
+
+def _dots(
+    rgb: bytearray,
+    width: int,
+    height: int,
+    count: int,
+    colours: tuple[tuple[int, int, int], ...] | None = None,
+) -> int:
+    """Light non-overlapping 2x2 dots below the text box until *count* pixels are lit.
+
+    The dots cycle through *colours*, which defaults to :func:`_hue_palette`, so a fixture
+    built here carries both hue ends the way the drawn field does.
+    """
+    palette = _hue_palette() if colours is None else colours
     _box_x0, _box_y0, _box_x1, box_y1 = checker.TEXT_REGION_EXCLUDE
     lit = 0
+    dot = 0
     y = box_y1 + 1
     while lit < count and y + 1 < height - 1:
         for x in range(1, width - 2, 2):
-            _put(rgb, width, x, y, grey)
-            _put(rgb, width, x + 1, y, grey)
-            _put(rgb, width, x, y + 1, grey)
-            _put(rgb, width, x + 1, y + 1, grey)
+            colour = palette[dot % len(palette)]
+            dot += 1
+            _put_colour(rgb, width, x, y, colour)
+            _put_colour(rgb, width, x + 1, y, colour)
+            _put_colour(rgb, width, x, y + 1, colour)
+            _put_colour(rgb, width, x + 1, y + 1, colour)
             lit += 4
             if lit >= count:
                 break
@@ -128,12 +208,20 @@ def _dots(rgb: bytearray, width: int, height: int, count: int, grey: int = 200) 
 
 
 def _fill_rect(
-    rgb: bytearray, width: int, height: int, x0: int, y0: int, x1: int, y1: int, grey: int
+    rgb: bytearray,
+    width: int,
+    height: int,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    grey: int | tuple[int, int, int],
 ) -> None:
-    """Fill the half-open pixel rectangle [x0, x1) x [y0, y1) with *grey*."""
+    """Fill the half-open pixel rectangle [x0, x1) x [y0, y1) with *grey* or one RGB triple."""
+    colour = (grey, grey, grey) if isinstance(grey, int) else grey
     for row in range(max(y0, 0), min(y1, height)):
         for column in range(max(x0, 0), min(x1, width)):
-            _put(rgb, width, column, row, grey)
+            _put_colour(rgb, width, column, row, colour)
 
 
 def _grey_level(size: float, grey_min: int, grey_max: int) -> int:
@@ -149,19 +237,25 @@ def _drawn_field(
     """Rasterize the harness's drawn stars the way draw_stars() in rom/main.c fills them.
 
     Each star is the half-open rectangle [x, x + size) x [y, y + size) the ROM hands to
-    rdpq_fill_rectangle, so the fixture covers every pixel that rectangle touches --
-    from floor(x) to ceil(x + size) -- with the far edge clamped to the screen exactly
-    as draw_stars clamps x1 and y1, in the grey grey_level(size) gives it.  Overlapping
-    dots overwrite rather than add, as a fill does.
+    rdpq_fill_rectangle, so the fixture covers every pixel that rectangle touches -- from
+    floor(x) to ceil(x + size) -- with the far edge clamped to the screen exactly as
+    draw_stars clamps x1 and y1.  Its colour is the tint starfield_bv_to_rgb puts on the
+    grey grey_level(size) gives it, at the B-V of :data:`HUE_SWEEP_BVS` the star's index
+    lands on: the pipeline harness reports positions and sizes only, so the field's colours
+    are the render layer's own measured colour sweep cycled over the harness's own stars
+    rather than a per-star colour this gate could not obtain.
     """
     width, height = checker.PICTURE_WIDTH, checker.PICTURE_HEIGHT
     rgb = _canvas(width, height, 0)
-    for x, y, size in stars:
+    for index, (x, y, size) in enumerate(stars):
         x0 = math.floor(x)
         y0 = math.floor(y)
         x1 = min(math.ceil(x + size), width)
         y1 = min(math.ceil(y + size), height)
-        _fill_rect(rgb, width, height, x0, y0, x1, y1, _grey_level(size, grey_min, grey_max))
+        bv = HUE_SWEEP_BVS[index % len(HUE_SWEEP_BVS)]
+        colour = _tinted(bv, _grey_level(size, grey_min, grey_max))
+        _fill_rect(rgb, width, height, x0, y0, x1, y1, colour)
+    # Overlapping stars overwrite rather than add, as a fill does.
     return rgb
 
 
@@ -263,6 +357,10 @@ def test_thresholds_are_named_module_constants() -> None:
     assert isinstance(checker.BLACK_LUMINANCE_MAX, int)
     assert isinstance(checker.MAX_NONBLACK_FRACTION, float)
     assert len(checker.TEXT_REGION_EXCLUDE) == 4
+    assert isinstance(checker.BLUEWHITE_BLUE_OVER_RED_MARGIN, int)
+    assert isinstance(checker.ORANGERED_RED_OVER_BLUE_MARGIN, int)
+    assert isinstance(checker.MIN_BLUEWHITE_PIXELS, int) and checker.MIN_BLUEWHITE_PIXELS > 0
+    assert isinstance(checker.MIN_ORANGERED_PIXELS, int) and checker.MIN_ORANGERED_PIXELS > 0
 
 
 def test_lit_threshold_sits_below_the_roms_dimmest_star_grey() -> None:
@@ -315,6 +413,8 @@ def test_all_black_picture_counts_nothing(sparse_rgb: tuple[bytearray, int, int]
     assert counts.nonblack_pixels == 0
     assert counts.nonblack_fraction == 0.0
     assert counts.max_luminance == 0
+    assert counts.bluewhite_pixels == 0
+    assert counts.orangered_pixels == 0
 
 
 def test_sparse_field_clears_min_lit_pixels(sparse_rgb: tuple[bytearray, int, int]) -> None:
@@ -326,6 +426,9 @@ def test_sparse_field_clears_min_lit_pixels(sparse_rgb: tuple[bytearray, int, in
     assert counts.lit_pixels_in_text_region == 0
     assert counts.nonblack_pixels == checker.MIN_LIT_PIXELS
     assert counts.nonblack_fraction < checker.MAX_NONBLACK_FRACTION
+    # Exact integers: the fixture dots cycle through the two hue ends, so half the lit
+    # pixels clear each margin.
+    assert counts.bluewhite_pixels + counts.orangered_pixels == counts.lit_pixels
 
 
 def test_mostly_white_picture_is_all_nonblack() -> None:
@@ -335,6 +438,10 @@ def test_mostly_white_picture_is_all_nonblack() -> None:
     # Exact: every pixel of a 255-grey frame is above both floors.
     assert counts.nonblack_pixels == counts.counted_pixels
     assert counts.nonblack_fraction == 1.0
+    # Exact: grey pixels have R == B, so a grey-scale frame carries neither hue.  This is
+    # what makes the hue rules fail the picture drawn before US-4's tint existed.
+    assert counts.bluewhite_pixels == 0
+    assert counts.orangered_pixels == 0
 
 
 def test_text_only_in_the_excluded_box_counts_as_nothing() -> None:
@@ -363,6 +470,263 @@ def test_grey_ramp_floors_split_a_dim_star_from_black_sky() -> None:
     # ceiling) are lit and non-black, grey 32 is sky.
     assert counts.lit_pixels == 1
     assert counts.nonblack_pixels == 2
+
+
+def test_dim_and_bright_hue_ends_are_counted_and_the_margin_edge_is_not() -> None:
+    """Dim and bright blue-white and orange-red are each counted; a colour exactly at the
+    margin, a near-neutral colour and a blue tint below the lit floor are each not."""
+    grey_min, grey_max = _rom_grey_bounds()
+    bright = grey_max - HUE_BRIGHT_GREY_BELOW_MAX
+    bluewhite_dim = _tinted(HUE_BLUEWHITE_BV, grey_min)
+    bluewhite_bright = _tinted(HUE_BLUEWHITE_BV, bright)
+    orangered_dim = _tinted(HUE_ORANGERED_BV, grey_min)
+    orangered_bright = _tinted(HUE_ORANGERED_BV, bright)
+    neutral = _tinted(HUE_NEUTRAL_BV, grey_min)
+    margin = checker.BLUEWHITE_BLUE_OVER_RED_MARGIN
+    assert margin == checker.ORANGERED_RED_OVER_BLUE_MARGIN
+    # The four fixture colours really are past the margin the checker uses, at both ends of
+    # the ROM's own grey ramp.
+    for colour in (bluewhite_dim, bluewhite_bright):
+        assert colour[2] - colour[0] > margin, colour
+    for colour in (orangered_dim, orangered_bright):
+        assert colour[0] - colour[2] > margin, colour
+    assert abs(neutral[2] - neutral[0]) <= margin, neutral
+
+    rgb = _canvas(320, 240, 0)
+    for index, colour in enumerate(
+        (bluewhite_dim, bluewhite_bright, orangered_dim, orangered_bright, neutral)
+    ):
+        for dy in (0, 1):
+            for dx in (0, 1):
+                _put_colour(rgb, 320, 200 + 10 * index + dx, 100 + dy, colour)
+    # A pixel exactly at the margin is not "distinctly" anything, in either direction.
+    _put_colour(rgb, 320, 250, 100, (100, 100, 100 + margin))
+    _put_colour(rgb, 320, 251, 100, (100 + margin, 100, 100))
+    # A blue tint on a grey below the lit floor is sky-side non-black, and no hue count.
+    unlit_grey = (checker.BLACK_LUMINANCE_MAX + checker.LIT_LUMINANCE_MIN) // 2
+    unlit_blue = _tinted(HUE_BLUEWHITE_BV, unlit_grey)
+    assert unlit_blue[2] - unlit_blue[0] > margin, unlit_blue
+    for dy in (0, 1):
+        for dx in (0, 1):
+            _put_colour(rgb, 320, 280 + dx, 100 + dy, unlit_blue)
+
+    counts = checker.classify_pixels(bytes(rgb), 320, 240)
+    # Exact integers: five 2x2 blocks plus two single pixels are 22 lit, the 2x2 unlit block
+    # is 4 more non-black; eight pixels clear the blue-white margin and eight the red one.
+    assert counts.lit_pixels == 22
+    assert counts.nonblack_pixels == 26
+    assert counts.bluewhite_pixels == 8
+    assert counts.orangered_pixels == 8
+
+
+def test_hue_is_a_property_of_lit_pixels_only() -> None:
+    """Lit pixels inside the text box are not hue-counted, as they are not lit-counted."""
+    rgb = _canvas(320, 240, 0)
+    box_x0, box_y0, box_x1, box_y1 = checker.TEXT_REGION_EXCLUDE
+    palette = _hue_palette()
+    painted = 0
+    for row in range(box_y0, box_y1):
+        for column in range(box_x0, box_x1):
+            _put_colour(rgb, 320, column, row, palette[(row + column) % len(palette)])
+            painted += 1
+    counts = checker.classify_pixels(bytes(rgb), 320, 240)
+    # Exact: the whole excluded box is tinted lit pixels, and nothing outside it is lit.
+    assert counts.lit_pixels_in_text_region == painted
+    assert counts.excluded_pixels == painted
+    assert counts.lit_pixels == 0
+    assert counts.bluewhite_pixels == 0
+    assert counts.orangered_pixels == 0
+
+
+def test_a_line_coloured_pixel_is_neither_hue() -> None:
+    """rom/main.c's constellation-line colour is bluish, and the margin keeps it out."""
+    source = (ROOT / "rom" / "main.c").read_text()
+    line = (
+        int(_grep_define(source, "STARS_LINE_R")),
+        int(_grep_define(source, "STARS_LINE_G")),
+        int(_grep_define(source, "STARS_LINE_B")),
+    )
+    # The lines are bluer than red by less than the checker's margin, which is why the margin
+    # was set where it was: the constellation lines must not carry the blue-white count.
+    assert line[2] - line[0] > 0
+    assert line[2] - line[0] < checker.BLUEWHITE_BLUE_OVER_RED_MARGIN, line
+    rgb = _canvas(320, 240, 0)
+    for dy in (0, 1):
+        for dx in (0, 1):
+            _put_colour(rgb, 320, 200 + dx, 100 + dy, line)
+    counts = checker.classify_pixels(bytes(rgb), 320, 240)
+    # Exact: the line colour is lit (it is above LIT_LUMINANCE_MIN by the US-1 calibration)
+    # and lands on neither hue.
+    assert counts.lit_pixels == 4
+    assert counts.bluewhite_pixels == 0
+    assert counts.orangered_pixels == 0
+
+
+def test_hue_minima_are_half_the_counts_make_smoke_measured() -> None:
+    """The two minima sit at half the hue counts the ROM run measured, within tolerance."""
+    for name, minimum, measured in (
+        ("MIN_BLUEWHITE_PIXELS", checker.MIN_BLUEWHITE_PIXELS, SMOKE_BLUEWHITE_PIXELS),
+        ("MIN_ORANGERED_PIXELS", checker.MIN_ORANGERED_PIXELS, SMOKE_ORANGERED_PIXELS),
+    ):
+        assert isinstance(minimum, int) and minimum > 0, name
+        assert minimum < checker.MIN_LIT_PIXELS, name
+        low = (HUE_CALIBRATED_FRACTION - HUE_CALIBRATED_FRACTION_TOLERANCE) * measured
+        high = (HUE_CALIBRATED_FRACTION + HUE_CALIBRATED_FRACTION_TOLERANCE) * measured
+        assert low <= minimum <= high, f"{name} = {minimum} is outside [{low:.1f}, {high:.1f}]"
+
+
+def _sub_floor_tint(bv: float) -> tuple[int, int, int]:
+    """A tint on a grey halfway between BLACK_LUMINANCE_MAX and LIT_LUMINANCE_MIN: sky-side
+    non-black, and under the lit floor, so it can carry neither hue."""
+    grey = (checker.BLACK_LUMINANCE_MAX + checker.LIT_LUMINANCE_MIN) // 2
+    return _tinted(bv, grey)
+
+
+def _free_block(rgb: bytearray, width: int, height: int) -> tuple[int, int]:
+    """The top-left corner of the first all-black 2x2 area below TEXT_REGION_EXCLUDE.
+
+    A fixture that adds its own pixels after :func:`_dots` takes its position from the
+    canvas rather than from a row number the dots happen to leave free, so a change of the
+    dots' start, step or count cannot make the added pixels land on a lit one.
+    """
+    _box_x0, _box_y0, _box_x1, box_y1 = checker.TEXT_REGION_EXCLUDE
+    for row in range(box_y1, height - 1):
+        for column in range(1, width - 1):
+            black = all(
+                rgb[((row + dy) * width + column + dx) * 3 + channel] == 0
+                for dy in (0, 1)
+                for dx in (0, 1)
+                for channel in (0, 1, 2)
+            )
+            if black:
+                return column, row
+    raise AssertionError(f"the {width}x{height} fixture has no free 2x2 block")
+
+
+def test_a_grey_field_passes_the_older_rules_and_fails_both_hue_rules(fixture_dir: Path) -> None:
+    """A field lit only by the ROM's own greys is a lit star field on a black sky that drew
+    no colour: the size, lit and sky rules hold and each hue rule fails with 0 measured."""
+    grey_min, grey_max = _rom_grey_bounds()
+    greys = ((grey_min,) * 3, (grey_max - HUE_BRIGHT_GREY_BELOW_MAX,) * 3)
+    rgb = _canvas(320, 240, 0)
+    _dots(rgb, 320, 240, checker.MIN_LIT_PIXELS, colours=greys)
+    path = _write_fixture(fixture_dir, "grey_field", rgb)
+    result = checker.check_image(path)
+    rules = _rules(result)
+    # Exact integers: the fixture lights exactly MIN_LIT_PIXELS grey pixels outside the box,
+    # and a grey triple has R == B, so a recount here says what the checker must say.
+    assert result.counts.lit_pixels == checker.MIN_LIT_PIXELS
+    assert _hue_outside_box(rgb, 320, 240) == (0, 0)
+    assert result.counts.bluewhite_pixels == 0
+    assert result.counts.orangered_pixels == 0
+    assert rules["size"].passed is True
+    assert rules["lit_pixels"].passed is True
+    assert rules["mostly_black_sky"].passed is True
+    assert rules["bluewhite_pixels"].passed is False
+    assert rules["bluewhite_pixels"].measured == "0"
+    assert rules["orangered_pixels"].passed is False
+    assert rules["orangered_pixels"].measured == "0"
+    assert result.passed is False
+    assert checker.main(["--image", str(path)]) == 1
+
+
+def test_dim_hue_only_field_is_lit_counted_and_clears_both_minima(fixture_dir: Path) -> None:
+    """Every pixel of a field drawn at the ROM's dimmest star grey, and one block under the
+    lit floor, so the dim end of the tint is lit and hue-counted while a sub-floor tint is
+    neither.
+
+    The fixture's only colours are the two hue ends at STARS_GREY_MIN, so nothing here is
+    bright: this is the dim end of the ramp the smoke gate has to see.
+    """
+    grey_min, _grey_max = _rom_grey_bounds()
+    dim_bluewhite = _tinted(HUE_BLUEWHITE_BV, grey_min)
+    dim_orangered = _tinted(HUE_ORANGERED_BV, grey_min)
+    margin = checker.BLUEWHITE_BLUE_OVER_RED_MARGIN
+    assert _luma(bytes(dim_bluewhite), 0) >= checker.LIT_LUMINANCE_MIN, dim_bluewhite
+    assert _luma(bytes(dim_orangered), 0) >= checker.LIT_LUMINANCE_MIN, dim_orangered
+    assert dim_bluewhite[2] - dim_bluewhite[0] > margin, dim_bluewhite
+    assert dim_orangered[0] - dim_orangered[2] > margin, dim_orangered
+
+    rgb = _canvas(320, 240, 0)
+    _dots(rgb, 320, 240, checker.MIN_LIT_PIXELS, colours=(dim_bluewhite, dim_orangered))
+    # A 2x2 blue-white block on a grey under the lit floor: counted as sky-side non-black
+    # only, never lit and never blue-white.
+    sub_floor = _sub_floor_tint(HUE_BLUEWHITE_BV)
+    assert _luma(bytes(sub_floor), 0) < checker.LIT_LUMINANCE_MIN, sub_floor
+    assert _luma(bytes(sub_floor), 0) > checker.BLACK_LUMINANCE_MAX, sub_floor
+    assert sub_floor[2] - sub_floor[0] > margin, sub_floor
+    block_x, block_y = _free_block(rgb, 320, 240)
+    assert block_y >= checker.TEXT_REGION_EXCLUDE[3], (block_x, block_y)
+    for dy in (0, 1):
+        for dx in (0, 1):
+            _put_colour(rgb, 320, block_x + dx, block_y + dy, sub_floor)
+
+    path = _write_fixture(fixture_dir, "dim_hues", rgb)
+    result = checker.check_image(path)
+    half = checker.MIN_LIT_PIXELS // 2
+    # Exact integers: the 600 dim tinted pixels are all lit and split 2:2 between the hue
+    # ends; the sub-floor block adds 4 non-black pixels and no lit or hue count.
+    assert result.counts.lit_pixels == checker.MIN_LIT_PIXELS
+    assert result.counts.nonblack_pixels == checker.MIN_LIT_PIXELS + 4
+    assert result.counts.bluewhite_pixels == half
+    assert result.counts.orangered_pixels == half
+    assert (result.counts.bluewhite_pixels, result.counts.orangered_pixels) == _hue_outside_box(
+        rgb, 320, 240
+    )
+    assert result.counts.bluewhite_pixels >= checker.MIN_BLUEWHITE_PIXELS, result.counts
+    assert result.counts.orangered_pixels >= checker.MIN_ORANGERED_PIXELS, result.counts
+    assert result.passed is True
+    assert checker.main(["--image", str(path)]) == 0
+
+
+def test_a_one_hue_field_fails_the_other_hue_rule(fixture_dir: Path) -> None:
+    """Each hue rule can fail on its own while the lit and sky rules still pass."""
+    _grey_min, grey_max = _rom_grey_bounds()
+    bright = grey_max - HUE_BRIGHT_GREY_BELOW_MAX
+    palette = _hue_palette()
+    rgb = _canvas(320, 240, 0)
+    _dots(
+        rgb,
+        320,
+        240,
+        checker.MIN_LIT_PIXELS,
+        colours=(palette[0], _tinted(HUE_BLUEWHITE_BV, bright)),
+    )
+    path = _write_fixture(fixture_dir, "blue-only.png", rgb)
+    rules = _rules(checker.check_image(path))
+    assert rules["lit_pixels"].passed is True
+    assert rules["bluewhite_pixels"].passed is True, checker.summarise(checker.check_image(path))
+    assert rules["orangered_pixels"].passed is False
+    assert rules["orangered_pixels"].measured == "0"
+    assert checker.main(["--image", str(path)]) == 1
+
+    rgb = _canvas(320, 240, 0)
+    _dots(
+        rgb,
+        320,
+        240,
+        checker.MIN_LIT_PIXELS,
+        colours=(palette[2], _tinted(HUE_ORANGERED_BV, bright)),
+    )
+    path = _write_fixture(fixture_dir, "red-only.png", rgb)
+    rules = _rules(checker.check_image(path))
+    assert rules["lit_pixels"].passed is True
+    assert rules["orangered_pixels"].passed is True
+    assert rules["bluewhite_pixels"].passed is False
+    assert rules["bluewhite_pixels"].measured == "0"
+    assert checker.main(["--image", str(path)]) == 1
+
+
+def test_hue_counts_are_reported_with_their_minima(sparse_png: Path) -> None:
+    """--report names both hue rules, and the summary line prints both counts."""
+    result = checker.check_image(sparse_png)
+    assert checker.main(["--image", str(sparse_png), "--report"]) == 0
+    summary = checker.summarise(result)
+    assert f"{result.counts.bluewhite_pixels} blue-white" in summary
+    assert f"{result.counts.orangered_pixels} orange-red" in summary
+    rules = _rules(result)
+    assert rules["bluewhite_pixels"].threshold == f">= {checker.MIN_BLUEWHITE_PIXELS}"
+    assert rules["orangered_pixels"].threshold == f">= {checker.MIN_ORANGERED_PIXELS}"
 
 
 def test_classify_refuses_a_buffer_that_is_not_the_picture() -> None:
@@ -600,8 +964,15 @@ def _text_only_canvas() -> bytearray:
     return rgb
 
 
+def _luma(rgb: bytearray, index: int) -> int:
+    """The Rec. 601 luma of the RGB triple at *index*, on the checker's own weights."""
+    red, green, blue = rgb[index], rgb[index + 1], rgb[index + 2]
+    weights = checker.LUMA_WEIGHTS
+    return round(red * weights[0] + green * weights[1] + blue * weights[2])
+
+
 def _lit_outside_box(rgb: bytearray, width: int, height: int) -> int:
-    """Pixels at or above the checker's lit floor outside TEXT_REGION_EXCLUDE."""
+    """Pixels whose luma reaches the checker's lit floor outside TEXT_REGION_EXCLUDE."""
     box_x0, box_y0, box_x1, box_y1 = checker.TEXT_REGION_EXCLUDE
     lit = 0
     for row in range(height):
@@ -609,10 +980,29 @@ def _lit_outside_box(rgb: bytearray, width: int, height: int) -> int:
             if box_x0 <= column < box_x1 and box_y0 <= row < box_y1:
                 continue
             index = (row * width + column) * 3
-            grey = rgb[index]
-            if grey >= checker.LIT_LUMINANCE_MIN:
+            if _luma(rgb, index) >= checker.LIT_LUMINANCE_MIN:
                 lit += 1
     return lit
+
+
+def _hue_outside_box(rgb: bytearray, width: int, height: int) -> tuple[int, int]:
+    """The checker's two hue counts, recounted here from the RGB triples."""
+    box_x0, box_y0, box_x1, box_y1 = checker.TEXT_REGION_EXCLUDE
+    bluewhite = 0
+    orangered = 0
+    for row in range(height):
+        for column in range(width):
+            if box_x0 <= column < box_x1 and box_y0 <= row < box_y1:
+                continue
+            index = (row * width + column) * 3
+            red, blue = rgb[index], rgb[index + 2]
+            if _luma(rgb, index) < checker.LIT_LUMINANCE_MIN:
+                continue
+            if blue > red + checker.BLUEWHITE_BLUE_OVER_RED_MARGIN:
+                bluewhite += 1
+            elif red > blue + checker.ORANGERED_RED_OVER_BLUE_MARGIN:
+                orangered += 1
+    return bluewhite, orangered
 
 
 def test_known_good_fixture_is_the_harness_drawn_field(
@@ -620,9 +1010,10 @@ def test_known_good_fixture_is_the_harness_drawn_field(
 ) -> None:
     """The passing fixture is the harness's own star field, not a plausible-looking one.
 
-    Every anchor pixel of every ``pipeline star`` line is lit at or above the grey the
-    ROM fills its dimmest star with -- a position the fixture invented could not satisfy
-    that for all 796 stars -- and the field is sparse enough for the black-sky rule.
+    Every anchor pixel of every ``pipeline star`` line reaches the grey the ROM fills its
+    dimmest star with -- a position the fixture invented could not satisfy that for all 796
+    stars -- the field is sparse enough for the black-sky rule, and it lights both hue ends
+    the checker counts.
     """
     width, height = checker.PICTURE_WIDTH, checker.PICTURE_HEIGHT
     grey_min, _grey_max = rom_greys
@@ -632,7 +1023,7 @@ def test_known_good_fixture_is_the_harness_drawn_field(
     for x, y, _size in stars:
         column, row = math.floor(x), math.floor(y)
         index = (row * width + column) * 3
-        if known_good_rgb[index] >= grey_min:
+        if _luma(known_good_rgb, index) >= grey_min:
             anchors_lit += 1
     assert anchors_lit == len(stars), f"{anchors_lit} of {len(stars)} harness stars are drawn"
 
@@ -643,6 +1034,11 @@ def test_known_good_fixture_is_the_harness_drawn_field(
     counts = checker.classify_pixels(bytes(known_good_rgb), width, height)
     assert counts.nonblack_fraction < checker.MAX_NONBLACK_FRACTION, counts
     assert counts.lit_pixels == lit
+    assert (counts.bluewhite_pixels, counts.orangered_pixels) == _hue_outside_box(
+        known_good_rgb, width, height
+    )
+    assert counts.bluewhite_pixels >= checker.MIN_BLUEWHITE_PIXELS, counts
+    assert counts.orangered_pixels >= checker.MIN_ORANGERED_PIXELS, counts
 
 
 def test_known_good_fixture_passes_the_checker(known_good_png: Path) -> None:

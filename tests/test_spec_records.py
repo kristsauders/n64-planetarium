@@ -32,7 +32,7 @@ SPECS_README = SPECS_DIR / "README.md"
 TICKET_ARTIFACTS = ROOT / ".ticket"
 
 # The recorded tickets: the index rows and the spec copies must move together.
-RECORDED_TICKETS = ("N64P-3", "N64P-4", "N64P-9", "N64P-5", "N64P-13")
+RECORDED_TICKETS = ("N64P-3", "N64P-4", "N64P-9", "N64P-5", "N64P-13", "N64P-10")
 
 # The one-sentence summary each index row carries, as approved for that ticket.
 EXPECTED_SUMMARY = {
@@ -57,6 +57,12 @@ EXPECTED_SUMMARY = {
         "Single reviewer-hy4 call over src/render/, verdict triage, confirmed fixes "
         "with host regression tests, and gate verification."
     ),
+    "N64P-10": (
+        "Tints every star from its packed B-V index with a documented, moderately "
+        "saturated B-V to RGB tint scaled onto the existing grey luma ramp, and draws "
+        "stars larger than about 2 px as small filled round discs while single-pixel "
+        "stars stay single pixels, preserving brightness ordering."
+    ),
 }
 
 # The title each index row carries for its ticket.
@@ -66,6 +72,7 @@ EXPECTED_TITLE = {
     "N64P-9": "60 fps star field: measure and cut per-frame cost",
     "N64P-5": "Coloured stars and constellation lines (build order step 4, part 1)",
     "N64P-13": "Code review: render layer (hy4 review test)",
+    "N64P-10": "Round, gently coloured stars",
 }
 
 # SHA-256 of every committed spec copy, taken from the `.ticket/` artifacts at
@@ -81,6 +88,8 @@ RECORDED_SHA256 = {
     "N64P-5-interview.yaml": "6b8e57278dc4afee946a49fcb00a5fe72d329f492dcde95d982e21bcfe900417",
     "N64P-13-prd.yaml": "599fde4828377371c30586c248954042a73a7baeff150874bcbd97f309f1b31e",
     "N64P-13-interview.yaml": "515111d83c8598cd99cdfdd0fb2a5207871676c3c9009afdcc08ee61c82298df",
+    "N64P-10-prd.yaml": "9f70c488eba1db7bcc2ad9853e227335d502f77a7c02fef83c940109ed656696",
+    "N64P-10-interview.yaml": "3d408d949ec5362655ed1371df84d66d0d762aac5d4c5bcf68c39571f0a4a137",
 }
 
 TICKET_ID_RE = re.compile(r"N64P-\d+")
@@ -140,6 +149,15 @@ def test_specs_readme_n64p13_row_is_present_and_approved() -> None:
     cells = _index_rows()["N64P-13"]
     assert cells[1] == EXPECTED_TITLE["N64P-13"], cells
     assert cells[2] == EXPECTED_SUMMARY["N64P-13"], cells
+
+
+def test_specs_readme_n64p10_row_is_present_and_approved() -> None:
+    """The acceptance criterion itself: grep -q '^| N64P-10 |' docs/specs/README.md."""
+    text = SPECS_README.read_text(encoding="utf-8")
+    assert any(line.startswith("| N64P-10 |") for line in text.splitlines()), text
+    cells = _index_rows()["N64P-10"]
+    assert cells[1] == EXPECTED_TITLE["N64P-10"], cells
+    assert cells[2] == EXPECTED_SUMMARY["N64P-10"], cells
 
 
 def test_adding_a_row_leaves_the_earlier_rows_untouched() -> None:

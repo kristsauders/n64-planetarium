@@ -23,10 +23,27 @@ without paying for the whole sky library:
   direction and at the values the linear map says -- which is what proves the
   monotonicity and 1..3 px band rows on the normal build are load-bearing.
 
+* the tint (starfield_bv_to_rgb) prints one `tint case=... bv=... grey=... r=... g=...
+  b=...` data row per case it measures, and every byte of every row is compared with the
+  same mapping restated in double below -- the Ballesteros 2012 colour temperature and the
+  Helland 2012 fit of it onto RGB, with the constants read back out of
+  src/render/starfield.c so the two cannot drift apart.  Its ordering, chroma, luma,
+  black-floor and NaN rows are load-bearing, which scratch builds prove: lowering the
+  chroma boost to its documented minimum fails the blue-white chroma gap row, raising it
+  past the saturation the bounds row documents fails that row, removing the cap that keeps
+  a channel at grey out of the bottom of the 8-bit range fails the grey-0 row and the rows
+  that hold luma at the grey it was given, moving the packed B-V clamp fails the
+  out-of-range row, and removing the NaN test fails the run at the assert that documents
+  why a NaN may never reach the fits.  Each scratch build also prints rows the double
+  reference reproduces with the perturbation applied to it, which is what proves the
+  reference models the compiled mapping rather than being tuned to one build.
+
 Run with `python3 -m pytest -q tests/test_render_harness_c.py` or as part of `make test`.
 Only the host C compiler is used.
 """
 
+import itertools
+import math
 import re
 import shutil
 import subprocess
@@ -72,6 +89,53 @@ def _step_px(size_min: float, size_max: float) -> float:
     return abs(size_max - size_min) / (MAG_BRIGHT - MAG_DIM) * 0.1
 
 
+# The tint, restated in double: the Ballesteros 2012 effective temperature of a B-V index
+# and the Helland 2012 fit of that temperature onto RGB, exactly as src/render/starfield.c
+# compiles them.  test_tint_gate_constants_match_the_compiled_source fails if the two sets
+# of numbers drift apart, so the reference below stays the compiled mapping's and not a
+# description of it.
+TINT_BV_MIN = -0.4
+TINT_BV_MAX = 4.0
+TINT_TEMP_SCALE = 4600.0
+TINT_TEMP_FACTOR = 0.92
+TINT_TEMP_OFFSET_NEAR = 1.7
+TINT_TEMP_OFFSET_FAR = 0.62
+TINT_TEMP_UNITS = 100.0
+TINT_HELLAND_SPLIT = 66.0
+TINT_HELLAND_BLUE_ZERO = 19.0
+TINT_HELLAND_RED_WARM = 329.698727446
+TINT_HELLAND_RED_WARM_EXPONENT = -0.1332047592
+TINT_HELLAND_GREEN_COOL = 99.4708025861
+TINT_HELLAND_GREEN_COOL_OFFSET = 161.1195681661
+TINT_HELLAND_GREEN_WARM = 288.1221695283
+TINT_HELLAND_GREEN_WARM_EXPONENT = -0.0755148492
+TINT_HELLAND_BLUE_COOL = 138.5177312231
+TINT_HELLAND_BLUE_COOL_OFFSET = 305.0447927307
+TINT_HELLAND_BLUE_SHIFT = 10.0
+TINT_HELLAND_TEMP_SHIFT = 60.0
+TINT_CHANNEL_MIN = 0.0
+TINT_CHANNEL_MAX = 255.0
+TINT_BOOST = 1.5
+TINT_BOOST_MIN = 1.0
+TINT_BOOST_MAX = 1.5
+TINT_REC601 = (0.299, 0.587, 0.114)
+
+# The bands the tint is held to, and the byte tolerance the printed bytes are compared
+# with.  The tolerance is one byte: the float32 of the compiled mapping (its powf and
+# logf, its rounding to nearest) against the double reference.  On the committed source
+# the two agree on every printed byte, so the slack is for the compiler rather than for
+# the mapping -- and a chroma boost moved by a third, which changes the mid-range blues by
+# tens of bytes, is nowhere near it.
+TINT_BYTE_TOL = 1
+TINT_LUMA_EPS = 1.0
+TINT_LUMA_DROP_MAX = 50.0
+TINT_CHROMA_GAP_MIN = 100.0
+TINT_NEUTRAL_SPREAD_MAX = 8.0
+TINT_NEUTRAL_BV = 0.47
+# Helland's fit joins its cool and warm branches at 6600 K, a B-V index of about 0.455;
+# the hue ordering of the sweep is what the fit does on each side of that join.
+TINT_BRANCH_BV = 0.455
+
 ROW_RE = re.compile(r"^(?P<state>PASS|FAIL) (?P<rest>.*)$")
 COUNTER_RE = re.compile(
     r"^render harness checks (?P<checks>\d+) failures (?P<failures>\d+)$", re.MULTILINE
@@ -87,6 +151,15 @@ STEP_DETAIL_RE = re.compile(
     r"size=(?P<prev_size>-?[0-9.]+)$"
 )
 SIZE_DETAIL_RE = re.compile(r"vmag=(?P<vmag>-?[0-9.]+) size=(?P<size>-?[0-9.]+)$")
+
+# A tint case the harness measured, printed as a data row rather than as a check row so
+# the gate can compare the bytes themselves: `bv=nan` for the NaN colour index, because a
+# NaN is not a number the gate could read back out of `%.6f`.
+TINT_ROW_RE = re.compile(
+    r"^tint case=(?P<case>\d+) bv=(?P<bv>nan|-?[0-9.]+) grey=(?P<grey>-?[0-9.]+) "
+    r"r=(?P<r>\d+) g=(?P<g>\d+) b=(?P<b>\d+)$",
+    re.MULTILINE,
+)
 
 CENTRE_CHECKS = ("centre: look direction projects to (160, 120)",)
 FOV_CHECKS = (
@@ -126,6 +199,34 @@ VIEW_CHECKS = (
     "apply_view: wraps azimuth and clamps altitude together",
     "apply_view: result azimuth in [0, 360) and altitude in [0, 90]",
 )
+TINT_CHECKS = (
+    "tint: near-neutral colour B-V 0.47 keeps its channels within 8 of each other",
+    "tint: blue-white colour has blue above red at grey 160",
+    "tint: chroma gap at the blue-white end of the colour sweep is at least 100 channels",
+    "tint: cool colour has red above blue at grey 160",
+    "tint: chroma gap at the cool end of the colour sweep is at least 100 channels",
+    "tint: red is non-decreasing and blue non-increasing along each side of the colour sweep",
+    "tint: colours up to B-V 2.0 at grey 160 keep every channel off the 0 and 255 bounds",
+    "tint: a star at grey 0 is black at every colour",
+    "tint: luma never rises more than 1 above the grey the star is drawn at",
+    "tint: a tint that fits its grey keeps luma within 1 of grey",
+    "tint: a tint clamped at 255 stays at most 50 under its grey",
+    "tint: luma is non-decreasing along the grey ramp at a fixed colour",
+    "tint: a colour index below the packed range gives the colour of the low end",
+    "tint: a colour index above the packed range gives the colour of the high end",
+    "tint: a NaN colour index gives three channels equal to grey",
+    "tint: a grey below the 8-bit range is clamped to black",
+    "tint: a grey above the 8-bit range is clamped to the colour of grey 255",
+)
+LUMA_ORDER_CHECKS = (
+    "luma order: luma never rises from a brighter record to its fainter neighbour",
+    "luma order: the point sizes of the sweep never rise along it",
+    "luma order: a clamped blue-white record is nudged up to its neighbour's luma",
+    "luma order: a repaired record keeps its grey and only moves its channels toward it",
+    "luma order: records that need no repair come out byte for byte unchanged",
+    "luma order: a run of neighbour-band dips at one grey is a witness to accumulation",
+    "luma order: no brighter record is dimmer than any fainter record by a LSB or more",
+)
 CHECK_GROUPS = (
     ("centre", CENTRE_CHECKS),
     ("fov", FOV_CHECKS),
@@ -133,6 +234,8 @@ CHECK_GROUPS = (
     ("off-screen", OFF_SCREEN_CHECKS),
     ("magnitude", MAGNITUDE_CHECKS),
     ("apply_view", VIEW_CHECKS),
+    ("tint", TINT_CHECKS),
+    ("luma order", LUMA_ORDER_CHECKS),
 )
 ALL_CHECKS = tuple(name for _group, names in CHECK_GROUPS for name in names)
 
@@ -264,6 +367,96 @@ def _oracle_size(vmag: float, size_min: float, size_max: float) -> float:
     return size_max - fraction * (size_max - size_min)
 
 
+def _tint_rows(stdout: str) -> list[dict[str, object]]:
+    """Every `tint case=...` data row the harness printed, with the NaN colour index as
+    `nan=True` and its bytes as an (r, g, b) triple."""
+    rows = []
+    for match in TINT_ROW_RE.finditer(stdout):
+        rows.append({
+            "case": int(match["case"]),
+            "nan": match["bv"] == "nan",
+            "bv": float("nan") if match["bv"] == "nan" else float(match["bv"]),
+            "grey": float(match["grey"]),
+            "rgb": (int(match["r"]), int(match["g"]), int(match["b"])),
+        })
+    return rows
+
+
+def _compiled_tint_define(name: str) -> float:
+    """One `#define NAME <value>f` of src/render/starfield.c, read back as a float."""
+    text = STARFIELD_C.read_text(encoding="utf-8")
+    match = re.search(rf"^#define {name} \(?(-?[0-9.eE+-]+)f\)?$", text, re.MULTILINE)
+    assert match is not None, f"{name} is not a plain float #define of src/render/starfield.c"
+    return float(match[1])
+
+
+def _tint_luma(rgb: tuple[int, int, int],
+               weights: tuple[float, float, float] = TINT_REC601) -> float:
+    return weights[0] * rgb[0] + weights[1] * rgb[1] + weights[2] * rgb[2]
+
+
+def _byte_diff(want: tuple[int, int, int], got: tuple[int, int, int]) -> int:
+    """How far apart two RGB triples are, in bytes -- the largest single-channel gap."""
+    return max(abs(w - g) for w, g in zip(want, got, strict=True))
+
+
+def _byte(value: float) -> int:
+    return int(min(max(value, TINT_CHANNEL_MIN), TINT_CHANNEL_MAX) + 0.5)
+
+
+def _tint_reference(
+    bv: float,
+    grey: float,
+    *,
+    boost: float = TINT_BOOST,
+    cap: bool = True,
+    weights: tuple[float, float, float] = TINT_REC601,
+    bv_max: float = TINT_BV_MAX,
+) -> tuple[int, int, int]:
+    """starfield_bv_to_rgb in double: the grey clamp onto the 8-bit range, the packed
+    B-V range clamp, the Ballesteros colour temperature, the Helland fit of it, and the
+    chroma boost applied to each channel's deviation from the luma, capped so no channel
+    is pushed below the bottom of the 8-bit range.  `nan` in gives three bytes at grey."""
+    grey_level = min(max(grey, TINT_CHANNEL_MIN), TINT_CHANNEL_MAX)
+    if bv != bv:
+        return (_byte(grey_level), _byte(grey_level), _byte(grey_level))
+    clamped = min(max(bv, TINT_BV_MIN), bv_max)
+    temperature = TINT_TEMP_SCALE * (
+        1.0 / (TINT_TEMP_FACTOR * clamped + TINT_TEMP_OFFSET_NEAR)
+        + 1.0 / (TINT_TEMP_FACTOR * clamped + TINT_TEMP_OFFSET_FAR)
+    ) / TINT_TEMP_UNITS
+    assert temperature > TINT_HELLAND_BLUE_SHIFT, (bv, temperature)
+    if temperature <= TINT_HELLAND_SPLIT:
+        red = TINT_CHANNEL_MAX
+        green = TINT_HELLAND_GREEN_COOL * math.log(temperature) - TINT_HELLAND_GREEN_COOL_OFFSET
+    else:
+        red = TINT_HELLAND_RED_WARM * (
+            temperature - TINT_HELLAND_TEMP_SHIFT) ** TINT_HELLAND_RED_WARM_EXPONENT
+        green = TINT_HELLAND_GREEN_WARM * (
+            temperature - TINT_HELLAND_TEMP_SHIFT) ** TINT_HELLAND_GREEN_WARM_EXPONENT
+    if temperature >= TINT_HELLAND_SPLIT:
+        blue = TINT_CHANNEL_MAX
+    elif temperature <= TINT_HELLAND_BLUE_ZERO:
+        blue = TINT_CHANNEL_MIN
+    else:
+        blue = TINT_HELLAND_BLUE_COOL * math.log(
+            temperature - TINT_HELLAND_BLUE_SHIFT) - TINT_HELLAND_BLUE_COOL_OFFSET
+    red = min(max(red, TINT_CHANNEL_MIN), TINT_CHANNEL_MAX)
+    green = min(max(green, TINT_CHANNEL_MIN), TINT_CHANNEL_MAX)
+    blue = min(max(blue, TINT_CHANNEL_MIN), TINT_CHANNEL_MAX)
+    luma = _tint_luma((red, green, blue), weights)
+    scale = boost
+    if cap:
+        for deviation in (red - luma, green - luma, blue - luma):
+            if deviation < 0.0:
+                scale = min(scale, grey_level / -deviation)
+    return (
+        _byte(grey_level + scale * (red - luma)),
+        _byte(grey_level + scale * (green - luma)),
+        _byte(grey_level + scale * (blue - luma)),
+    )
+
+
 @pytest.fixture(scope="session")
 def harness_output() -> str:
     """Build and run tests/c/render_main.c once per session, into build/c/.
@@ -309,7 +502,8 @@ def test_render_harness_is_self_contained_portable_c() -> None:
                       "placeholder", "skyfield", "libdragon", "dragon.h"):
         assert forbidden not in text, f"tests/c/render_main.c reaches {forbidden}"
     for entry_point in ("starfield_project(", "starfield_apply_view(",
-                        "starfield_magnitude_scale("):
+                        "starfield_magnitude_scale(", "starfield_bv_to_rgb(",
+                        "starfield_luma_order_pass("):
         assert entry_point in text, f"the harness never calls {entry_point[:-1]}"
 
 
@@ -480,3 +674,309 @@ def test_endpoint_clamps_follow_the_compiled_size_bound(
     )
     for other in ("magnitude: vmag 6.5 clamps to 1 px", "magnitude: vmag above 6.5 clamps to 1 px"):
         assert rows[other]["state"] == "PASS", rows[other]["line"]
+
+
+# ---- the tint (starfield_bv_to_rgb) --------------------------------------------------
+
+# Every gate constant the compiled mapping also names, so the reference cannot be tuned
+# to a build while the build moves on underneath it.
+TINT_SOURCE_DEFINES = {
+    TINT_BV_MIN: "STARFIELD_BV_MIN",
+    TINT_BV_MAX: "STARFIELD_BV_MAX",
+    TINT_TEMP_SCALE: "STARFIELD_BV_TEMP_SCALE",
+    TINT_TEMP_FACTOR: "STARFIELD_BV_TEMP_FACTOR",
+    TINT_TEMP_OFFSET_NEAR: "STARFIELD_BV_TEMP_OFFSET_NEAR",
+    TINT_TEMP_OFFSET_FAR: "STARFIELD_BV_TEMP_OFFSET_FAR",
+    TINT_TEMP_UNITS: "STARFIELD_BV_TEMP_UNITS",
+    TINT_HELLAND_SPLIT: "STARFIELD_HELLAND_SPLIT",
+    TINT_HELLAND_BLUE_ZERO: "STARFIELD_HELLAND_BLUE_ZERO",
+    TINT_HELLAND_RED_WARM: "STARFIELD_HELLAND_RED_WARM",
+    TINT_HELLAND_RED_WARM_EXPONENT: "STARFIELD_HELLAND_RED_WARM_EXPONENT",
+    TINT_HELLAND_GREEN_COOL: "STARFIELD_HELLAND_GREEN_COOL",
+    TINT_HELLAND_GREEN_COOL_OFFSET: "STARFIELD_HELLAND_GREEN_COOL_OFFSET",
+    TINT_HELLAND_GREEN_WARM: "STARFIELD_HELLAND_GREEN_WARM",
+    TINT_HELLAND_GREEN_WARM_EXPONENT: "STARFIELD_HELLAND_GREEN_WARM_EXPONENT",
+    TINT_HELLAND_BLUE_COOL: "STARFIELD_HELLAND_BLUE_COOL",
+    TINT_HELLAND_BLUE_COOL_OFFSET: "STARFIELD_HELLAND_BLUE_COOL_OFFSET",
+    TINT_HELLAND_BLUE_SHIFT: "STARFIELD_HELLAND_BLUE_SHIFT",
+    TINT_HELLAND_TEMP_SHIFT: "STARFIELD_HELLAND_TEMP_SHIFT",
+    TINT_CHANNEL_MIN: "STARFIELD_CHANNEL_MIN",
+    TINT_CHANNEL_MAX: "STARFIELD_CHANNEL_MAX",
+    TINT_BOOST: "STARFIELD_CHROMA_BOOST",
+    TINT_BOOST_MIN: "STARFIELD_CHROMA_BOOST_MIN",
+    TINT_BOOST_MAX: "STARFIELD_CHROMA_BOOST_MAX",
+}
+
+BOOST_MIN_EDIT = (
+    "#define STARFIELD_CHROMA_BOOST 1.5f",
+    "#define STARFIELD_CHROMA_BOOST 1.0f",
+)
+BOOST_MAX_EDITS = (
+    BOOST_MIN_EDIT[0],
+    "#define STARFIELD_CHROMA_BOOST 2.0f",
+)
+BOOST_MAX_BOUND_EDITS = (
+    "#define STARFIELD_CHROMA_BOOST_MAX 1.5f",
+    "#define STARFIELD_CHROMA_BOOST_MAX 2.0f",
+)
+CAP_OFF_EDIT = (
+    "    limit = grey / -deviation;",
+    "    limit = scale + grey * 0.0f;",
+)
+BV_MAX_MOVED_EDIT = (
+    "#define STARFIELD_BV_MAX 4.0f",
+    "#define STARFIELD_BV_MAX 5.0f",
+)
+NAN_GUARD_OFF_EDIT = (
+    """    if ((bv_bits & STARFIELD_FLOAT32_EXPONENT_BITS) == STARFIELD_FLOAT32_EXPONENT_BITS &&
+        (bv_bits & STARFIELD_FLOAT32_MANTISSA_BITS) != 0u) {""",
+    "    if (bv_bits != 0u && grey < 0.0f) {",
+)
+GREY_CLAMP_OFF_EDIT = (
+    """    grey_level = grey;
+    if (grey_level < STARFIELD_CHANNEL_MIN) {
+        grey_level = STARFIELD_CHANNEL_MIN;
+    }
+    if (grey_level > STARFIELD_CHANNEL_MAX) {
+        grey_level = STARFIELD_CHANNEL_MAX;
+    }""",
+    "    grey_level = grey;",
+)
+
+# The cases the harness prints: the three single colours it names, 21 sweep samples, the
+# grey ramp of 12 levels at 5 colours, two colour indices past the packed range, the NaN
+# colour index, and two greys past the 8-bit range.
+TINT_ROW_COUNT = 3 + 21 + 12 * 5 + 2 + 1 + 2
+
+
+def _tint_rows_at(rows: list[dict[str, object]], grey: float) -> list[dict[str, object]]:
+    return [row for row in rows if row["grey"] == grey]
+
+
+def test_tint_gate_constants_match_the_compiled_source() -> None:
+    """The double reference and src/render/starfield.c name the same numbers."""
+    for value, define in TINT_SOURCE_DEFINES.items():
+        compiled = _compiled_tint_define(define)
+        assert compiled == value, f"{define} compiles as {compiled}, the gate says {value}"
+    weights = sum(_compiled_tint_define(name) for name in (
+        "STARFIELD_REC601_LUMA_RED", "STARFIELD_REC601_LUMA_GREEN", "STARFIELD_REC601_LUMA_BLUE",
+    ))
+    assert abs(weights - 1.0) <= 1e-9, (
+        f"the luma weights compile to {weights}, and only weights summing to 1 let a tint "
+        "keep the grey it was given"
+    )
+    assert TINT_BOOST_MIN <= TINT_BOOST <= TINT_BOOST_MAX, (TINT_BOOST_MIN, TINT_BOOST,
+                                                             TINT_BOOST_MAX)
+
+
+def test_tint_rows_are_the_double_mapping(harness_output: str) -> None:
+    """Every printed byte, against the same mapping restated in double."""
+    rows = _tint_rows(harness_output)
+    assert len(rows) == TINT_ROW_COUNT, f"{len(rows)} tint rows, {TINT_ROW_COUNT} expected"
+    assert [row["case"] for row in rows] == list(range(TINT_ROW_COUNT)), rows
+    worst = 0
+    for row in rows:
+        want = _tint_reference(row["bv"], row["grey"])
+        diff = _byte_diff(want, row["rgb"])
+        worst = max(worst, diff)
+        assert diff <= TINT_BYTE_TOL, (
+            f"case {row['case']} bv={row['bv']} grey={row['grey']} printed {row['rgb']}, "
+            f"the double mapping says {want}, tolerance {TINT_BYTE_TOL} byte"
+        )
+    assert worst == 0, f"the float32 mapping drifted {worst} bytes from the double one"
+
+
+def test_tint_hue_ordering_and_chroma_gap(harness_output: str) -> None:
+    """Blue-white at one end, red at the other, saturation at both, and a hue that only
+    warms as the colour index warms -- on each side of the branch the fit joins at
+    6600 K."""
+    rows = _tint_rows_at(_tint_rows(harness_output), 160.0)
+    by_bv: dict[float, tuple[int, int, int]] = {}
+    for row in rows:
+        by_bv.setdefault(row["bv"], row["rgb"])
+
+    cold = by_bv[-0.4]
+    assert cold[2] > cold[0] and cold[2] > cold[1], cold
+    assert cold[2] - cold[0] >= TINT_CHROMA_GAP_MIN, cold
+    warm = by_bv[2.0]
+    assert warm[0] > warm[2] and warm[0] > warm[1], warm
+    assert warm[0] - warm[2] >= TINT_CHROMA_GAP_MIN, warm
+    neutral = by_bv[TINT_NEUTRAL_BV]
+    spread = max(neutral) - min(neutral)
+    assert spread <= TINT_NEUTRAL_SPREAD_MAX, (neutral, spread)
+
+    for bv in sorted(by_bv):
+        if bv <= 2.0:
+            assert all(0 < byte < 255 for byte in by_bv[bv]), (bv, by_bv[bv])
+
+    for side in (lambda bv: bv <= TINT_BRANCH_BV, lambda bv: bv >= TINT_BRANCH_BV):
+        ordered = [by_bv[bv] for bv in sorted(by_bv) if side(bv)]
+        assert len(ordered) > 2, ordered
+        for earlier, later in itertools.pairwise(ordered):
+            assert later[0] >= earlier[0], (earlier, later)
+            assert later[2] <= earlier[2], (earlier, later)
+
+
+def test_tint_luma_stays_at_the_grey_it_was_given(harness_output: str) -> None:
+    """The rule the magnitude layer depends on: a tint costs brightness rather than
+    buying it.  Luma never exceeds the grey it was given (past byte rounding), it equals
+    it whenever no channel had to be clamped at 255, and where one was, the loss is
+    bounded."""
+    for row in _tint_rows(harness_output):
+        luma = _tint_luma(row["rgb"])
+        grey = min(max(row["grey"], TINT_CHANNEL_MIN), TINT_CHANNEL_MAX)
+        assert luma <= grey + TINT_LUMA_EPS, (row, luma)
+        if 255 in row["rgb"]:
+            assert grey - luma <= TINT_LUMA_DROP_MAX, (row, luma)
+        else:
+            assert abs(luma - grey) <= TINT_LUMA_EPS, (row, luma)
+
+
+def test_tint_grey_ramp_luma_is_monotonic(harness_output: str) -> None:
+    """Along the grey ramp of the magnitude layer, at a fixed colour, the tinted luma
+    never goes backwards: a bigger, brighter star is never dimmer than a smaller one."""
+    rows = _tint_rows(harness_output)
+    greys = (0.0, 96.0, 112.0, 128.0, 144.0, 160.0, 176.0, 192.0, 208.0, 224.0, 240.0, 255.0)
+    colours = sorted({row["bv"] for row in rows
+                      if row["grey"] == 0.0 and not row["nan"]})
+    assert len(colours) >= 5, colours
+    for bv in colours:
+        by_grey: dict[float, dict[str, object]] = {}
+        for row in rows:
+            if row["bv"] == bv and row["grey"] in greys:
+                by_grey.setdefault(row["grey"], row)
+        ramp = [by_grey[grey] for grey in greys]
+        assert sorted(by_grey) == list(greys), (bv, sorted(by_grey))
+        lumas = [_tint_luma(row["rgb"]) for row in ramp]
+        for earlier, later in itertools.pairwise(lumas):
+            assert later >= earlier, (bv, earlier, later)
+
+
+def test_tint_nan_and_out_of_range_rows(harness_output: str) -> None:
+    """The NaN colour index is drawn untinted at its grey, and a colour index past either
+    end of the packed range takes the colour of the end it is past -- the same rule
+    starfield_magnitude_scale applies to magnitudes."""
+    rows = _tint_rows(harness_output)
+    nan_rows = [row for row in rows if row["nan"]]
+    assert len(nan_rows) == 1, rows
+    assert nan_rows[0]["rgb"] == (160, 160, 160), nan_rows[0]
+
+    def at(bv: float) -> tuple[int, int, int]:
+        matches = [row["rgb"] for row in rows if row["grey"] == 255.0 and row["bv"] == bv]
+        assert len(matches) == 1, (bv, rows)
+        return matches[0]
+
+    assert at(-5.0) == at(TINT_BV_MIN), (at(-5.0), at(TINT_BV_MIN))
+    assert at(9.0) == at(TINT_BV_MAX), (at(9.0), at(TINT_BV_MAX))
+    assert at(TINT_BV_MIN)[2] > at(TINT_BV_MIN)[0], at(TINT_BV_MIN)
+    assert at(TINT_BV_MAX)[0] > at(TINT_BV_MAX)[2], at(TINT_BV_MAX)
+
+
+@pytest.mark.parametrize("boost, edits", (
+    (1.0, (BOOST_MIN_EDIT,)),
+    (2.0, (BOOST_MAX_EDITS, BOOST_MAX_BOUND_EDITS)),
+))
+def test_tint_chroma_boost_is_load_bearing(tmp_path: Path, boost: float,
+                                           edits: tuple[tuple[str, str], ...]) -> None:
+    """The boost is what the saturation is, and its documented bounds are what keeps it
+    from being too much or too little: at its minimum the blue-white chroma gap row fails,
+    above its maximum the mid-range colours saturate and the bounds row fails.  Every
+    printed row of both scratch builds is the double mapping with that boost, which is
+    what proves the reference models the compiled mapping rather than one build."""
+    run = _run_scratch(tmp_path, starfield_edits=tuple(edits))
+    assert run.returncode == 1, f"a moved chroma boost still passed:\n{run.stdout}"
+    assert not run.stderr.strip(), run.stderr
+
+    failed = {row["name"] for row in _rows(run.stdout) if row["state"] == "FAIL"}
+    if boost < TINT_BOOST:
+        gap_row = ("tint: chroma gap at the blue-white end of the colour sweep "
+                   "is at least 100 channels")
+        assert gap_row in failed, run.stdout
+    else:
+        bounds_row = ("tint: colours up to B-V 2.0 at grey 160 keep every channel "
+                      "off the 0 and 255 bounds")
+        assert bounds_row in failed, run.stdout
+
+    moved = 0
+    for row in _tint_rows(run.stdout):
+        want = _tint_reference(row["bv"], row["grey"], boost=boost)
+        diff = _byte_diff(want, row["rgb"])
+        assert diff <= TINT_BYTE_TOL, (row, want, boost)
+        committed = _tint_reference(row["bv"], row["grey"])
+        moved = max(moved, _byte_diff(committed, row["rgb"]))
+    assert moved > TINT_BYTE_TOL, f"boost {boost} did not change any printed byte"
+
+
+def test_tint_black_floor_cap_is_load_bearing(tmp_path: Path) -> None:
+    """Removing the cap that keeps a channel at grey out of the bottom of the 8-bit range
+    makes a star at grey 0 coloured and its luma 12 to 45 above the black it was drawn at,
+    and a star at grey 96 brighter than its grey: the rows that hold luma at the grey they
+    were given fail, and every printed byte is the double mapping without the cap."""
+    run = _run_scratch(tmp_path, starfield_edits=(CAP_OFF_EDIT,))
+    assert run.returncode == 1, f"an uncapped tint still passed:\n{run.stdout}"
+    assert not run.stderr.strip(), run.stderr
+
+    failed = {row["name"] for row in _rows(run.stdout) if row["state"] == "FAIL"}
+    assert "tint: a star at grey 0 is black at every colour" in failed, run.stdout
+    luma_row = "tint: luma never rises more than 1 above the grey the star is drawn at"
+    assert luma_row in failed, run.stdout
+    for row in _tint_rows(run.stdout):
+        want = _tint_reference(row["bv"], row["grey"], cap=False)
+        diff = _byte_diff(want, row["rgb"])
+        assert diff <= TINT_BYTE_TOL, (row, want)
+
+
+def test_tint_packed_range_clamp_is_load_bearing(tmp_path: Path) -> None:
+    """Moving the high end of the packed B-V range moves the colour a star past it is
+    drawn in: the out-of-range row fails because the clamped colour no longer is the one
+    at the end of the range the harness names, and every printed byte follows the moved
+    clamp."""
+    moved = 5.0
+    run = _run_scratch(tmp_path, starfield_edits=(BV_MAX_MOVED_EDIT,))
+    assert run.returncode == 1, f"a moved B-V clamp still passed:\n{run.stdout}"
+    assert not run.stderr.strip(), run.stderr
+
+    failed = {row["name"] for row in _rows(run.stdout) if row["state"] == "FAIL"}
+    high_row = "tint: a colour index above the packed range gives the colour of the high end"
+    low_row = "tint: a colour index below the packed range gives the colour of the low end"
+    assert high_row in failed, run.stdout
+    assert low_row not in failed, run.stdout
+    for row in _tint_rows(run.stdout):
+        want = _tint_reference(row["bv"], row["grey"], bv_max=moved)
+        diff = _byte_diff(want, row["rgb"])
+        assert diff <= TINT_BYTE_TOL, (row, want, moved)
+
+
+def test_tint_nan_guard_is_load_bearing(tmp_path: Path) -> None:
+    """Without the NaN test the colour index of a star BSC5 gives none for reaches the
+    fits: the guard's bit test is replaced by one no harness case can satisfy (the sentinel's
+    bits are never seen with a negative grey), so the run stops at the assertion that
+    documents why a temperature below the point where the fit runs out of blue light may
+    never get there, and no tinted star is drawn from a NaN at all."""
+    run = _run_scratch(tmp_path, starfield_edits=(NAN_GUARD_OFF_EDIT,))
+    assert run.returncode != 0, f"a tint built without its NaN test finished:\n{run.stdout}"
+    assert "Assertion" in run.stderr and "STARFIELD_HELLAND_BLUE_SHIFT" in run.stderr, run.stderr
+    assert not re.search(r"^result PASS$", run.stdout, re.MULTILINE), run.stdout
+
+
+def test_tint_grey_clamp_is_load_bearing(tmp_path: Path) -> None:
+    """Without the grey clamp the black-floor cap divides by a channel deviation to find
+    the scale at which that channel reaches 0 with a negative grey, which is a negative
+    scale: the star ends up tinted about a black it was never given, and a grey above 255
+    tints about a white the frame buffer cannot hold.  Both printed bytes move."""
+    run = _run_scratch(tmp_path, starfield_edits=(GREY_CLAMP_OFF_EDIT,))
+    assert run.returncode == 1, f"a tint built without its grey clamp passed:\n{run.stdout}"
+    assert not run.stderr.strip(), run.stderr
+
+    failed = {row["name"] for row in _rows(run.stdout) if row["state"] == "FAIL"}
+    black_row = "tint: a grey below the 8-bit range is clamped to black"
+    white_row = "tint: a grey above the 8-bit range is clamped to the colour of grey 255"
+    assert black_row in failed, run.stdout
+    assert white_row in failed, run.stdout
+
+    moved = 0
+    for row in _tint_rows(run.stdout):
+        if row["grey"] < 0.0 or row["grey"] > TINT_CHANNEL_MAX:
+            want = _tint_reference(row["bv"], row["grey"])
+            moved = max(moved, _byte_diff(want, row["rgb"]))
+    assert moved > TINT_BYTE_TOL, "the removed grey clamp changed no printed byte"

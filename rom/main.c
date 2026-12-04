@@ -241,10 +241,18 @@ static struct sky_time g_time;
 
 /* A catalog record with its horizon place at the fixed instant: what the frame
  * loop projects.  vmag travels with it because the drawn point's size and grey
- * level come from magnitude (src/render/starfield.h, starfield_magnitude_scale). */
+ * level come from magnitude (src/render/starfield.h, starfield_magnitude_scale),
+ * and bv travels with it because the tint of that point comes from the packed
+ * colour index (the same header, starfield_bv_to_rgb).  Both are read once, by
+ * draw_precompute; the packed pair is what sky_precompute copies out of the
+ * catalog record it kept, so the colour of a drawn star is the colour of the star
+ * at the same place in the catalog rather than of whatever record happens to
+ * share its index -- only the stars above the horizon are kept, and they are kept
+ * in catalog order with holes. */
 struct sky_star {
     struct sky_altaz altaz;
     float vmag;
+    float bv;
 };
 
 /* The stars with altitude > 0 at the fixed instant, filled once by sky_precompute
@@ -260,7 +268,13 @@ static int g_sky_star_count;
  *            frame ever derives the star's direction again;
  *   size   -- starfield_magnitude_scale of the magnitude that travels with the
  *            record, which is the point size the dot is drawn at;
- *   grey   -- grey_level of that size, i.e. the fill channel the dot gets.
+ *   grey   -- grey_level of that size, i.e. the fill channel the dot gets;
+ *   rgb    -- the tinted red, green and blue of that grey, which starfield_bv_to_rgb
+ *            wrote from the star's packed B-V index and that grey, with the render
+ *            layer's cross-colour luma order pass already applied to it.  Every
+ *            channel is a uint8 inside [0, 255], and the triple's Rec. 601 luma is
+ *            the grey the magnitude layer gave the star -- the tint spends the grey's
+ *            luma between the channels, it never adds any.
  *
  * This is the draw cache docs/specs/N64P-9-prd.yaml's architecture states for
  * this ticket: the per-star trig (the star's own sinf/cosf pair) moves out of the
@@ -272,6 +286,7 @@ struct star_draw_data {
     struct star_unit_vector vector;
     float size;
     int grey;
+    uint8_t rgb[3];
 };
 
 static struct star_draw_data g_star_draw[STARS_MAX_RECORDS] __attribute__((aligned(8)));
@@ -360,9 +375,17 @@ static int g_view_cache_valid;
  * ------------------------------------------------------------------------- */
 
 /* The stage names the log lines carry, so a reader can grep ares' output for
- * them and see which of the three startup stages is missing. */
+ * them and see which of the startup stages is missing.  The tint line is the fourth:
+ * it reports the draw table's own pairing check (draw_tint_pairing_violations), which
+ * is the only place the ROM states that the colour a star is drawn in is the colour
+ * computed from that star's own colour index and its own grey.  The disc line is the
+ * fifth: it reports the round-disc geometry of draw_stars (draw_disc_geometry_check),
+ * i.e. how many stars of the night are discs at all and whether the strip table the
+ * discs are stacked from is one the RDP cannot drop a row of. */
 #define STAGE_LOG_CATALOG "stage: catalog loaded"
 #define STAGE_LOG_SKY "stage: sky precomputed"
+#define STAGE_LOG_TINT "stage: draw table tinted"
+#define STAGE_LOG_DISC "stage: disc geometry"
 #define STAGE_LOG_FIRST_FRAME "stage: first frame presented"
 
 /* ---------------------------------------------------------------------------
@@ -795,6 +818,7 @@ static void sky_precompute(void)
 
         g_sky_stars[g_sky_star_count].altaz = horizon;
         g_sky_stars[g_sky_star_count].vmag = g_stars[i].vmag;
+        g_sky_stars[g_sky_star_count].bv = g_stars[i].bv;
         g_sky_star_count++;
     }
 }
@@ -930,23 +954,350 @@ static int grey_level(float size)
                  + fraction * (float)(STARS_GREY_MAX - STARS_GREY_MIN));
 }
 
+/* The scratch the startup colour ordering is done in.
+ *
+ * starfield_luma_order_pass walks the records it repairs from the brightest to the
+ * faintest, but g_star_draw is filled in catalog order, so the tinted triples have to
+ * be lined up by grey before the pass and put back into their own records afterwards.
+ * These three arrays are that lining-up: g_colour_order is the ordered array the pass
+ * walks, g_colour_order_index says which draw record each of its slots came from, and
+ * g_colour_bucket_cursor counts the stars of every grey level and then says where each
+ * of them goes -- a counting sort, linear in the star count, which the grey of
+ * grey_level makes possible because that grey is an integer inside
+ * [STARS_GREY_MIN, STARS_GREY_MAX] and so has only STARS_GREY_BUCKETS values.
+ *
+ * Static and aligned like the tables above rather than locals of the startup pass:
+ * 9096 records and 9096 indices are far more than the frame loop's stack should be
+ * asked to hold for a job that happens once, and, like the tables, they are read by
+ * startup only and never by a frame. */
+#define STARS_GREY_BUCKETS (STARS_GREY_MAX - STARS_GREY_MIN + 1)
+
+static struct star_colour_record g_colour_order[STARS_MAX_RECORDS] __attribute__((aligned(8)));
+static int g_colour_order_index[STARS_MAX_RECORDS];
+static int g_colour_bucket_cursor[STARS_GREY_BUCKETS + 1];
+
+/* The bucket a grey level counts into and lands in: the two clamps are the ones
+ * grey_level already applies to the fraction of the ramp, repeated here so that a
+ * grey outside the ramp counts in the bucket of the end it is past rather than
+ * walking off the end of the cursor array. */
+static int grey_bucket(int grey)
+{
+    if (grey < STARS_GREY_MIN) {
+        return 0;
+    }
+    if (grey > STARS_GREY_MAX) {
+        return STARS_GREY_BUCKETS - 1;
+    }
+
+    return grey - STARS_GREY_MIN;
+}
+
+/* The startup half of the brightness ordering docs/specs/N64P-10-prd.yaml EPIC-3
+ * states, run over the draw table once every star of it has its tint: the pass
+ * src/render/starfield.h names.
+ *
+ * starfield_bv_to_rgb keeps a tinted star's Rec. 601 luma at its own grey while its
+ * channels fit that grey, but a channel pushed past 255 is clamped and stops paying
+ * its share of the luma -- and how much it loses is a property of the star's colour,
+ * not of its grey.  That is the inversion the grey ramp alone cannot see: a blue-white
+ * star at the top of the ramp can end up dimmer on luma than the near-neutral star one
+ * step fainter.  The render layer's pass repairs that inversion however far apart the two
+ * records end up in the ordered array -- a run of dips each inside
+ * STARFIELD_LUMA_ORDER_TOLERANCE adds up into a pair that is not -- so what the ROM has to
+ * contribute is the array it walks in the order the pass expects: ordered by grey, brightest
+ * first, which the counting sort below builds and the last loop hands back.
+ *
+ * The pass touches the channels and nothing else (src/render/starfield.h: it reads no
+ * point size and never raises a record above its own grey), so the size ordering the
+ * magnitude layer produced, the vectors and the greys of g_star_draw are untouched by
+ * it -- only the rgb triples of the records clamping forced it to repair change.
+ *
+ * count is the number of records of g_star_draw to order, i.e. the night's kept stars;
+ * 0 or 1 is nothing to do, which the pass itself says. */
+static void draw_luma_order(int count)
+{
+    for (int bucket = 0; bucket < STARS_GREY_BUCKETS; bucket++) {
+        g_colour_bucket_cursor[bucket] = 0;
+    }
+
+    for (int i = 0; i < count; i++) {
+        g_colour_bucket_cursor[grey_bucket(g_star_draw[i].grey)]++;
+    }
+
+    /* The counts become the offsets of their buckets, walked from the brightest bucket
+     * to the faintest so that slot 0 holds the brightest record and the last slot the
+     * faintest -- the order starfield_luma_order_pass is documented for.  The last
+     * element of the cursor array is the end of the placed range, which no star can
+     * reach: it is the sentinel that keeps a bucket placement inside the arrays. */
+    int running = 0;
+    for (int bucket = STARS_GREY_BUCKETS - 1; bucket >= 0; bucket--) {
+        int stars = g_colour_bucket_cursor[bucket];
+        g_colour_bucket_cursor[bucket] = running;
+        running += stars;
+    }
+    g_colour_bucket_cursor[STARS_GREY_BUCKETS] = running;
+
+    for (int i = 0; i < count; i++) {
+        int bucket = grey_bucket(g_star_draw[i].grey);
+        int slot = g_colour_bucket_cursor[bucket]++;
+
+        g_colour_order_index[slot] = i;
+        g_colour_order[slot].grey = (float)g_star_draw[i].grey;
+        g_colour_order[slot].rgb[0] = g_star_draw[i].rgb[0];
+        g_colour_order[slot].rgb[1] = g_star_draw[i].rgb[1];
+        g_colour_order[slot].rgb[2] = g_star_draw[i].rgb[2];
+    }
+
+    starfield_luma_order_pass((size_t)count, g_colour_order);
+
+    for (int slot = 0; slot < count; slot++) {
+        int i = g_colour_order_index[slot];
+
+        g_star_draw[i].rgb[0] = g_colour_order[slot].rgb[0];
+        g_star_draw[i].rgb[1] = g_colour_order[slot].rgb[1];
+        g_star_draw[i].rgb[2] = g_colour_order[slot].rgb[2];
+    }
+}
+
+/* The draw table's own pairing check, run once on the finished table and reported on
+ * the stage's log line: how many records carry channels whose luma sits more than
+ * STARFIELD_LUMA_ORDER_TOLERANCE above the grey of the same record.
+ *
+ * That pairing is the acceptance criterion of docs/specs/N64P-10-prd.yaml stated as a
+ * property of the table -- the triple in g_star_draw[i] is the tint of *that* star's
+ * colour index at *that* star's grey -- and it is the property the luma order pass can
+ * break in the one place no host gate reaches: the write-back that hands each repaired
+ * record of g_colour_order back to the draw record g_colour_order_index names.  A
+ * repaired triple handed to the wrong draw record lands on a grey it was not tinted
+ * for, and the luma of a star tinted for a bright grey sits tens of units above a faint
+ * one, which is far outside the rounding band this counts against.  The host gates
+ * (tests/test_render_starfield_c.py, tests/c/render_main.c) hold the pass and the
+ * mapping themselves; this is the ROM holding them over its own table, on the night it
+ * actually drew.
+ *
+ * starfield_luma is the render layer's own Rec. 601 weighting, so the check cannot
+ * drift from the tint it checks (src/render/starfield.h). */
+static int draw_tint_pairing_violations(void)
+{
+    int violations = 0;
+
+    for (int i = 0; i < g_sky_star_count; i++) {
+        float luma = starfield_luma(g_star_draw[i].rgb[0], g_star_draw[i].rgb[1],
+                                    g_star_draw[i].rgb[2]);
+
+        if (luma - (float)g_star_draw[i].grey > STARFIELD_LUMA_ORDER_TOLERANCE) {
+            violations++;
+        }
+    }
+
+    return violations;
+}
+
+/* The per-size round-disc geometry docs/specs/N64P-10-prd.yaml EPIC-2's Decision names:
+ * a star whose size is over about 2 px is a small filled disc stacked out of
+ * rdpq_fill_rectangle strips -- one strip per row, each STARS_DISC_ROW_HEIGHT tall, each
+ * as wide as its row_width -- and not the single axis-aligned square draw_stars handed
+ * every star before this ticket.  A star of STARS_DISC_MIN_SIZE or smaller keeps the
+ * single-rectangle path and gets no entry here (that spec's architecture constraint),
+ * which is why the table starts at the diameter ceil(size) first reaches past 2 px.
+ *
+ * The widths are the chords of the circle of that diameter, measured at each row's
+ * centre, which is the scanline raster a circle of that radius produces: 2,4,4,2 at 4 px
+ * and 3,5,5,5,3 at 5 px, 12 and 21 lit px against the 12.6 and 19.6 of the true circle.
+ * At 3 px that raster is the plain 3x3 square the ticket is replacing, so the 3 px row is
+ * the chamfer the same chord rule gives one diameter up -- 2,3,2, 7 lit px -- which is the
+ * shape that reads as a dot at the size the brightest stars of the packed catalog get.
+ * Every entry is symmetric about its centre row and every width is between 1 and the
+ * diameter, so each strip is a whole pixel wide and tall: the rectangle rdpq_rect.h drops
+ * (x0+3 >= x1 || y0+3 >= y1, i.e. under four subpixels) is never the shape of a strip, and
+ * the widths peak at the centre row, which is what makes the stack read round rather than
+ * as a stepped square.
+ *
+ * STARFIELD_SIZE_MAX (src/render/starfield.c) is 3 px, so the night this ROM packs only
+ * ever asks for the 3 px entry; the 4 and 5 px entries are the ceiling disc_geometry_for_size
+ * clamps onto, so a sizing change inside the range the render header states stays inside
+ * the table instead of walking off it -- and STARS_DISC_DIAMETER_MAX is at the same time
+ * the bound on strips per star that docs/specs/N64P-10-prd.yaml's performance constraint
+ * asks a round shape to hold to. */
+#define STARS_DISC_MIN_SIZE 2.0f
+#define STARS_DISC_DIAMETER_MIN 3
+#define STARS_DISC_DIAMETER_MAX 5
+#define STARS_DISC_ROW_HEIGHT 1
+#define STARS_DISC_MAX_ROWS 5
+#define STARS_DISC_DIAMETERS (STARS_DISC_DIAMETER_MAX - STARS_DISC_DIAMETER_MIN + 1)
+
+/* One supported disc: its diameter, how many strips stack to that height, and the width
+ * of each strip from the top row down.  Only the first row_count entries of row_width are
+ * geometry; the tail slots are 0 so a row_count that names more rows than the struct has
+ * slots is a table the check can see (it counts row_count past STARS_DISC_MAX_ROWS as a
+ * violation) rather than a row_count the draw stage would silently queue past the array. */
+struct star_disc_geometry {
+    int diameter;
+    int row_count;
+    int row_width[STARS_DISC_MAX_ROWS];
+};
+
+static const struct star_disc_geometry g_star_disc_geometry[STARS_DISC_DIAMETERS] = {
+    { 3, 3, { 2, 3, 2, 0, 0 } },
+    { 4, 4, { 2, 4, 4, 2, 0 } },
+    { 5, 5, { 3, 5, 5, 5, 3 } },
+};
+
+/* The disc a star of this point size is drawn as, or NULL when the star stays the single
+ * rectangle it has always been.  size is the cached g_star_draw size, i.e.
+ * starfield_magnitude_scale's float, so the diameter asked for is that size rounded up to
+ * whole pixels: the disc's width and height then meet the size the magnitude layer gave
+ * the star, and the two clamps keep the lookup inside g_star_disc_geometry for any size the
+ * render header can legally report.  A star exactly at STARS_DISC_MIN_SIZE is a 2 px square
+ * and stays one, which is the "about 2 px" line the spec draws. */
+static const struct star_disc_geometry *disc_geometry_for_size(float size)
+{
+    int diameter;
+
+    if (size <= STARS_DISC_MIN_SIZE) {
+        return NULL;
+    }
+
+    diameter = (int)size;
+    if ((float)diameter < size) {
+        diameter++;
+    }
+    if (diameter < STARS_DISC_DIAMETER_MIN) {
+        diameter = STARS_DISC_DIAMETER_MIN;
+    }
+    if (diameter > STARS_DISC_DIAMETER_MAX) {
+        diameter = STARS_DISC_DIAMETER_MAX;
+    }
+
+    return &g_star_disc_geometry[diameter - STARS_DISC_DIAMETER_MIN];
+}
+
+/* The startup look over that geometry, run once over the finished draw table and reported
+ * on its own stage line: how many of the night's stars get a disc at all, how many of the
+ * table's diameters that is, and how many rules the table or the lookup broke.
+ *
+ * The rules counted are the ones the drawing depends on and no host gate can see once the
+ * strips are queued: a strip thinner than 1 px (the RDP drops it and the star loses a row),
+ * a strip wider than its own disc, a stack whose rows do not add up to the disc's height at
+ * STARS_DISC_ROW_HEIGHT each, widths that do not peak at the centre row (a disc that leans)
+ * or whose widest row is also an end row (a plateau, i.e. the stepped square rather than the
+ * round shape the table is named for), a row_count past the row_width slots the struct has,
+ * and a star over STARS_DISC_MIN_SIZE that the lookup hands no disc -- that last one is the
+ * case the clamps are there to make impossible, so counting it over the night the ROM
+ * actually drew is what says they hold. */
+static void draw_disc_geometry_check(int *disc_stars, int *disc_diameters, int *violations)
+{
+    int reached[STARS_DISC_DIAMETERS];
+
+    *disc_stars = 0;
+    *disc_diameters = 0;
+    *violations = 0;
+
+    for (int entry = 0; entry < STARS_DISC_DIAMETERS; entry++) {
+        const struct star_disc_geometry *disc = &g_star_disc_geometry[entry];
+        int centre;
+
+        reached[entry] = 0;
+
+        if (disc->diameter < STARS_DISC_DIAMETER_MIN
+            || disc->diameter > STARS_DISC_DIAMETER_MAX) {
+            (*violations)++;
+        }
+        if (disc->row_count < 1 || disc->row_count > STARS_DISC_MAX_ROWS) {
+            (*violations)++;
+            continue;
+        }
+        if (disc->row_count * STARS_DISC_ROW_HEIGHT != disc->diameter) {
+            (*violations)++;
+        }
+
+        centre = disc->row_count / 2;
+        for (int row = 0; row < disc->row_count; row++) {
+            if (disc->row_width[row] < 1 || disc->row_width[row] > disc->diameter) {
+                (*violations)++;
+            }
+            if (row == 0) {
+                continue;
+            }
+            if (row <= centre && disc->row_width[row] < disc->row_width[row - 1]) {
+                (*violations)++;
+            }
+            if (row > centre && disc->row_width[row] > disc->row_width[row - 1]) {
+                (*violations)++;
+            }
+        }
+
+        if (disc->row_count > 1
+            && (disc->row_width[0] >= disc->row_width[centre]
+                || disc->row_width[disc->row_count - 1] >= disc->row_width[centre])) {
+            (*violations)++;
+        }
+    }
+
+    for (int i = 0; i < g_sky_star_count; i++) {
+        const struct star_disc_geometry *disc = disc_geometry_for_size(g_star_draw[i].size);
+
+        if (disc == NULL) {
+            if (g_star_draw[i].size > STARS_DISC_MIN_SIZE) {
+                (*violations)++;
+            }
+            continue;
+        }
+
+        (*disc_stars)++;
+        reached[disc - g_star_disc_geometry] = 1;
+    }
+
+    for (int entry = 0; entry < STARS_DISC_DIAMETERS; entry++) {
+        if (reached[entry]) {
+            (*disc_diameters)++;
+        }
+    }
+}
+
 /* The startup half of the frame loop's per-star maths, run once after
- * sky_precompute has filled g_sky_stars: the direction, the point size and the
- * grey of every kept star.  Nothing here depends on the look direction, which is
- * exactly why it can be done once for the whole night instead of once per star
- * per frame: the night never moves while you pan, so a star's own direction,
- * size and grey are the same in every frame of the run. */
+ * sky_precompute has filled g_sky_stars: the direction, the point size, the grey and
+ * the tinted colour of every kept star.  Nothing here depends on the look direction,
+ * which is exactly why it can be done once for the whole night instead of once per
+ * star per frame: the night never moves while you pan, so a star's own direction,
+ * size, grey and colour are the same in every frame of the run.
+ *
+ * The colour comes last and from two things startup already has -- the packed B-V
+ * index that travelled with the star and the grey the magnitude layer just gave it --
+ * and the luma order pass then walks the whole table.  No frame does either: the
+ * frame loop reads g_star_draw's cached channels and calls no starfield entry point
+ * for a star at all (docs/specs/N64P-10-prd.yaml's architecture constraint).
+ *
+ * The disc line after the tint line is the round geometry's own report: the sizes this
+ * table just wrote are what the disc lookup is run over, so the count it prints is the
+ * count of stars draw_stars will stack strips for. */
 static void draw_precompute(void)
 {
+    int disc_stars;
+    int disc_diameters;
+    int disc_violations;
+
     for (int i = 0; i < g_sky_star_count; i++) {
         float size = starfield_magnitude_scale(g_sky_stars[i].vmag);
+        int grey = grey_level(size);
 
         starfield_unit_vector(g_sky_stars[i].altaz.altitude_degrees,
                               g_sky_stars[i].altaz.azimuth_degrees,
                               &g_star_draw[i].vector);
         g_star_draw[i].size = size;
-        g_star_draw[i].grey = grey_level(size);
+        g_star_draw[i].grey = grey;
+        starfield_bv_to_rgb(g_sky_stars[i].bv, (float)grey, g_star_draw[i].rgb);
     }
+
+    draw_luma_order(g_sky_star_count);
+
+    debugf("%s: records=%d pairing_violations=%d\n", STAGE_LOG_TINT, g_sky_star_count,
+           draw_tint_pairing_violations());
+
+    draw_disc_geometry_check(&disc_stars, &disc_diameters, &disc_violations);
+
+    debugf("%s: disc_stars=%d disc_diameters=%d disc_violations=%d\n", STAGE_LOG_DISC,
+           disc_stars, disc_diameters, disc_violations);
 }
 
 /* The frame's projection step: rebuild the screen cache only when this frame looks
@@ -1089,7 +1440,8 @@ static void draw_constellations(void)
     }
 }
 
-/* Every visible star of the night, as a filled rectangle.
+/* Every visible star of the night, as a tinted dot: one filled rectangle for a star of
+ * STARS_DISC_MIN_SIZE or under, a stack of filled strips for a bigger one.
  *
  * The positions are read from g_star_screen, the cache view_cache_refresh keeps for
  * the look direction of g_view: this loop projects nothing, does no trig and calls no
@@ -1102,26 +1454,46 @@ static void draw_constellations(void)
  * tests/c/pipeline_main.c), so the cull and the visible rule below are the same ones
  * the uncached drawing used.
  *
- * The size and the grey come from g_star_draw, i.e. from starfield_magnitude_scale
- * and grey_level evaluated at startup: star_screen.size is left at the minimum the
- * projection reports it at, in both paths, because sizing is this layer's step and a
- * magnitude-scaled dot must be the same dot in every frame of a fixed night.
+ * The size and the tinted channels come from g_star_draw, i.e. from
+ * starfield_magnitude_scale and starfield_bv_to_rgb evaluated at startup: star_screen.size
+ * is left at the minimum the projection reports it at, in both paths, because sizing is
+ * this layer's step and a magnitude-scaled dot must be the same dot in every frame of a
+ * fixed night.  The fill colour is set once per star, from that star's own rgb triple and
+ * before any primitive of it is queued, so the star next to a red one is still blue.
  *
- * A star is reported visible when its own position is on the screen, which for a
- * dot of up to 3 pixels means its far edge can pass the last column or row; the RDP
- * treats coordinates outside the screen as wrapped, so a dot at the right edge would
- * also appear at the left one.  The corner clamp keeps the whole dot inside the
- * surface. */
+ * Which of the two shapes a star gets is decided by disc_geometry_for_size alone: a star
+ * that gets no disc is the single rectangle it has always been, drawn at x..x+size with
+ * the far edge capped at the surface; a star that gets one has the row widths of its
+ * g_star_disc_geometry entry queued as strips, each STARS_DISC_ROW_HEIGHT tall and each
+ * centred on the cached x, with the rows stacked from the top of a diameter-tall box
+ * centred on the cached y -- so the stack is symmetric about the star's position and its
+ * bounding box is the diameter wide and tall, which meets the size the magnitude layer
+ * gave the star.
+ *
+ * A star is reported visible when its own position is on the screen, which for a dot of
+ * up to 3 pixels means its far edge can pass the last column or row; the RDP treats
+ * coordinates outside the screen as wrapped, so a dot at the right edge would also appear
+ * at the left one.  The clamp draw_stars has always had is applied to that bounding box
+ * now: the box's far edge is capped at STARS_SCREEN_WIDTH and STARS_SCREEN_HEIGHT and its
+ * near edge at 0 (a centred box starts left of and above the cached position), and the
+ * box is moved inside the surface rather than cut, because a cut strip is the sub-1 px
+ * rectangle rdpq_rect.h drops without a word and would take a whole row away from a star
+ * that is only partly on screen.  Moving the box keeps every strip exactly its table width
+ * and height, which is what holds the no-thin-dot rule over the clamped cases too: the
+ * widest disc is STARS_DISC_DIAMETER_MAX px, far smaller than the surface it is moved
+ * inside. */
 static void draw_stars(void)
 {
     for (int i = 0; i < g_sky_star_count; i++) {
         const struct star_screen screen = g_star_screen[i];
+        const struct star_disc_geometry *disc;
         float x0;
         float y0;
         float x1;
         float y1;
+        float disc_x;
+        float disc_y;
         float size;
-        int grey;
 
         if (!screen.visible) {
             continue;
@@ -1130,18 +1502,49 @@ static void draw_stars(void)
         size = g_star_draw[i].size;
         x0 = screen.x;
         y0 = screen.y;
-        x1 = x0 + size;
-        y1 = y0 + size;
-        if (x1 > (float)STARS_SCREEN_WIDTH) {
-            x1 = (float)STARS_SCREEN_WIDTH;
-        }
-        if (y1 > (float)STARS_SCREEN_HEIGHT) {
-            y1 = (float)STARS_SCREEN_HEIGHT;
+
+        rdpq_set_fill_color(RGBA32(g_star_draw[i].rgb[0], g_star_draw[i].rgb[1],
+                                   g_star_draw[i].rgb[2], 255));
+
+        disc = disc_geometry_for_size(size);
+        if (disc == NULL) {
+            x1 = x0 + size;
+            y1 = y0 + size;
+            if (x1 > (float)STARS_SCREEN_WIDTH) {
+                x1 = (float)STARS_SCREEN_WIDTH;
+            }
+            if (y1 > (float)STARS_SCREEN_HEIGHT) {
+                y1 = (float)STARS_SCREEN_HEIGHT;
+            }
+            rdpq_fill_rectangle(x0, y0, x1, y1);
+            continue;
         }
 
-        grey = g_star_draw[i].grey;
-        rdpq_set_fill_color(RGBA32(grey, grey, grey, 255));
-        rdpq_fill_rectangle(x0, y0, x1, y1);
+        disc_x = screen.x - (float)disc->diameter * 0.5f;
+        disc_y = screen.y - (float)disc->diameter * 0.5f;
+        if (disc_x + (float)disc->diameter > (float)STARS_SCREEN_WIDTH) {
+            disc_x = (float)STARS_SCREEN_WIDTH - (float)disc->diameter;
+        }
+        if (disc_x < 0.0f) {
+            disc_x = 0.0f;
+        }
+        if (disc_y + (float)disc->diameter > (float)STARS_SCREEN_HEIGHT) {
+            disc_y = (float)STARS_SCREEN_HEIGHT - (float)disc->diameter;
+        }
+        if (disc_y < 0.0f) {
+            disc_y = 0.0f;
+        }
+
+        for (int row = 0; row < disc->row_count; row++) {
+            float inset = ((float)disc->diameter - (float)disc->row_width[row]) * 0.5f;
+
+            x0 = disc_x + inset;
+            x1 = x0 + (float)disc->row_width[row];
+            y0 = disc_y + (float)row * (float)STARS_DISC_ROW_HEIGHT;
+            y1 = y0 + (float)STARS_DISC_ROW_HEIGHT;
+
+            rdpq_fill_rectangle(x0, y0, x1, y1);
+        }
     }
 }
 

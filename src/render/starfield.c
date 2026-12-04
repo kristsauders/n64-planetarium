@@ -2,12 +2,12 @@
  *
  * The whole host-testable render maths of build-order step 3 part 1: one star's
  * alt/az place, the fixed 90 x 67.5 degree view, and the 320x240 screen.  Plain
- * C99: <stddef.h>, <math.h>, <assert.h>, "src/sky/sky.h" and
+ * C99: <stddef.h>, <stdint.h>, <math.h>, <assert.h>, <string.h>, "src/sky/sky.h" and
  * "src/render/starfield.h" only; no libdragon or ROM header, nothing allocated,
  * no status code, and every angle and coordinate is float32 -- the trig goes
  * through the src/sky/coords.c wrappers (sky_sinf, sky_cosf, sky_sqrtf,
- * sky_deg_to_rad, sky_rad_to_deg) and only the tangent-plane maths reaches
- * <math.h> (tanf, atan2f) directly.
+ * sky_deg_to_rad, sky_rad_to_deg) and only the tangent-plane maths and the
+ * colour-index fit reach <math.h> (tanf, atan2f, powf, logf) directly.
  *
  * The projection, in the four steps it is written in:
  *
@@ -76,11 +76,33 @@
  * decision -- an endpoint past the edge stays at its projected position and the
  * RDP scissor clips the line -- which is the one thing that separates a segment
  * from a star here.
+ *
+ * The colour layer (starfield_bv_to_rgb) is the Ballesteros 2012 blackbody
+ * temperature of a B-V index followed by the Helland 2012 piecewise fit of RGB
+ * channels to that temperature (src/render/starfield.h "Colour"), with the
+ * channels' spread about their luma widened by STARFIELD_CHROMA_BOOST so the tint
+ * survives a CRT-scale dot, and that chroma then placed on the grey level the star
+ * would have been drawn at untinted: the tint moves luma between the channels
+ * instead of adding it, so the brightness ordering the magnitude layer
+ * produced is kept (docs/specs/N64P-10-interview.yaml "luma ordering").  Like the
+ * magnitude layer it clamps its input onto the packed range it documents, and it is
+ * the only part of this file that reads struct star_entry's fourth field.
+ *
+ * The luma-order pass (starfield_luma_order_pass) is the guard on top of that colour
+ * layer: the tint costs brightness only where a channel had to be clamped at 255, the
+ * size of that cost is a property of the colour, and so the ordering the grey ramp
+ * gives the stars can survive per-B-V monotonicity and still put a clamped blue-white
+ * star under the near-neutral star one step fainter.  The pass walks the draw records
+ * from the faintest back to the brightest and pays the dip back out of the brighter
+ * record's chroma, never out of its grey (src/render/starfield.h "Cross-colour luma
+ * ordering", PRD EPIC-3).
  */
 
 #include <stddef.h>
+#include <stdint.h>
 #include <math.h>
 #include <assert.h>
+#include <string.h>
 
 #include "src/sky/sky.h"
 #include "src/render/starfield.h"
@@ -134,6 +156,99 @@
  * star it culls is far off the 320x240 screen and the two paths report the same
  * invisible, zeroed record. */
 #define STARFIELD_CULL_FORWARD_EPSILON 1e-6f
+
+/* The packed B-V colour range starfield_bv_to_rgb clamps against (the header's
+ * "RANGE B-V colour index").  stars.bin holds BSC5's B-V values for the packed
+ * stars, which span -0.28 .. 3.86, and the float32 NaN sentinel of a blank one;
+ * these two ends bracket that span on float32 values the fits are comfortable
+ * with.  STARFIELD_BV_MIN is also the guard against the singularity of the
+ * Ballesteros formula: its nearer denominator reaches 0 at bv = -0.67, so a
+ * lower clamp would let a colour index walk into a division by zero. */
+#define STARFIELD_BV_MIN (-0.4f)
+#define STARFIELD_BV_MAX 4.0f
+
+/* The bit fields of an IEEE-754 binary32, which is what a float32 is on the N64 and
+ * on every host gate here: the exponent field with the sign masked off, and the
+ * mantissa field.  A NaN is the exponent all ones with a non-zero mantissa; infinity
+ * is the same exponent with a zero mantissa.  starfield_bv_to_rgb's NaN test reads
+ * these masks off a copy of the sentinel's bits rather than comparing the value with
+ * itself, because the console build compiles this file with -ffast-math (rom/Makefile
+ * documents n64.mk's flags), whose -ffinite-math-only tells the compiler that no NaN
+ * exists at all -- a self-comparison is then answered "no" and the sentinel runs the
+ * fits, which is what makes the blank-B-V stars of the packed catalog crash the ROM
+ * instead of drawing untinted.  Integer masks on a copied bit pattern are not
+ * something -ffast-math rewrites. */
+#define STARFIELD_FLOAT32_EXPONENT_BITS 0x7f800000u
+#define STARFIELD_FLOAT32_MANTISSA_BITS 0x007fffffu
+
+/* Ballesteros 2012's blackbody temperature of a B-V colour index, in kelvins
+ * (src/render/starfield.h "Colour" item 1): two reciprocal linear terms in the
+ * index, scaled to kelvins.  float32 literals, as every number here. */
+#define STARFIELD_BV_TEMP_SCALE 4600.0f
+#define STARFIELD_BV_TEMP_FACTOR 0.92f
+#define STARFIELD_BV_TEMP_OFFSET_NEAR 1.7f
+#define STARFIELD_BV_TEMP_OFFSET_FAR 0.62f
+
+/* Helland 2012's piecewise RGB fit (src/render/starfield.h "Colour" item 2),
+ * written on units of 100 K -- the fit's own variable is the temperature divided
+ * by 100, and every breakpoint and shift below is on that scale.  The two
+ * breakpoints split the fit into its warm branch (STARFIELD_HELLAND_SPLIT, at
+ * 6600 K) and its cool branch, with STARFIELD_HELLAND_BLUE_ZERO the point below
+ * which the fit gives no blue light at all.
+ *
+ * The fit is a fit: its constants are quoted as the reference implementation
+ * states them, they are not derived here, and their accuracy is that of a
+ * blackbody approximation of a stellar photosphere.  The hue-order and
+ * near-neutral-property checks of the host render harness (tests/c/render_main.c)
+ * are what hold it up, rather than a claim about any individual constant. */
+#define STARFIELD_BV_TEMP_UNITS 100.0f
+#define STARFIELD_HELLAND_SPLIT 66.0f
+#define STARFIELD_HELLAND_BLUE_ZERO 19.0f
+#define STARFIELD_HELLAND_RED_WARM 329.698727446f
+#define STARFIELD_HELLAND_RED_WARM_EXPONENT (-0.1332047592f)
+#define STARFIELD_HELLAND_GREEN_COOL 99.4708025861f
+#define STARFIELD_HELLAND_GREEN_COOL_OFFSET 161.1195681661f
+#define STARFIELD_HELLAND_GREEN_WARM 288.1221695283f
+#define STARFIELD_HELLAND_GREEN_WARM_EXPONENT (-0.0755148492f)
+#define STARFIELD_HELLAND_BLUE_COOL 138.5177312231f
+#define STARFIELD_HELLAND_BLUE_COOL_OFFSET 305.0447927307f
+#define STARFIELD_HELLAND_BLUE_SHIFT 10.0f
+#define STARFIELD_HELLAND_TEMP_SHIFT 60.0f
+
+/* The channel bounds of the 8-bit triple starfield_bv_to_rgb writes (the
+ * header's "RANGE grey level"), and the grey level it is stated on. */
+#define STARFIELD_CHANNEL_MIN 0.0f
+#define STARFIELD_CHANNEL_MAX 255.0f
+
+/* The saturation of the tint: how much wider the fit's channels are drawn
+ * about their luma than the fit itself gives them, so the colour survives a
+ * dot a few pixels across on a CRT.  STARFIELD_CHROMA_BOOST is what this layer
+ * applies, and the two limits are the extremes of the strength it documents and
+ * asserts its boost sits inside (docs/specs/N64P-10-prd.yaml US-1): the lower is
+ * the fit's own colour with no tint, the upper the widest tint this layer draws
+ * before the grey level it is drawn at caps it. */
+#define STARFIELD_CHROMA_BOOST 1.5f
+#define STARFIELD_CHROMA_BOOST_MIN 1.0f
+#define STARFIELD_CHROMA_BOOST_MAX 1.5f
+
+/* The Rec. 601 luma weights -- the same weights tools/check_screenshot.py compares a
+ * screenshot on -- and the half added to a non-negative channel to round it to
+ * the nearest 8-bit value. */
+#define STARFIELD_REC601_LUMA_RED 0.299f
+#define STARFIELD_REC601_LUMA_GREEN 0.587f
+#define STARFIELD_REC601_LUMA_BLUE 0.114f
+#define STARFIELD_ROUND_HALF 0.5f
+
+/* The luma-order pass (starfield_luma_order_pass): the factor each extra repair step
+ * shrinks the chroma scale by, and how many repair steps the pass spends before it
+ * accepts the untinted grey.  Halving is exact in binary floating point, so the repair
+ * ladder is the same ladder in the host tests' double reference and in the float32 of
+ * this file, and nine of them are enough to reach that grey: halving a channel's
+ * deviation from grey nine times leaves at most 255 / 512 of it, which is under the
+ * half a unit the byte rounding of a channel swallows, so the last rung of the ladder
+ * is the untinted colour itself. */
+#define STARFIELD_LUMA_ORDER_SCALE_STEP 0.5f
+#define STARFIELD_LUMA_ORDER_SCALE_STEPS 9
 
 /* A unit direction in the site's local frame: north, east, up.  It is the
  * struct src/render/starfield.h exposes as struct star_unit_vector; the private
@@ -453,4 +568,412 @@ void starfield_apply_view(float daz, float dalt, struct star_view *view)
 
     view->azimuth_degrees = skytime_normalize_deg(view->azimuth_degrees + daz);
     view->altitude_degrees = altitude_degrees;
+}
+
+/* Clamps one colour channel onto the 8-bit range and rounds it to the nearest
+ * byte: the clamp comes first, so the value rounded is non-negative and adding
+ * STARFIELD_ROUND_HALF is rounding to nearest rather than a truncation of a
+ * negative number, which would round the wrong way. */
+static uint8_t starfield_channel_byte(float channel)
+{
+    float clamped;
+
+    clamped = channel;
+    if (clamped < STARFIELD_CHANNEL_MIN) {
+        clamped = STARFIELD_CHANNEL_MIN;
+    }
+    if (clamped > STARFIELD_CHANNEL_MAX) {
+        clamped = STARFIELD_CHANNEL_MAX;
+    }
+    return (uint8_t)(clamped + STARFIELD_ROUND_HALF);
+}
+
+/* The Rec. 601 luma of a triple: the weighted sum the harnesses measure a tinted
+ * star's brightness with, and the same weighting tools/check_screenshot.py
+ * compares a screenshot on.  The three weights sum to 1, which is what makes the
+ * constant shift starfield_bv_to_rgb applies to all three channels move the luma
+ * by exactly that shift. */
+static float starfield_rec601_luma(float red, float green, float blue)
+{
+    return STARFIELD_REC601_LUMA_RED * red
+           + STARFIELD_REC601_LUMA_GREEN * green
+           + STARFIELD_REC601_LUMA_BLUE * blue;
+}
+
+/* The public half of the same weighting (src/render/starfield.h): the luma of a
+ * stored triple, so a caller holding tinted records can hold each triple against the
+ * grey it was tinted from without reaching the weights themselves.  The bytes are
+ * exact in float32 -- every integer up to 255 is -- so this is the luma of the stored
+ * channels and not of a nearby one. */
+float starfield_luma(uint8_t red, uint8_t green, uint8_t blue)
+{
+    return starfield_rec601_luma((float)red, (float)green, (float)blue);
+}
+
+/* Ballesteros 2012: the effective temperature, in kelvins, of the blackbody whose
+ * colour matches the B-V index.  Two reciprocals of linear terms in the index --
+ * the one that reaches its pole at bv = -0.67 is the reason for the clamp in
+ * starfield_bv_to_rgb, and inside the packed B-V range both denominators are
+ * comfortably positive and the temperature runs from about 1900 K at the red end
+ * to about 21700 K at the blue end. */
+static float bv_temperature_kelvin(float bv)
+{
+    return STARFIELD_BV_TEMP_SCALE
+           * (1.0f / (STARFIELD_BV_TEMP_FACTOR * bv + STARFIELD_BV_TEMP_OFFSET_NEAR)
+              + 1.0f / (STARFIELD_BV_TEMP_FACTOR * bv + STARFIELD_BV_TEMP_OFFSET_FAR));
+}
+
+/* Helland 2012, the red channel: saturated at the top of the range for every
+ * temperature at or below the 6600 K breakpoint, and a decaying power law of the
+ * temperature above it.  Above the breakpoint the argument of the power is
+ * positive by the breakpoint itself (66 > 60). */
+static float helland_red(float temperature_units)
+{
+    float red;
+
+    if (temperature_units <= STARFIELD_HELLAND_SPLIT) {
+        red = STARFIELD_CHANNEL_MAX;
+    } else {
+        red = STARFIELD_HELLAND_RED_WARM
+              * powf(temperature_units - STARFIELD_HELLAND_TEMP_SHIFT,
+                     STARFIELD_HELLAND_RED_WARM_EXPONENT);
+    }
+    if (red > STARFIELD_CHANNEL_MAX) {
+        red = STARFIELD_CHANNEL_MAX;
+    }
+    if (red < STARFIELD_CHANNEL_MIN) {
+        red = STARFIELD_CHANNEL_MIN;
+    }
+    return red;
+}
+
+/* Helland 2012, the green channel: the logarithmic branch at and below the
+ * breakpoint -- whose argument is positive because the packed B-V range keeps the
+ * temperature above 1900 K -- and the same decaying power law as red above it. */
+static float helland_green(float temperature_units)
+{
+    float green;
+
+    if (temperature_units <= STARFIELD_HELLAND_SPLIT) {
+        green = STARFIELD_HELLAND_GREEN_COOL * logf(temperature_units)
+                - STARFIELD_HELLAND_GREEN_COOL_OFFSET;
+    } else {
+        green = STARFIELD_HELLAND_GREEN_WARM
+                * powf(temperature_units - STARFIELD_HELLAND_TEMP_SHIFT,
+                       STARFIELD_HELLAND_GREEN_WARM_EXPONENT);
+    }
+    if (green > STARFIELD_CHANNEL_MAX) {
+        green = STARFIELD_CHANNEL_MAX;
+    }
+    if (green < STARFIELD_CHANNEL_MIN) {
+        green = STARFIELD_CHANNEL_MIN;
+    }
+    return green;
+}
+
+/* Helland 2012, the blue channel: saturated above the breakpoint, zero below the
+ * point where the fit runs out of blue light, and a logarithmic branch in
+ * between -- where the argument of the logarithm is positive because the branch
+ * starts above 19 units, i.e. 1900 K, and the shift is 10 units. */
+static float helland_blue(float temperature_units)
+{
+    float blue;
+
+    if (temperature_units >= STARFIELD_HELLAND_SPLIT) {
+        blue = STARFIELD_CHANNEL_MAX;
+    } else if (temperature_units <= STARFIELD_HELLAND_BLUE_ZERO) {
+        blue = STARFIELD_CHANNEL_MIN;
+    } else {
+        blue = STARFIELD_HELLAND_BLUE_COOL
+               * logf(temperature_units - STARFIELD_HELLAND_BLUE_SHIFT)
+               - STARFIELD_HELLAND_BLUE_COOL_OFFSET;
+    }
+    if (blue > STARFIELD_CHANNEL_MAX) {
+        blue = STARFIELD_CHANNEL_MAX;
+    }
+    if (blue < STARFIELD_CHANNEL_MIN) {
+        blue = STARFIELD_CHANNEL_MIN;
+    }
+    return blue;
+}
+
+/* The largest chroma scale that keeps one channel of a star at grey inside the
+ * bottom of the 8-bit range: grey + scale * deviation is 0 at
+ * scale = grey / -deviation, and only a negative deviation can reach it.  The
+ * top of the range is deliberately not capped here -- a channel that cannot fit
+ * below 255 is clamped there, and that is the one case where a star ends up a
+ * little dimmer than its grey (docs/specs/N64P-10-interview.yaml, "Colour->grey
+ * luma interaction").  The bottom is capped instead of clamped because a channel
+ * clamped at 0 stops carrying its share of the luma, and the other channels
+ * cannot give it back: the star would end up BRIGHTER than the grey the magnitude
+ * layer gave it, which is the ordering error the luma rule exists to prevent. */
+static float chroma_scale_cap(float scale, float grey, float deviation)
+{
+    float limit;
+
+    if (deviation >= 0.0f) {
+        return scale;
+    }
+    limit = grey / -deviation;
+    return (limit < scale) ? limit : scale;
+}
+
+void starfield_bv_to_rgb(float bv, float grey, uint8_t out[3])
+{
+    float clamped_bv;
+    float grey_level;
+    float temperature_units;
+    float red;
+    float green;
+    float blue;
+    float luma;
+    float deviation_red;
+    float deviation_green;
+    float deviation_blue;
+    float scale;
+    uint32_t bv_bits;
+
+    assert(out != NULL);
+    assert(STARFIELD_CHROMA_BOOST >= STARFIELD_CHROMA_BOOST_MIN);
+    assert(STARFIELD_CHROMA_BOOST <= STARFIELD_CHROMA_BOOST_MAX);
+
+    /* The grey the magnitude layer hands over is clamped onto the 8-bit range first,
+     * the way starfield_magnitude_scale clamps its magnitude onto the packed range:
+     * the black-floor cap below divides by a channel deviation to find the scale at
+     * which that channel reaches 0, and a negative grey would make that limit
+     * negative, which is not a scale at all.  A caller cannot ask for a star brighter
+     * than white or blacker than black. */
+    grey_level = grey;
+    if (grey_level < STARFIELD_CHANNEL_MIN) {
+        grey_level = STARFIELD_CHANNEL_MIN;
+    }
+    if (grey_level > STARFIELD_CHANNEL_MAX) {
+        grey_level = STARFIELD_CHANNEL_MAX;
+    }
+
+    /* The NaN test first, before anything reads bv: a float32 whose exponent is all
+     * ones and whose mantissa is not zero is a NaN, and that bit pattern is the packed
+     * sentinel of a star BSC5 gives no colour index for.  Such a star is drawn untinted
+     * -- three channels at grey, which is white at the brightness the magnitude layer
+     * sized it at -- so its luma stays the grey it was meant to have and no NaN reaches
+     * the byte conversion, where it is no colour at all.
+     *
+     * The bits are read out of a copy (the only way <string.h> is used here) rather
+     * than by the self-comparison bv != bv, which is true of no other float32 but which
+     * the console build's -ffast-math answers as false; see the exponent and mantissa
+     * masks above.  Infinity -- exponent all ones, mantissa zero -- is deliberately not
+     * caught here: it is not a value the packer emits, and it takes the clamp below and
+     * so the colour of the end it is past, as the header states. */
+    memcpy(&bv_bits, &bv, sizeof(bv_bits));
+    if ((bv_bits & STARFIELD_FLOAT32_EXPONENT_BITS) == STARFIELD_FLOAT32_EXPONENT_BITS &&
+        (bv_bits & STARFIELD_FLOAT32_MANTISSA_BITS) != 0u) {
+        out[0] = starfield_channel_byte(grey_level);
+        out[1] = out[0];
+        out[2] = out[0];
+        return;
+    }
+
+    /* Clamp onto the packed B-V range exactly as starfield_magnitude_scale clamps
+     * onto the packed magnitude range: a colour index outside it takes the colour
+     * of the end it is past, and nothing extrapolates past the ends of the fits.
+     * An infinity -- not a value the packer emits -- lands on the end it is past
+     * through the same two comparisons, and the clamp is also what keeps both
+     * Ballesteros denominators away from the pole at bv = -0.67. */
+    clamped_bv = bv;
+    if (clamped_bv < STARFIELD_BV_MIN) {
+        clamped_bv = STARFIELD_BV_MIN;
+    }
+    if (clamped_bv > STARFIELD_BV_MAX) {
+        clamped_bv = STARFIELD_BV_MAX;
+    }
+
+    temperature_units = bv_temperature_kelvin(clamped_bv) / STARFIELD_BV_TEMP_UNITS;
+    assert(temperature_units > STARFIELD_HELLAND_BLUE_SHIFT);
+
+    red = helland_red(temperature_units);
+    green = helland_green(temperature_units);
+    blue = helland_blue(temperature_units);
+
+    /* Scaling the triple's chroma: each channel's deviation from the luma of the
+     * triple is scaled by STARFIELD_CHROMA_BOOST, so the colour gets stronger --
+     * at STARFIELD_CHROMA_BOOST_MIN it is the fit's own colour untouched, at
+     * STARFIELD_CHROMA_BOOST_MAX the widest tint this layer draws -- and the
+     * deviations stay luma-neutral at every scale between them.
+     *
+     * The deviations are taken from the luma rather than from the arithmetic mean
+     * of the triple for that reason: a mean-centred deviation set is not
+     * luma-neutral (the mean of a triple is not its Rec. 601 luma -- the green
+     * weight is five times the blue one), so boosting about the mean and then
+     * correcting the luma would leave the boost's strength dependent on how far
+     * the two were apart for that colour. */
+    luma = starfield_rec601_luma(red, green, blue);
+    /* The three deviations have zero luma between them -- the weights sum to 1, so
+     * summing w * (channel - luma) gives luma - luma -- which is what makes scaling
+     * them a colour change that costs no brightness at any scale. */
+    deviation_red = red - luma;
+    deviation_green = green - luma;
+    deviation_blue = blue - luma;
+
+    scale = STARFIELD_CHROMA_BOOST;
+    scale = chroma_scale_cap(scale, grey_level, deviation_red);
+    scale = chroma_scale_cap(scale, grey_level, deviation_green);
+    scale = chroma_scale_cap(scale, grey_level, deviation_blue);
+
+    /* Placing the boosted chroma on the star's grey: grey plus a luma-neutral
+     * deviation set has the luma grey, by the weights summing to 1, up to the
+     * float32 rounding of the weights and of the arithmetic -- far under the
+     * half-unit the byte rounding costs.  A scale capped below
+     * STARFIELD_CHROMA_BOOST is a star whose grey cannot pay for the full tint at
+     * the dark end; the clamp below is a star whose grey cannot pay for it at the
+     * bright end, and it is the only case where the luma ends up under grey. */
+    red = grey_level + scale * deviation_red;
+    green = grey_level + scale * deviation_green;
+    blue = grey_level + scale * deviation_blue;
+
+    out[0] = starfield_channel_byte(red);
+    out[1] = starfield_channel_byte(green);
+    out[2] = starfield_channel_byte(blue);
+}
+
+/* ---------------------------------------------------------------------------
+ * The cross-colour luma-order pass (src/render/starfield.h "Cross-colour luma
+ * ordering").
+ * ------------------------------------------------------------------------- */
+
+/* The Rec. 601 luma of a record's channels, measured the way the harnesses and
+ * tools/check_screenshot.py measure a drawn dot's brightness. */
+static float record_luma(const struct star_colour_record *record)
+{
+    return starfield_rec601_luma((float)record->rgb[0], (float)record->rgb[1],
+                                 (float)record->rgb[2]);
+}
+
+/* The record's colour at one chroma scale: its grey plus scale times each channel's
+ * deviation from that grey, which is the same luma-neutral construction
+ * starfield_bv_to_rgb builds the tint out of, taken from the tint already in the
+ * record instead of from the fit.  A scale in [0, 1] interpolates between the grey
+ * and the tint that is already there, so every channel stays between the two values
+ * it already sits between -- inside [0, 255], with nothing new to clamp -- and the
+ * luma of the result is grey + scale * (luma of the record - grey), a straight line
+ * in scale, because the deviations have zero luma between them. */
+static void tint_scale_channels(int grey, const uint8_t rgb[3], float scale, uint8_t out[3])
+{
+    const float grey_level = (float)grey;
+
+    out[0] = starfield_channel_byte(grey_level + scale * ((float)rgb[0] - grey_level));
+    out[1] = starfield_channel_byte(grey_level + scale * ((float)rgb[1] - grey_level));
+    out[2] = starfield_channel_byte(grey_level + scale * ((float)rgb[2] - grey_level));
+}
+
+/* The untinted colour of a record: three channels at its grey, i.e. the colour it
+ * would have been drawn in before any tint, and the ceiling a chroma scale can
+ * raise its luma to. */
+static void tint_clear_channels(int grey, uint8_t out[3])
+{
+    out[0] = starfield_channel_byte((float)grey);
+    out[1] = out[0];
+    out[2] = out[0];
+}
+
+/* Raises one record's luma to the brightest luma already settled among its fainter records by
+ * shrinking its chroma, and leaves it alone when it is already within the rounding band of
+ * that brightest one.  settled_luma is the largest Rec. 601 luma of any record the walk has
+ * already finished, i.e. of any record fainter than this one: measuring against it, rather than
+ * against the immediate neighbour alone, is what keeps the guarantee the PRD states -- for any
+ * two records, not for neighbours only -- because a run of dips that each sit inside the band
+ * would otherwise add up along the array into one pair that does not. */
+static void luma_repair_record(struct star_colour_record *record, float settled_luma)
+{
+    const float grey = (float)record->grey;
+    float luma = record_luma(record);
+    float scale;
+    uint8_t tinted[3];
+    int step;
+
+    if (luma + STARFIELD_LUMA_ORDER_TOLERANCE >= settled_luma) {
+        return;
+    }
+
+    /* The dip is real, and a real dip means this record sits under its own grey: the brightest
+     * luma among the fainter records is at most their own grey plus the byte rounding, the
+     * greys do not increase along the array, and a record at or above its grey cannot then be
+     * under that luma.  So shrinking the chroma raises this record's luma, with its grey as the
+     * ceiling, and a record that is not under its grey has nothing here to take back. */
+    if (luma >= grey) {
+        return;
+    }
+
+    /* Solving the straight line grey + scale * (luma - grey) for the settled luma: the scale
+     * that lands exactly on it, which is the first thing the ladder below refines rather than a
+     * search for it.  It lies in (0, 1) for every pair the array ordering allows -- the settled
+     * luma is above this record's luma (that is the dip) and at most this record's grey (the
+     * greys do not increase) -- and the two guards below are the ordering violations that band
+     * allows for, which are resolved at the ceiling rather than by extrapolating a chroma. */
+    scale = (settled_luma - grey) / (luma - grey);
+    if (scale <= 0.0f) {
+        tint_clear_channels(record->grey, record->rgb);
+        return;
+    }
+    if (scale > 1.0f) {
+        scale = 1.0f;
+    }
+
+    /* The solve is in float32 and the channels it produces are rounded to bytes, so
+     * the pair can still come out a fraction of a channel the wrong way round.  Each
+     * step halves the chroma, which moves the luma half of the remaining distance up
+     * towards the grey -- halving being exact in binary floating point, the ladder
+     * is the same one the host tests walk in double. */
+    for (step = 0; step < STARFIELD_LUMA_ORDER_SCALE_STEPS; ++step) {
+        tint_scale_channels(record->grey, record->rgb, scale, tinted);
+        luma = starfield_rec601_luma((float)tinted[0], (float)tinted[1], (float)tinted[2]);
+        if (luma >= settled_luma) {
+            record->rgb[0] = tinted[0];
+            record->rgb[1] = tinted[1];
+            record->rgb[2] = tinted[2];
+            return;
+        }
+        scale *= STARFIELD_LUMA_ORDER_SCALE_STEP;
+    }
+
+    /* Out of ladder, the ceiling: the untinted grey, which is the brightest colour a
+     * chroma scale can put this record in and the whole luma clamping took away.
+     * It is still short of the settled luma only when that record shares this
+     * record's grey and its byte rounding put its luma above that grey, i.e. inside
+     * STARFIELD_LUMA_ORDER_TOLERANCE -- the residual the header documents. */
+    tint_clear_channels(record->grey, record->rgb);
+}
+
+void starfield_luma_order_pass(size_t count, struct star_colour_record *records)
+{
+    size_t i = count;
+    float settled_luma;
+
+    assert(records != NULL || count == 0);
+
+    if (count == 0) {
+        return;
+    }
+
+    /* The brightest luma of the records the walk has already finished, i.e. of the
+     * fainter ones: the luma every record above it has to be within one rounding
+     * band of, which is the pair the PRD's ordering names -- any two records, not
+     * just neighbours. */
+    settled_luma = record_luma(&records[count - 1]);
+
+    /* One walk, faintest to brightest: repairing a record raises its luma, so it has
+     * to be done against a neighbour that will not move afterwards, and the only
+     * neighbours that are already settled are the ones below it in a walk that starts
+     * at the end of the array.  A repair can then never undo a pair the pass has
+     * already settled, because every pair below it was settled against this record's
+     * final colour. */
+    while (i > 1) {
+        float this_luma;
+
+        --i;
+        luma_repair_record(&records[i - 1], settled_luma);
+        this_luma = record_luma(&records[i - 1]);
+        if (this_luma > settled_luma) {
+            settled_luma = this_luma;
+        }
+    }
 }

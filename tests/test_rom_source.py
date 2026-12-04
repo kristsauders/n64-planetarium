@@ -42,11 +42,14 @@ may change DEPTH_16_BPP, the buffer count or the FILTERS options, and the cause 
 records for make smoke) ruled the display setup, the attach-and-fill pattern and the
 star geometry in or out and found ares running with no RDP renderer for want of a
 Vulkan driver, so rom/main.c was left as it stood.  What is pinned here is therefore
-the setup the diagnosis settled -- display_init's five options, fill mode and colour
-re-established before each frame's rectangles, the clamps that keep a star dot inside
-the surface, and the guarantee that no dot is thinner than the pixel rdpq_fill_rectangle
-would drop without a word -- not a rounding of the star origin that the diagnosis found
-no need of.  A star dot is still drawn as a fill rectangle rather than a point because
+the setup the diagnosis settled -- display_init's five options, fill mode re-established
+before each frame's star stage and the fill colour re-established per drawn star before
+any primitive of it -- together with the star geometry that contract now has: a star of
+STARS_DISC_MIN_SIZE or under is still the one clamped rectangle that diagnosis checked,
+a bigger star is the stack of clamped strips docs/specs/N64P-10-prd.yaml US-2 asks for,
+and neither shape queues a primitive thinner than the pixel rdpq_fill_rectangle drops
+without a word -- not a rounding of the star origin that the diagnosis found no need of.
+Every primitive of either shape is still a fill rectangle rather than a point because
 libdragon has no rdpq_point (the same spec constraint).
 
 Run with `python3 -m pytest -q tests/test_rom_source.py` or as part of `make test`.
@@ -58,6 +61,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
@@ -443,6 +447,113 @@ def _frame_loop() -> str:
     return body[start:]
 
 
+class _StarGeometry(NamedTuple):
+    """One star's drawing inputs, all read out of the sources rather than restated here:
+    the size band src/render/starfield.c can report, the disc table's bounds and row height
+    as rom/main.c names them, the surface draw_stars clamps onto, the last column/row the
+    projection reports visible, and the strip table itself."""
+
+    size_min: float
+    size_max: float
+    max_x: float
+    max_y: float
+    disc_min: float
+    row_height: float
+    diameter_min: int
+    diameter_max: int
+    screen_width: float
+    screen_height: float
+    table: dict[int, tuple[int, int, list[int]]]
+
+
+def _star_geometry() -> _StarGeometry:
+    """The numbers the replay below is built from.  Reading them here, once, is what lets
+    the two star-geometry gates hold the same ROM geometry instead of two hand-written
+    copies of it that can drift apart from each other and from rom/main.c."""
+    starfield = STARFIELD_C.read_text(encoding="utf-8")
+    return _StarGeometry(
+        size_min=_define_number(starfield, "STARFIELD_SIZE_MIN", STARFIELD_C),
+        size_max=_define_number(starfield, "STARFIELD_SIZE_MAX", STARFIELD_C),
+        max_x=_define_number(starfield, "STARFIELD_SCREEN_MAX_X", STARFIELD_C),
+        max_y=_define_number(starfield, "STARFIELD_SCREEN_MAX_Y", STARFIELD_C),
+        disc_min=_define_number(_MAIN_C, "STARS_DISC_MIN_SIZE", ROM_MAIN),
+        row_height=_define_number(_MAIN_C, "STARS_DISC_ROW_HEIGHT", ROM_MAIN),
+        diameter_min=int(_define_number(_MAIN_C, "STARS_DISC_DIAMETER_MIN", ROM_MAIN)),
+        diameter_max=int(_define_number(_MAIN_C, "STARS_DISC_DIAMETER_MAX", ROM_MAIN)),
+        screen_width=_define_number(_MAIN_C, "STARS_SCREEN_WIDTH", ROM_MAIN),
+        screen_height=_define_number(_MAIN_C, "STARS_SCREEN_HEIGHT", ROM_MAIN),
+        table={entry[0]: entry for entry in _disc_strip_table()},
+    )
+
+
+def _draw_stars_single_branch() -> str:
+    """The branch of draw_stars a star the disc lookup hands no entry takes: its one
+    clamped rectangle.  Scoping the small-star clamp assertions to that branch is what
+    keeps them honest now that the body has a second primitive queue."""
+    body = _draw_stars_body()
+    match = re.search(r"disc\s*==\s*NULL", body)
+    assert match is not None, (
+        "rom/main.c's draw_stars has no disc == NULL branch, so the star at or under "
+        "STARS_DISC_MIN_SIZE no longer has its single-rectangle path"
+    )
+    return _brace_block(body, body.index("{", match.start()))
+
+
+def _star_disc(geometry: _StarGeometry, size: float) -> tuple[int, int, list[int]]:
+    """The disc entry a star of this size gets, i.e. the one row of g_star_disc_geometry
+    whose rows draw_stars queues as strips for it."""
+    return geometry.table[_disc_diameter_of(size, geometry.diameter_min, geometry.diameter_max)]
+
+
+def _star_primitives(geometry: _StarGeometry, x: float, y: float,
+                     size: float) -> list[tuple[float, float, float, float]]:
+    """The primitives draw_stars queues for a visible star at (x, y) of this size, replayed
+    from the ROM's own two paths: x0..x0+size with the far edge capped at the surface for a
+    star of STARS_DISC_MIN_SIZE or under, and one inset strip per row of the disc entry
+    whose diameter box is clamped onto the surface by moving it in for a bigger one."""
+    if size <= geometry.disc_min:
+        return [(x, y, min(x + size, geometry.screen_width),
+                 min(y + size, geometry.screen_height))]
+
+    diameter, row_count, widths = _star_disc(geometry, size)
+    left = x - diameter / 2.0
+    top = y - diameter / 2.0
+    if left + diameter > geometry.screen_width:
+        left = geometry.screen_width - diameter
+    left = max(left, 0.0)
+    if top + diameter > geometry.screen_height:
+        top = geometry.screen_height - diameter
+    top = max(top, 0.0)
+
+    strips = []
+    for row in range(row_count):
+        inset = (diameter - widths[row]) * 0.5
+        strip_x = left + inset
+        strip_y = top + row * geometry.row_height
+        strips.append((strip_x, strip_y, strip_x + widths[row], strip_y + geometry.row_height))
+    return strips
+
+
+def _star_surface_samples(geometry: _StarGeometry) -> list[tuple[float, float]]:
+    """Positions a visible star can be reported at: a grid over the field the projection
+    reports visible, plus a walk along each of its four edges, which is where a star's dot
+    hangs off the surface and the clamps are the only thing keeping a strip whole."""
+    positions = [(x, y) for x in range(0, int(geometry.max_x) + 1, 7)
+                 for y in range(0, int(geometry.max_y) + 1, 7)]
+    positions += [(x, 0.0) for x in range(int(geometry.max_x) + 1)]
+    positions += [(x, geometry.max_y) for x in range(int(geometry.max_x) + 1)]
+    positions += [(0.0, y) for y in range(int(geometry.max_y) + 1)]
+    positions += [(geometry.max_x, y) for y in range(int(geometry.max_y) + 1)]
+    return positions
+
+
+def _star_size_band(geometry: _StarGeometry, steps: int = 40) -> list[float]:
+    """The whole size band starfield.c states, sampled from STARFIELD_SIZE_MIN to
+    STARFIELD_SIZE_MAX inclusive, so both paths of draw_stars are replayed over it."""
+    return [geometry.size_min + (geometry.size_max - geometry.size_min) * step / steps
+            for step in range(steps + 1)]
+
+
 def test_the_rom_draws_to_the_screen_the_projection_maps_onto() -> None:
     """STARS_SCREEN_WIDTH/HEIGHT (the resolution display_init is called with, and the
     edge the star rectangles are clamped to) and STARFIELD_SCREEN_WIDTH/HEIGHT (the
@@ -530,14 +641,15 @@ def test_the_display_setup_is_the_one_the_diagnosis_left_settled() -> None:
     )
 
 
-def test_each_frame_reestablishes_fill_mode_before_the_star_rectangles() -> None:
+def test_each_frame_reestablishes_fill_mode_before_the_star_primitives() -> None:
     """rdpq_text_printf draws through its own render pass, so the frame that ran it
     does not leave fill mode and a star colour set up for the next one: the settled
     frame re-attaches, enters standard mode for the constellation lines, re-enters fill
-    mode, draws the star rectangles, then writes the frame time and hands the surface
-    over -- in that order, every frame, with each star's colour set immediately before
-    its rectangle.  The lines come before the stars so the stars overwrite the
-    crossings (docs/specs/N64P-5-prd.yaml's US-4 ordering)."""
+    mode, draws the stars, then writes the frame time and hands the surface over -- in
+    that order, every frame, with each star's fill colour set once, inside the per-star
+    loop and before any primitive of that star is queued, so a disc's rows all carry its
+    own tint and its neighbour keeps its own.  The lines come before the stars so the
+    stars overwrite the crossings (docs/specs/N64P-5-prd.yaml's US-4 ordering)."""
     loop = _frame_loop()
     positions = []
     for token in ("rdpq_attach_clear", "rdpq_set_mode_standard", "draw_constellations()",
@@ -552,13 +664,26 @@ def test_each_frame_reestablishes_fill_mode_before_the_star_rectangles() -> None
     )
 
     body = _draw_stars_body()
-    assert body.index("rdpq_set_fill_color") < body.index("rdpq_fill_rectangle"), (
-        "rom/main.c sets the fill colour after the star rectangles, so every star is "
-        "filled with the colour the previous one asked for"
+    star_loop = re.search(r"for\s*\(\s*int i = 0;\s*i < g_sky_star_count;\s*i\+\+\s*\)", body)
+    assert star_loop is not None, (
+        "draw_stars has no per-star loop over g_sky_star_count for a colour to belong to"
     )
     assert len(re.findall(r"rdpq_set_fill_color\s*\(", body)) == 1, (
-        "rom/main.c sets the fill colour outside the per-star loop, so the stars do not "
-        "each get the grey their magnitude gives them"
+        "rom/main.c sets the fill colour more than once in the star stage, so the colour "
+        "is not the one per drawn star this contract has"
+    )
+    assert body.index("continue;") < body.index("rdpq_set_fill_color") < (
+        body.index("rdpq_fill_rectangle")
+    ), (
+        "rom/main.c sets the fill colour before the visibility skip or after the star "
+        "primitives, so every star is filled with the colour the previous one asked for"
+    )
+    fill_colour = body.index("rdpq_set_fill_color")
+    primitives = body.index("rdpq_fill_rectangle")
+    assert star_loop.start() < fill_colour < primitives, (
+        f"rom/main.c sets the fill colour at offset {fill_colour}, outside the span of the "
+        f"per-star loop (opened at {star_loop.start()}) that ends before its first "
+        f"primitive at {primitives}, i.e. the colour is not one per drawn star"
     )
 
 
@@ -593,92 +718,192 @@ def test_the_text_layer_registers_the_builtin_font_in_the_slot_that_font_names()
 
 
 @pytest.mark.skipif(not RDPQ_RECT_HEADER.is_file(), reason=f"{RDPQ_RECT_HEADER} is not installed")
-def test_no_star_rectangle_is_thinner_than_the_pixel_the_rdp_would_drop() -> None:
-    """rdpq_fill_rectangle takes float coordinates, scales them by four into the
-    int32 subpixel coordinates of the RDP's FILL_RECTANGLE command, and returns without
-    drawing when the result is under four subpixels (one pixel) wide or tall -- a star
-    dot that thin simply does not appear, which is the failure mode the black-screen
-    diagnosis had to rule the star geometry in or out over.
+def test_no_star_primitive_is_thinner_than_the_pixel_the_rdp_would_drop() -> None:
+    """rdpq_fill_rectangle takes float coordinates, scales them by four into the int32
+    subpixel coordinates of the RDP's FILL_RECTANGLE command, and returns without drawing
+    when the result is under four subpixels (one pixel) wide or tall -- a star primitive
+    that thin simply does not appear, which is the failure mode the black-screen diagnosis
+    had to rule the star geometry in or out over.
 
-    rom/main.c keeps every dot a whole pixel or wider without rounding the origin: the
-    dot is x0..x0+size with size at least STARFIELD_SIZE_MIN, so it is at least a pixel
-    wide before the clamp, and the clamp can only bring x1 down to STARS_SCREEN_WIDTH,
-    which is past x0 + 1 because starfield_project reports a visible star no further
-    right than STARFIELD_SCREEN_MAX_X.  The numbers that hold that guarantee are read
-    from the two sources rather than assumed, so a sub-pixel STARFIELD_SIZE_MIN, a
-    projection that reports an off-screen column as visible, or a clamp that pulls x1
-    back to the origin all fail here -- and the whole-pixel rounding the spec's US-2
-    steps offered as one way to get the same guarantee is free to be introduced later,
-    because nothing here depends on the origin being whole."""
+    This is that guarantee over the geometry draw_stars has now: the one clamped rectangle
+    of a star at or under STARS_DISC_MIN_SIZE, and the one-strip-per-row stack a bigger star
+    queues instead.  A big star is held to drawing *multiple* primitives -- the row count of
+    the disc entry its size looks up, and more than one of them -- because a disc that came
+    down to a single fill is the square this ticket replaces, and every primitive of either
+    shape is replayed over the positions and sizes the render layer can report, so a strip a
+    clamp cut below a pixel, a row width typed 0, a diameter box that walks off the surface
+    or a queue that drops a row all fail here.
+
+    The clamps are pinned against the branch each of them belongs to, not against the body as
+    a whole: since the disc path was added, a body-wide search for `x1 = x0 + size` or for one
+    `rdpq_fill_rectangle(x0, y0, x1, y1)` is satisfied by the other path's statements.  The
+    visible-skip the guarantee is computed over is pinned with them, and the replay is the
+    ROM's own geometry because every number in it is read out of rom/main.c and
+    src/render/starfield.c rather than restated here."""
     header = RDPQ_RECT_HEADER.read_text(encoding="utf-8")
     assert re.search(r"#define\s+rdpq_fill_rectangle\s*\(x0,\s*y0,\s*x1,\s*y1\)", header), (
         f"{RDPQ_RECT_HEADER} no longer defines rdpq_fill_rectangle over four coordinates"
-    )
-    assert re.search(
-        r"__rdpq_fill_rectangle_fx\(\(x0\)\*4,\s*\(y0\)\*4,\s*\(x1\)\*4,\s*\(y1\)\*4\)",
-        header,
-    ), (
-        f"{RDPQ_RECT_HEADER} no longer feeds rdpq_fill_rectangle's coordinates to the "
-        "FILL_RECTANGLE command times four, so the subpixel arithmetic below is unverified"
-    )
-    drop = re.search(
-        r"if\s*\(__UNLIKELY\(\s*x0\+3\s*>=\s*x1\s*\|\|\s*y0\+3\s*>=\s*y1\s*\)\)\s*return;",
-        header,
-    )
-    assert drop is not None, (
-        f"{RDPQ_RECT_HEADER} no longer drops a rectangle under four subpixels wide or "
-        "tall, so this test's rule that a star dot is never that thin is unverified"
     )
     assert "exclusive bottom-right bounds" in header, (
         f"{RDPQ_RECT_HEADER} no longer documents the exclusive bottom-right bounds the "
         "x1 = x0 + size shape of draw_stars is written from"
     )
+    subpixels, thin = _rdpq_subpixel_drop_rule()
 
     body = _draw_stars_body()
-    assert re.search(r"\bx1\s*=\s*x0\s*\+\s*size;", body), (
-        "rom/main.c no longer builds a star's far edge as x0 + size"
+    assert re.search(r"if\s*\(\s*!screen\.visible\s*\)\s*\{\s*continue;", body), (
+        "draw_stars draws stars starfield_project did not report visible, so their origins "
+        "are outside the range this guarantee is computed over"
     )
-    assert re.search(r"\by1\s*=\s*y0\s*\+\s*size;", body), (
-        "rom/main.c no longer builds a star's far edge as y0 + size"
+
+    single = _draw_stars_single_branch()
+    assert re.search(r"\bx1\s*=\s*x0\s*\+\s*size;", single), (
+        "rom/main.c no longer builds the small star's far edge as x0 + size"
+    )
+    assert re.search(r"\by1\s*=\s*y0\s*\+\s*size;", single), (
+        "rom/main.c no longer builds the small star's far edge as y0 + size"
     )
     assert re.search(
         r"if\s*\(\s*x1\s*>\s*\(float\)STARS_SCREEN_WIDTH\s*\)\s*\{\s*"
         r"x1\s*=\s*\(float\)STARS_SCREEN_WIDTH;",
-        body,
-    ), "rom/main.c no longer clamps a star's right edge to STARS_SCREEN_WIDTH"
+        single,
+    ), "rom/main.c no longer clamps the small star's right edge to STARS_SCREEN_WIDTH"
     assert re.search(
         r"if\s*\(\s*y1\s*>\s*\(float\)STARS_SCREEN_HEIGHT\s*\)\s*\{\s*"
         r"y1\s*=\s*\(float\)STARS_SCREEN_HEIGHT;",
-        body,
-    ), "rom/main.c no longer clamps a star's bottom edge to STARS_SCREEN_HEIGHT"
-    assert re.search(r"rdpq_fill_rectangle\s*\(\s*x0,\s*y0,\s*x1,\s*y1\s*\)\s*;", body), (
-        "rom/main.c does not hand draw_stars' clamped corners to rdpq_fill_rectangle"
-    )
-    assert re.search(r"if\s*\(\s*!screen\.visible\s*\)\s*\{", body), (
-        "rom/main.c draws stars starfield_project did not report visible, so their "
-        "origins are outside the range this guarantee is computed over"
+        single,
+    ), "rom/main.c no longer clamps the small star's bottom edge to STARS_SCREEN_HEIGHT"
+    assert re.search(r"rdpq_fill_rectangle\s*\(\s*x0,\s*y0,\s*x1,\s*y1\s*\)\s*;", single), (
+        "rom/main.c does not hand the small star's clamped corners to rdpq_fill_rectangle"
     )
 
-    starfield = STARFIELD_C.read_text(encoding="utf-8")
-    size_min = _define_number(starfield, "STARFIELD_SIZE_MIN", STARFIELD_C)
-    max_x = _define_number(starfield, "STARFIELD_SCREEN_MAX_X", STARFIELD_C)
-    max_y = _define_number(starfield, "STARFIELD_SCREEN_MAX_Y", STARFIELD_C)
-    width = _define_number(_MAIN_C, "STARS_SCREEN_WIDTH", ROM_MAIN)
-    height = _define_number(_MAIN_C, "STARS_SCREEN_HEIGHT", ROM_MAIN)
+    for pattern, missing in (
+        (r"if\s*\(\s*disc_x\s*\+\s*\(float\)disc->diameter\s*>\s*\(float\)STARS_SCREEN_WIDTH"
+         r"\s*\)\s*\{\s*disc_x\s*=\s*\(float\)STARS_SCREEN_WIDTH\s*-\s*\(float\)disc->diameter;",
+         "the disc's right edge is not capped at STARS_SCREEN_WIDTH by moving the box in"),
+        (r"if\s*\(\s*disc_y\s*\+\s*\(float\)disc->diameter\s*>\s*\(float\)STARS_SCREEN_HEIGHT"
+         r"\s*\)\s*\{\s*disc_y\s*=\s*\(float\)STARS_SCREEN_HEIGHT\s*-\s*\(float\)disc->diameter;",
+         "the disc's bottom edge is not capped at STARS_SCREEN_HEIGHT by moving the box in"),
+        (r"if\s*\(\s*disc_x\s*<\s*0\.0f\s*\)\s*\{\s*disc_x\s*=\s*0\.0f;",
+         "the disc's left edge is not floored at 0, although a centred box starts left of "
+         "the cached position"),
+        (r"if\s*\(\s*disc_y\s*<\s*0\.0f\s*\)\s*\{\s*disc_y\s*=\s*0\.0f;",
+         "the disc's top edge is not floored at 0, although a centred box starts above the "
+         "cached position"),
+    ):
+        assert re.search(pattern, body), f"rom/main.c's draw_stars: {missing}"
 
-    assert size_min >= 1.0, (
-        f"src/render/starfield.c sizes a star no larger than {size_min} px at the dimmest "
-        "magnitude, which is under the one pixel rdpq_fill_rectangle draws at all"
+    fills = len(re.findall(r"rdpq_fill_rectangle\s*\(", body))
+    assert fills == 2, (
+        f"draw_stars queues {fills} rdpq_fill_rectangle calls; the shapes this contract has "
+        "are one fill for a star at or under STARS_DISC_MIN_SIZE and one fill per row of a "
+        "bigger star's disc entry, which is two call sites"
     )
-    assert width >= max_x + size_min, (
-        f"a star at the last visible column {max_x} with the smallest size {size_min} "
-        f"would be clamped from {max_x + size_min} to the {width} wide screen rom/main.c "
-        "names, which is less than a pixel of dot"
+    assert re.search(r"for\s*\(\s*int row = 0;\s*row < disc->row_count;\s*row\+\+\s*\)", body), (
+        "draw_stars does not queue one fill per row of the disc entry, so a big star is not "
+        "the multiple primitives this contract is about"
     )
-    assert height >= max_y + size_min, (
-        f"a star at the last visible row {max_y} with the smallest size {size_min} "
-        f"would be clamped from {max_x + size_min} to the {height} tall screen "
-        "rom/main.c names, which is less than a pixel of dot"
+
+    geometry = _star_geometry()
+    assert geometry.size_min >= 1.0, (
+        f"src/render/starfield.c sizes a star no larger than {geometry.size_min} px at the "
+        "dimmest magnitude, which is under the one pixel rdpq_fill_rectangle draws at all"
+    )
+    assert geometry.screen_width >= geometry.max_x + geometry.size_min, (
+        f"a star at the last visible column {geometry.max_x} with the smallest size "
+        f"{geometry.size_min} would be clamped from {geometry.max_x + geometry.size_min} to "
+        f"the {geometry.screen_width} wide screen rom/main.c names, which is less than a "
+        "pixel of dot"
+    )
+    assert geometry.screen_height >= geometry.max_y + geometry.size_min, (
+        f"a star at the last visible row {geometry.max_y} with the smallest size "
+        f"{geometry.size_min} would be clamped from {geometry.max_y + geometry.size_min} to "
+        f"the {geometry.screen_height} tall screen rom/main.c names, which is less than a "
+        "pixel of dot"
+    )
+    assert geometry.screen_width >= geometry.diameter_max and (
+        geometry.screen_height >= geometry.diameter_max
+    ), (
+        f"the screen is {geometry.screen_width} x {geometry.screen_height} while a disc "
+        f"reaches diameter {geometry.diameter_max}, so moving a clamped disc inside the "
+        "surface is not a bound here"
+    )
+
+    rectangles = 0
+    discs = 0
+    clamped_discs = 0
+    for x, y in _star_surface_samples(geometry):
+        for size in _star_size_band(geometry):
+            queued = _star_primitives(geometry, x, y, size)
+
+            for x0, y0, x1, y1 in queued:
+                assert 0.0 <= x0 < x1 <= geometry.screen_width, (
+                    f"a star at x={x} of size {size} queues a primitive spanning {x0}..{x1} "
+                    f"on a {geometry.screen_width} wide surface"
+                )
+                assert 0.0 <= y0 < y1 <= geometry.screen_height, (
+                    f"a star at y={y} of size {size} queues a primitive spanning {y0}..{y1} "
+                    f"on a {geometry.screen_height} tall surface"
+                )
+                assert (x1 - x0) * subpixels > thin and (y1 - y0) * subpixels > thin, (
+                    f"a star at ({x}, {y}) of size {size} queues the "
+                    f"{x1 - x0:.3f} x {y1 - y0:.3f} px primitive, which rdpq_rect.h drops at "
+                    f"x0+{thin} >= x1"
+                )
+
+            if size <= geometry.disc_min:
+                rectangles += 1
+                assert len(queued) == 1, (
+                    f"the one fill a {size} px star draws is {len(queued)} primitives"
+                )
+                assert queued[0][2] - queued[0][0] <= size + 1e-4, (
+                    f"the one fill of a {size} px star is {queued[0][2] - queued[0][0]} px wide"
+                )
+                continue
+
+            diameter, row_count, widths = _star_disc(geometry, size)
+            discs += 1
+            assert len(queued) == row_count, (
+                f"a star of {size} px queues {len(queued)} primitives for the "
+                f"{row_count}-row disc of diameter {diameter}, so a row of the disc is not "
+                "queued at all"
+            )
+            assert row_count > 1, (
+                f"the {row_count}-row disc a {size} px star gets is not multiple primitives, "
+                "i.e. it is still the single fill the ticket replaces"
+            )
+            assert min(widths[:row_count]) * subpixels > thin, (
+                f"the narrowest strip of the {diameter} px disc a {size} px star gets is "
+                f"{min(widths[:row_count])} px, which rdpq_rect.h drops"
+            )
+            left = x - diameter / 2.0
+            top = y - diameter / 2.0
+            if left < 0.0 or top < 0.0 or (
+                left + diameter > geometry.screen_width
+                or top + diameter > geometry.screen_height
+            ):
+                clamped_discs += 1
+                widest = max(rect[2] - rect[0] for rect in queued)
+                assert widest == max(widths[:row_count]), (
+                    f"the clamped {diameter} px disc of a star at ({x}, {y}) lost width: its "
+                    f"widest primitive is {widest} px, not the {max(widths[:row_count])} px "
+                    "its table row states, i.e. the box was cut rather than moved in"
+                )
+                tallest = max(rect[3] - rect[1] for rect in queued)
+                assert tallest == geometry.row_height, (
+                    f"the clamped {diameter} px disc of a star at ({x}, {y}) has a "
+                    f"{tallest} px tall row, which a clamp onto the surface cut below the "
+                    "strip rom/main.c queues"
+                )
+
+    assert rectangles > 0, "no size starfield.c can report keeps the single-rectangle path"
+    assert discs > 0, (
+        "no size the render layer can report reaches a disc entry, so the disc path above "
+        "replayed over an empty set"
+    )
+    assert clamped_discs > 0, (
+        "no sampled position hangs a disc off the surface, so the disc clamps this guarantee "
+        "is about were never replayed"
     )
 
 
@@ -974,6 +1199,72 @@ def test_the_smoke_log_carries_the_documented_stage_timing_line() -> None:
         f"make smoke logged no stage timing line in the shape {pattern.pattern!r} to "
         f"{SMOKE_ARES_LOG}"
     )
+
+
+def _tint_line_pattern() -> re.Pattern[str]:
+    """The tinted-draw-table line as rom/main.c's own debugf literal spells it: the stage
+    name read out of STAGE_LOG_TINT and the fields read out of the format string it is
+    printed with, so this gate parses the line the ROM prints rather than a shape written
+    beside it."""
+    name = re.search(r'#define\s+STAGE_LOG_TINT\s+"([^"]+)"', _MAIN_C)
+    assert name is not None, "rom/main.c defines no STAGE_LOG_TINT stage name"
+    fmt = re.search(r'debugf\s*\(\s*"((?:[^"\\]|\\.)*)"\s*,\s*STAGE_LOG_TINT', _MAIN_C)
+    assert fmt is not None, (
+        "rom/main.c prints no debugf line carrying STAGE_LOG_TINT with a format literal"
+    )
+
+    literal = fmt.group(1).replace("\\n", "")
+    name_token = "@STAGE_NAME@"
+    number_token = "@NUMBER@"
+    shape = literal.replace("%s", name_token).replace("%d", number_token)
+    shape = re.escape(shape)
+    shape = shape.replace(re.escape(name_token), re.escape(name.group(1)))
+    shape = shape.replace(re.escape(number_token), r"(\d+)")
+    return re.compile(shape)
+
+
+@pytest.mark.skipif(not SMOKE_ARES_LOG.is_file(),
+                    reason=f"{SMOKE_ARES_LOG} is only written by make smoke")
+def test_the_smoke_log_reports_the_tinted_draw_table_as_paired() -> None:
+    """The run's own verdict on the finished table: the ROM counted its records and its
+    unpaired records and said so on the emulator channel.  The count must be the night the
+    ROM drew -- the same above_horizon count the sky stage logged -- and no record of it may
+    carry channels further off its own grey than the render layer calls rounding, because a
+    repaired tint handed back to the wrong draw record is exactly that.  A log without the
+    catalog line is a run that never reached the ROM's stage log, so it skips rather than
+    blaming the ROM."""
+    text = SMOKE_ARES_LOG.read_text(encoding="utf-8", errors="replace")
+    if "stage: catalog loaded" not in text:
+        pytest.skip(f"{SMOKE_ARES_LOG} carries no ROM stage log line to judge")
+
+    pattern = _tint_line_pattern()
+    found = [pattern.search(line) for line in text.splitlines()]
+    found = [match for match in found if match is not None]
+    assert found, (
+        f"make smoke logged no tinted-draw-table line in the shape {pattern.pattern!r} to "
+        f"{SMOKE_ARES_LOG}"
+    )
+    assert len(found) == 1, (
+        f"the ROM logged the tint line {len(found)} times: the pairing check belongs to "
+        "startup, so it runs once per run and not once per frame"
+    )
+
+    records = int(found[0].group(1))
+    violations = int(found[0].group(2))
+    assert records > 0, f"the ROM tinted {records} draw records: nothing was drawn"
+    assert violations == 0, (
+        f"the ROM's own pairing check found {violations} of {records} draw records whose "
+        f"channels sit further off their own grey than {SMOKE_ARES_LOG} can explain away"
+    )
+
+    sky = re.search(r"stage: sky precomputed: above_horizon=(\d+) of", text)
+    assert sky is not None, f"{SMOKE_ARES_LOG} logged no above-horizon count to compare with"
+    assert records == int(sky.group(1)), (
+        f"the ROM tinted {records} records but kept {int(sky.group(1))} stars above the "
+        "horizon: the table the frame draws from and the table the tint filled are not the "
+        "same records"
+    )
+
 
 
 # ---------------------------------------------------------------------------
@@ -2135,3 +2426,819 @@ def test_the_toggle_is_written_from_the_button_api_joypad_h_declares() -> None:
     assert re.search(r"#include\s+<libdragon\.h>", _MAIN_C), (
         "rom/main.c no longer includes the umbrella header joypad.h comes through"
     )
+
+
+# ---------------------------------------------------------------------------
+# The tinted colour the startup draw table carries (docs/specs/N64P-10-prd.yaml
+# EPIC-3 and its data_model: "a derived packed RGB triple for each star is added to
+# the draw table at startup, computed from bv and grey_level(size), never packed from
+# stars.bin").
+# ---------------------------------------------------------------------------
+
+
+def test_the_draw_table_carries_three_packed_channels_per_star() -> None:
+    """struct star_draw_data is the only place a frame reads a star's look from, so the
+    tint has to live in it as three uint8 channels: the PRD's api_contracts state the
+    render layer writes "three uint8 RGB channels", and a channel of another width would
+    either be a colour the fill cannot take or a table the frame has to convert."""
+    match = re.search(r"struct star_draw_data \{(.*?)\n\};", _MAIN_C, re.S)
+    assert match is not None, "rom/main.c declares no struct star_draw_data"
+    fields = match.group(1)
+    assert re.search(r"uint8_t\s+rgb\s*\[\s*3\s*\]\s*;", fields), (
+        "struct star_draw_data carries no uint8 rgb[3]: the tinted channels the draw "
+        "stage is meant to fill with are not in the table the frame reads"
+    )
+
+    declaration = re.search(
+        r"^static struct star_draw_data g_star_draw\[\s*STARS_MAX_RECORDS\s*\]"
+        r"\s*__attribute__\(\(aligned\(8\)\)\);",
+        _MAIN_C,
+        re.M,
+    )
+    assert declaration is not None, (
+        "the draw table with the channels in it is no longer one aligned file-scope table "
+        "sized for every catalog record, i.e. no longer a table the frame loop allocates "
+        "nothing to fill"
+    )
+
+
+def test_the_tint_comes_from_the_bv_of_the_star_it_tints() -> None:
+    """sky_precompute keeps only the stars above the horizon, so the draw index i and the
+    catalog index i are not the same star: taking bv from g_stars[i] compiles, fills every
+    channel with a number in [0, 255], and gives each drawn star the colour of some other
+    catalog record.  The only bv that belongs to a drawn star is the one that travelled with
+    it in g_sky_stars."""
+    assert re.search(r"struct sky_star \{[^}]*\bfloat bv;", _MAIN_C, re.S), (
+        "struct sky_star carries no bv, so the packed colour index of a kept star is not "
+        "available where its tint is computed"
+    )
+    sky = _function_body("sky_precompute")
+    assert re.search(r"g_sky_stars\[g_sky_star_count\]\.bv\s*=\s*g_stars\[i\]\.bv;", sky), (
+        "sky_precompute does not copy the bv of the catalog record it keeps, so the kept "
+        "star's colour is whatever the zeroed table holds"
+    )
+
+    body = _function_body("draw_precompute")
+    assert re.search(
+        r"starfield_bv_to_rgb\s*\(\s*g_sky_stars\[i\]\.bv\s*,\s*\(float\)grey\s*,\s*"
+        r"g_star_draw\[i\]\.rgb\s*\)\s*;",
+        body,
+    ), (
+        "draw_precompute does not ask starfield_bv_to_rgb for the channels of this star's "
+        "own B-V at this star's own grey, written into this star's own draw record"
+    )
+    assert re.search(r"g_stars\[i\]\.bv", body) is None, (
+        "draw_precompute reads bv out of the catalog table with the draw table's index: "
+        "the kept stars are the catalog's above-horizon subset, so that index names a "
+        "different star and every tint would land on the wrong dot"
+    )
+
+
+def test_the_luma_order_pass_runs_over_the_tinted_records_once_at_startup() -> None:
+    """The cross-colour guard docs/specs/N64P-10-prd.yaml EPIC-3 names only works on an
+    array ordered brightest to faintest, and only after every record holds the channels
+    starfield_bv_to_rgb wrote: run it before the tint, or on the catalog order the draw
+    table is filled in, and the inversions it exists to repair are never seen."""
+    precompute = _function_body("draw_precompute")
+    order = re.search(r"draw_luma_order\s*\(\s*g_sky_star_count\s*\)\s*;", precompute)
+    assert order is not None, (
+        "draw_precompute never runs the luma order pass over the draw records, so the "
+        "clamped channels starfield_bv_to_rgb left are drawn as they came out"
+    )
+    assert precompute.index("starfield_bv_to_rgb") < order.start(), (
+        "the pass runs before the tints are in the table, so it has nothing to order"
+    )
+
+    body = _function_body("draw_luma_order")
+    assert re.search(
+        r"starfield_luma_order_pass\s*\(\s*\(size_t\)count\s*,\s*g_colour_order\s*\)\s*;",
+        body,
+    ), (
+        "draw_luma_order does not hand the render layer the array it repairs, so the "
+        "ordering rule the ROM depends on is a rule rom/main.c invented instead of the one "
+        "src/render/starfield.h documents"
+    )
+    assert re.search(
+        r"for\s*\(\s*int bucket = STARS_GREY_BUCKETS - 1;\s*bucket >= 0;\s*bucket--\s*\)",
+        body,
+    ), (
+        "the grey buckets are laid out faintest first, so the array the pass walks runs "
+        "the wrong way and its guarantee covers the pairs the draw order does not"
+    )
+    assert re.search(r"g_colour_order_index\s*\[\s*slot\s*\]\s*=\s*i;", body), (
+        "the ordered array does not remember which draw record each slot came from, so the "
+        "repaired channels cannot be put back on the star they belong to"
+    )
+    assert re.search(
+        r"g_star_draw\[i\]\.rgb\[0\]\s*=\s*g_colour_order\[slot\]\.rgb\[0\];", body
+    ), (
+        "draw_luma_order repairs its own copy and leaves the draw table holding the tint "
+        "the clamping produced"
+    )
+
+    scratch = re.search(
+        r"^static struct star_colour_record g_colour_order\[\s*STARS_MAX_RECORDS\s*\]"
+        r"\s*__attribute__\(\(aligned\(8\)\)\);",
+        _MAIN_C,
+        re.M,
+    )
+    assert scratch is not None, (
+        "the array the pass walks is not an aligned file-scope table sized for every "
+        "catalog record, i.e. it is a local of the startup pass or too small for the night"
+    )
+
+
+def test_the_write_back_returns_each_repair_to_the_record_it_was_tinted_for() -> None:
+    """The pass repairs its own scratch copy, and the write-back is the one step that puts
+    the repaired channels back on the stars they belong to: it names the draw record through
+    g_colour_order_index, so a slot loop that writes its channels to its own slot instead --
+    which compiles, keeps every channel in [0, 255], and leaves the luma pass itself
+    satisfied -- hands each star the tint another star's colour index produced at another
+    star's grey.  The pairing check of the finished table and this gate are the two ends of
+    that: this one says the write-back reads its index, the other says the table it produced
+    is paired on the night the ROM actually drew."""
+    body = _function_body("draw_luma_order")
+    assert re.search(r"int i = g_colour_order_index\[slot\];", body), (
+        "the write-back does not name the draw record through the index the scratch array "
+        "was built with, so the repaired channels are put back by slot position"
+    )
+    for channel in range(3):
+        assert re.search(
+            rf"g_star_draw\[i\]\.rgb\[{channel}\]\s*=\s*g_colour_order\[slot\]\.rgb\[{channel}\];",
+            body,
+        ), (
+            f"channel {channel} of a repaired record is not written back to the draw record "
+            "it came from, so that channel is the tint of some other star"
+        )
+        assert re.search(
+            rf"g_star_draw\[slot\]\.rgb\[{channel}\]\s*=\s*g_colour_order", body
+        ) is None, (
+            f"channel {channel} of a repaired record is written back to its own slot in the "
+            "scratch order rather than to the draw record that slot came from"
+        )
+    assert re.search(r"g_star_draw\[i\]\.(size|grey)\s*=", body) is None, (
+        "the write-back rewrites a draw record's size or grey from the scratch array, so the "
+        "reordering moves the brightness a star's magnitude gave it instead of its colour"
+    )
+    assert re.search(
+        r"g_colour_order\[slot\]\.grey\s*=\s*\(float\)g_star_draw\[i\]\.grey;", body
+    ), (
+        "the scratch record is handed a grey derived from its bucket instead of the grey of "
+        "the draw record it was copied from, so the pass orders and repairs against a number "
+        "the star was not drawn at"
+    )
+
+
+
+def test_no_frame_tints_a_star_or_reorders_the_table() -> None:
+    """docs/specs/N64P-10-prd.yaml's architecture constraint: "draw_stars reads cached
+    g_star_screen positions and cached g_star_draw size/grey; it projects nothing and calls
+    no starfield entry point per frame.  The colour tint is precomputed into g_star_draw at
+    draw_precompute time."  A per-frame tint is the exact cost this ticket's frame-time
+    numbers are measured against, and a per-frame reorder is the same cost in another name."""
+    for stage in ("draw_stars", "view_cache_refresh"):
+        body = _function_body(stage)
+        for call in ("starfield_bv_to_rgb", "starfield_luma_order_pass", "draw_luma_order"):
+            assert re.search(rf"\b{call}\s*\(", body) is None, (
+                f"{stage} reaches {call}, so the colour of a star is derived every frame "
+                "instead of read from the startup table"
+            )
+        assert re.search(r"\bbv\b", body) is None, (
+            f"{stage} reads a B-V index, so the packed colour index is still in the frame "
+            "loop's way"
+        )
+        assert "g_colour_order" not in body, (
+            f"{stage} touches the startup ordering scratch, i.e. the reorder is per frame"
+        )
+
+    loop = _frame_loop()
+    for call in ("starfield_bv_to_rgb", "starfield_luma_order_pass", "draw_luma_order"):
+        assert re.search(rf"\b{call}\s*\(", loop) is None, (
+            f"the frame loop reaches {call} directly, so the tinting or the ordering is "
+            "back in the per-frame path"
+        )
+
+
+def test_the_rom_holds_every_cached_tint_against_the_grey_it_was_tinted_from() -> None:
+    """The one property of the finished table no host gate can see: the triple sitting in
+    g_star_draw[i] is the tint of star i's own colour index at star i's own grey.  The luma
+    order pass repairs a copy and hands the repaired channels back through
+    g_colour_order_index, and a write-back that names the wrong record compiles, fills
+    every channel in [0, 255], and paints a star the colour another star was tinted for --
+    which moves a record's luma tens of units off its own grey, far outside the rounding
+    band src/render/starfield.h documents.  draw_tint_pairing_violations counts exactly
+    those records over the same [0, g_sky_star_count) range the frame reads, and the stage
+    line prints the count, so a run says on the emulator's stdout whether its own table is
+    paired."""
+    assert re.search(r'#define\s+STAGE_LOG_TINT\s+"stage: draw table tinted"', _MAIN_C), (
+        "rom/main.c defines no stage name for the tinted draw table, so the count of "
+        "unpaired records is reported nowhere a reader of the run can see it"
+    )
+
+    code = _strip_c_comments(_MAIN_C)
+    start = code.index("static int draw_tint_pairing_violations(")
+    body = _brace_block(code, code.index("{", start))
+    assert re.search(r"for\s*\(\s*int i = 0;\s*i < g_sky_star_count;\s*i\+\+\s*\)", body), (
+        "the pairing check does not walk the same [0, g_sky_star_count) range the draw "
+        "stage draws from, so the records the frame reads are not the records checked"
+    )
+    assert re.search(
+        r"starfield_luma\s*\(\s*g_star_draw\[i\]\.rgb\[0\]\s*,\s*g_star_draw\[i\]\.rgb\[1\]\s*,"
+        r"\s*g_star_draw\[i\]\.rgb\[2\]\s*\)",
+        body,
+    ), (
+        "the pairing check does not take the luma of this record's own three channels "
+        "through the render layer's starfield_luma"
+    )
+    assert re.search(
+        r"luma\s*-\s*\(float\)g_star_draw\[i\]\.grey\s*>\s*STARFIELD_LUMA_ORDER_TOLERANCE",
+        body,
+    ), (
+        "the pairing check does not hold that luma against this record's own grey with the "
+        "render layer's own rounding band, so the band it enforces is one rom/main.c made up"
+    )
+    for weight in ("0.299", "0.587", "0.114"):
+        assert weight not in _strip_c_comments(_MAIN_C), (
+            f"rom/main.c restates the Rec. 601 weight {weight} instead of asking the render "
+            "layer for the luma it tinted with, which is how a check drifts from what it checks"
+        )
+
+    precompute = _function_body("draw_precompute")
+    assert precompute.index("draw_luma_order") < precompute.index("draw_tint_pairing_violations"), (
+        "the pairing check runs before the luma order pass wrote the repaired channels back, "
+        "so it checks the tint the clamping left instead of the table the frame draws"
+    )
+    log = re.search(
+        r"debugf\s*\(\s*\"%s: records=%d pairing_violations=%d\\n\"\s*,\s*STAGE_LOG_TINT\s*,"
+        r"\s*g_sky_star_count\s*,\s*draw_tint_pairing_violations\(\)\s*\)\s*;",
+        precompute,
+    )
+    assert log is not None, (
+        "draw_precompute does not log the records it tinted and the unpaired records it "
+        "found, so the check runs and reports nothing"
+    )
+
+    for stage in ("draw_stars", "view_cache_refresh"):
+        assert "draw_tint_pairing_violations" not in _function_body(stage), (
+            f"{stage} runs the pairing check, so the startup check became a per-frame walk "
+            "over the whole table"
+        )
+    assert "draw_tint_pairing_violations" not in _frame_loop(), (
+        "the frame loop runs the pairing check, i.e. the table is rechecked every frame"
+    )
+
+    stars = _draw_stars_body()
+    assert re.search(r"for\s*\(\s*int i = 0;\s*i < g_sky_star_count;\s*i\+\+\s*\)", stars), (
+        "draw_stars does not stop at the kept records, so it fills a star from the rgb of a "
+        "table slot draw_precompute never tinted"
+    )
+
+
+def _disc_strip_table() -> list[tuple[int, int, list[int]]]:
+    """g_star_disc_geometry as rom/main.c writes it: one ``(diameter, row_count, widths)``
+    per supported disc diameter, read out of the initialiser rather than restated here."""
+    match = re.search(
+        r"struct star_disc_geometry g_star_disc_geometry\[\s*STARS_DISC_DIAMETERS\s*\]"
+        r"\s*=\s*\{(.*?)\n\};",
+        _MAIN_C,
+        re.S,
+    )
+    assert match is not None, (
+        "rom/main.c declares no g_star_disc_geometry[STARS_DISC_DIAMETERS] strip table"
+    )
+
+    entries = re.findall(
+        r"\{\s*([0-9]+)\s*,\s*([0-9]+)\s*,\s*\{([^}]*)\}\s*\}",
+        match.group(1),
+    )
+    assert entries, f"rom/main.c's disc strip table holds no entry: {match.group(1)!r}"
+
+    return [
+        (int(diameter), int(row_count), [int(w) for w in widths.split(",") if w.strip()])
+        for diameter, row_count, widths in entries
+    ]
+
+
+def _circle_chord_rows(diameter: int) -> list[int]:
+    """The widths a disc of this diameter has when every row is the chord of the circle of
+    that diameter measured at the row's centre -- the scanline raster a circle is, generated
+    here rather than remembered, which is what the table's numbers are written from."""
+    radius = diameter / 2.0
+    return [
+        sum(1 for column in range(diameter)
+            if (column + 0.5 - radius) ** 2 + (row + 0.5 - radius) ** 2 <= radius ** 2)
+        for row in range(diameter)
+    ]
+
+
+def _disc_diameter_of(size: float, diameter_min: int, diameter_max: int) -> int:
+    """The diameter disc_geometry_for_size gives a star of this point size: the size
+    rounded up to whole pixels, clamped into the diameters the table has entries for."""
+    diameter = int(size)
+    if float(diameter) < size:
+        diameter += 1
+    return max(min(diameter, diameter_max), diameter_min)
+
+
+@pytest.mark.skipif(not RDPQ_RECT_HEADER.is_file(), reason=f"{RDPQ_RECT_HEADER} is not installed")
+def test_the_disc_strip_table_is_a_round_dot_no_row_of_which_the_rdp_drops() -> None:
+    """docs/specs/N64P-10-prd.yaml US-2's geometry, pinned at source level before draw_stars
+    queues a single strip of it: a per-size table of stacked strips, one per row, whose
+    widths peak at the centre row so the stack reads as a disc, whose every strip is a whole
+    pixel wide and tall so the rdpq_rect.h subpixel rule drops none of it, and whose rows add
+    up to the disc's height so the disc's width and height meet the star's size.
+
+    The numbers are checked against the circle they are written from (the chord raster
+    _circle_chord_rows generates from the circle equation) and against the drop rule read out
+    of rdpq_rect.h, not against a second copy of either: a strip typed 0 wide, a table that
+    steps wider towards the edge than the middle, a stack one row short of its diameter, and a
+    disc entry for a size that is still a single rectangle all fail here."""
+    header = RDPQ_RECT_HEADER.read_text(encoding="utf-8")
+    scale = re.search(r"__rdpq_fill_rectangle_fx\(\(x0\)\*([0-9]+),\s*\(y0\)\*([0-9]+)", header)
+    assert scale is not None and scale.group(1) == scale.group(2), (
+        f"{RDPQ_RECT_HEADER} no longer feeds rdpq_fill_rectangle's coordinates to the RDP "
+        "times four, so the subpixel arithmetic below is unverified"
+    )
+    subpixels = int(scale.group(1))
+    drop = re.search(r"if\s*\(__UNLIKELY\(\s*x0\+([0-9]+)\s*>=\s*x1", header)
+    assert drop is not None, (
+        f"{RDPQ_RECT_HEADER} no longer drops a rectangle under {subpixels} subpixels wide or "
+        "tall, so this test's rule that no strip is that thin is unverified"
+    )
+    thin = int(drop.group(1))
+
+    min_size = _define_number(_MAIN_C, "STARS_DISC_MIN_SIZE", ROM_MAIN)
+    diameter_min = _define_number(_MAIN_C, "STARS_DISC_DIAMETER_MIN", ROM_MAIN)
+    diameter_max = _define_number(_MAIN_C, "STARS_DISC_DIAMETER_MAX", ROM_MAIN)
+    row_height = _define_number(_MAIN_C, "STARS_DISC_ROW_HEIGHT", ROM_MAIN)
+    max_rows = _define_number(_MAIN_C, "STARS_DISC_MAX_ROWS", ROM_MAIN)
+    assert min_size == 2.0, (
+        f"rom/main.c turns a star of {min_size} px into a disc; the spec keeps the "
+        "single-rectangle path for the stars of about 2 px and under"
+    )
+    assert row_height == 1.0, (
+        f"rom/main.c stacks its disc strips {row_height} px tall, so the 1 px minimum the "
+        "RDP's drop rule needs is no longer what a row of the table is"
+    )
+    assert max_rows >= diameter_max, (
+        f"rom/main.c's row_width slots hold {max_rows} widths while the table's largest "
+        f"diameter needs {diameter_max} rows, so the widest entry cannot state its rows"
+    )
+
+    table = _disc_strip_table()
+    assert len(table) == int(diameter_max - diameter_min + 1), (
+        f"the strip table has {len(table)} entries for the {int(diameter_max - diameter_min + 1)} "
+        f"diameters between STARS_DISC_DIAMETER_MIN {diameter_min:g} and "
+        f"STARS_DISC_DIAMETER_MAX {diameter_max:g}"
+    )
+    assert [entry[0] for entry in table] == list(
+        range(int(diameter_min), int(diameter_max) + 1)
+    ), f"the strip table is not one entry per supported diameter, in order: {table}"
+    assert diameter_min >= min_size + 1.0, (
+        f"the table reaches diameter {diameter_min:g}, i.e. a size at or under the "
+        f"{min_size} px that keeps the single-rectangle path has a disc entry too"
+    )
+
+    starfield = STARFIELD_C.read_text(encoding="utf-8")
+    size_max = _define_number(starfield, "STARFIELD_SIZE_MAX", STARFIELD_C)
+    assert size_max <= diameter_max, (
+        f"src/render/starfield.c sizes a star up to {size_max} px while the table tops out at "
+        f"diameter {diameter_max:g}, so the largest star's disc is a clamp rather than a disc"
+    )
+
+    for diameter, row_count, widths in table:
+        assert len(widths) == max_rows, (
+            f"the {int(diameter)} px disc entry lists {len(widths)} widths for the "
+            f"{int(max_rows)} row_width slots the struct has"
+        )
+        assert row_count == diameter * row_height, (
+            f"the {int(diameter)} px disc stacks {row_count} rows of {row_height:g} px, which "
+            "is not the height its diameter states, so the disc's height does not meet the "
+            "star's size"
+        )
+
+        used = widths[:int(row_count)]
+        assert all(width >= 1 for width in used), (
+            f"the {int(diameter)} px disc has a row of {used} widths: a 0 px strip is the "
+            "rectangle rdpq_rect.h drops, so the star loses that row"
+        )
+        assert all(width <= diameter for width in used), (
+            f"the {int(diameter)} px disc has a row wider than its own diameter: {used}"
+        )
+        assert all(width == 0 for width in widths[int(row_count):]), (
+            f"the {int(diameter)} px disc lists widths past its {int(row_count)} rows, so "
+            "which rows are geometry and which are padding is not decidable"
+        )
+        centre = int(row_count) // 2
+        assert used[centre] == max(used), (
+            f"the {int(diameter)} px disc is widest at row {used.index(max(used))} of "
+            f"{len(used)}, not at its centre row {centre}: {used}"
+        )
+        assert used == used[::-1], (
+            f"the {int(diameter)} px disc is not symmetric about its middle: {used}"
+        )
+        assert all(used[row] <= used[row + 1] for row in range(centre)), (
+            f"the {int(diameter)} px disc narrows before its centre row: {used}"
+        )
+        assert all(used[row] >= used[row + 1] for row in range(centre, len(used) - 1)), (
+            f"the {int(diameter)} px disc widens after its centre row: {used}"
+        )
+        assert used[0] < used[centre] and used[-1] < used[centre], (
+            f"the {int(diameter)} px disc's widest row of {used[centre]} px is one of its end "
+            f"rows, i.e. the plateau {used} is the stepped square and not a round dot"
+        )
+
+        chords = _circle_chord_rows(int(diameter))
+        if diameter > diameter_min:
+            assert used == chords, (
+                f"the {int(diameter)} px disc lists {used} where the chord raster of a circle "
+                f"of that diameter is {chords}"
+            )
+        else:
+            assert used[0] < chords[0] and used[0] > 1, (
+                f"the smallest disc entry is {used}: it is neither the chord raster {chords} "
+                "nor the chamfer of it that makes a 3 px dot read round rather than square"
+            )
+            assert used[1:-1] == chords[1:-1], (
+                f"the smallest disc entry chamfers rows other than its two end rows: {used}"
+            )
+
+        for width in used:
+            assert not (width * subpixels <= thin), (
+                f"a {width} px wide strip is {width * subpixels} subpixels, which "
+                f"rdpq_rect.h drops at x0+{thin} >= x1"
+            )
+        assert not (row_height * subpixels <= thin), (
+            f"a {row_height:g} px tall row is {row_height * subpixels} subpixels, which "
+            f"rdpq_rect.h drops at y0+{thin} >= y1"
+        )
+
+
+def test_the_disc_lookup_holds_every_bigger_star_and_only_bigger_stars_to_a_table_entry() -> None:
+    """disc_geometry_for_size is the one place a star's size becomes a disc, so its two
+    jobs are pinned here: a star over STARS_DISC_MIN_SIZE always gets an entry, at the
+    diameter its size rounds up to (the disc's width and height then meet the size the
+    magnitude layer gave it), and a star at or under it gets none, because that star is
+    still the single rectangle draw_stars has always drawn it as.  The clamps are what keep
+    the index inside g_star_disc_geometry for any size the render layer can report, which is
+    why they are checked rather than trusted.
+
+    The behaviour is replayed in Python over the whole size band starfield.c states, with the
+    table's own entry list as the only geometry it is allowed to name."""
+    code = _strip_c_comments(_MAIN_C)
+    start = code.index("disc_geometry_for_size(float size)")
+    body = _brace_block(code, code.index("{", start))
+
+    assert re.search(r"if\s*\(\s*size\s*<=\s*STARS_DISC_MIN_SIZE\s*\)\s*\{\s*return NULL;", body), (
+        "disc_geometry_for_size does not hand a star at or under STARS_DISC_MIN_SIZE no disc, "
+        "so a 1 px star stops being a single pixel"
+    )
+    assert re.search(r"diameter\s*=\s*\(int\)size;", body) and re.search(
+        r"if\s*\(\s*\(float\)diameter\s*<\s*size\s*\)\s*\{\s*diameter\+\+;", body
+    ), (
+        "disc_geometry_for_size does not round the point size up to whole pixels, so the disc "
+        "it names is smaller than the size starfield_magnitude_scale gave the star"
+    )
+    for name in ("STARS_DISC_DIAMETER_MIN", "STARS_DISC_DIAMETER_MAX"):
+        assert re.search(rf"if\s*\(\s*diameter\s*[<>]\s*{name}\s*\)\s*\{{\s*diameter\s*=", body), (
+            f"disc_geometry_for_size does not clamp its diameter against {name}, so a size "
+            "past the table indexes outside it"
+        )
+    assert re.search(
+        r"g_star_disc_geometry\[\s*diameter\s*-\s*STARS_DISC_DIAMETER_MIN\s*\]", body
+    ), (
+        "disc_geometry_for_size does not index the table from the clamped diameter, so the "
+        "clamp above is not the clamp the lookup uses"
+    )
+
+    min_size = _define_number(_MAIN_C, "STARS_DISC_MIN_SIZE", ROM_MAIN)
+    diameter_min = int(_define_number(_MAIN_C, "STARS_DISC_DIAMETER_MIN", ROM_MAIN))
+    diameter_max = int(_define_number(_MAIN_C, "STARS_DISC_DIAMETER_MAX", ROM_MAIN))
+    table = {entry[0]: entry for entry in _disc_strip_table()}
+    starfield = STARFIELD_C.read_text(encoding="utf-8")
+    size_min = _define_number(starfield, "STARFIELD_SIZE_MIN", STARFIELD_C)
+    size_max = _define_number(starfield, "STARFIELD_SIZE_MAX", STARFIELD_C)
+
+    def lookup(size: float) -> tuple[int, int, list[int]] | None:
+        if size <= min_size:
+            return None
+        diameter = int(size)
+        if float(diameter) < size:
+            diameter += 1
+        return table[max(min(diameter, diameter_max), diameter_min)]
+
+    steps = int((size_max - size_min) * 100) + 1
+    for step in range(steps + 1):
+        size = size_min + (size_max - size_min) * step / steps
+        disc = lookup(size)
+
+        if size <= min_size:
+            assert disc is None, f"a star of {size} px gets the disc entry {disc}"
+            continue
+
+        assert disc is not None, f"a star of {size} px gets no disc at all"
+        assert disc[0] >= size, (
+            f"a star of {size} px gets the {disc[0]} px disc, which is smaller than its size"
+        )
+        assert disc[0] == max(min(int(size) + (float(int(size)) < size), diameter_max),
+                              diameter_min), (
+            f"a star of {size} px gets the {disc[0]} px disc, not the diameter its size "
+            "rounds up to"
+        )
+        assert disc[1] == disc[0] and len(disc[2][:disc[1]]) == disc[1], (
+            f"the disc a {size} px star gets does not have one row per pixel of its height"
+        )
+
+
+def test_the_disc_geometry_report_is_startup_work_that_names_what_it_counted() -> None:
+    """The strip table is data, and the lookup over it is code, so the pair is only known
+    good against the sizes the night actually produced: draw_disc_geometry_check walks the
+    finished draw table once, counts the stars that get a disc, the diameters that is, and the
+    rules the table or the lookup broke, and prints all three on a stage line of its own.
+
+    What this pins is that the check exists, runs after the sizes were written, reports what
+    it counted, and stays out of the frame: a per-frame walk over 8355 records is exactly the
+    cost the draw table was built to remove, and a check that prints nothing is a check nobody
+    can read."""
+    precompute = _function_body("draw_precompute")
+
+    assert "draw_disc_geometry_check" in precompute, (
+        "draw_precompute never looks at the disc geometry, so nothing says whether the night's "
+        "sizes all found a table entry"
+    )
+    fill = re.search(r"g_star_draw\[i\]\.size\s*=\s*\w+\s*;", precompute)
+    assert fill is not None, (
+        "draw_precompute no longer writes the point size of each kept record into the draw "
+        "table, so the disc geometry has no size to look up"
+    )
+    assert fill.start() < precompute.index("draw_disc_geometry_check"), (
+        "the disc geometry check runs before the sizes it looks up were written to the draw "
+        "table, so it counts an empty table"
+    )
+
+    log = re.search(
+        r"debugf\s*\(\s*\"%s: disc_stars=%d disc_diameters=%d disc_violations=%d\\n\"\s*,\s*"
+        r"STAGE_LOG_DISC\s*,\s*disc_stars\s*,\s*disc_diameters\s*,\s*disc_violations\s*\)\s*;",
+        precompute,
+    )
+    assert log is not None, (
+        "draw_precompute does not log how many stars are discs, how many diameters that is and "
+        "how many geometry rules broke, so the check runs and reports nothing"
+    )
+    assert re.search(r'#define\s+STAGE_LOG_DISC\s+"stage: disc geometry"', _MAIN_C), (
+        "rom/main.c defines no stage name for the disc geometry line, so the report cannot be "
+        "grepped for the way the other stage lines can"
+    )
+
+    check = _function_body("draw_disc_geometry_check")
+    assert re.search(
+        r"if\s*\(\s*g_star_draw\[i\]\.size\s*>\s*STARS_DISC_MIN_SIZE\s*\)\s*\{\s*\(\*violations\)\+\+;",
+        check,
+    ), (
+        "draw_disc_geometry_check skips a star the lookup handed no disc instead of counting "
+        "it, so the clamps disc_geometry_for_size relies on are never checked against a night "
+        "whose sizes are outside the table"
+    )
+    assert re.search(
+        r"disc->row_width\[0\]\s*>=\s*disc->row_width\[centre\]",
+        check,
+    ), (
+        "draw_disc_geometry_check does not reject a disc whose widest strip is also one of its "
+        "end rows, so a plateau -- the stepped square the table replaces -- passes as a disc"
+    )
+
+    for stage in ("draw_stars", "view_cache_refresh"):
+        assert "draw_disc_geometry_check" not in _function_body(stage), (
+            f"{stage} runs the disc geometry check, so a startup look over the whole table "
+            "became per-frame work again"
+        )
+    assert "draw_disc_geometry_check" not in _frame_loop(), (
+        "the frame loop runs the disc geometry check every frame, i.e. the table is rewalked "
+        "on a frame that drew nothing new"
+    )
+
+
+# ---------------------------------------------------------------------------
+# draw_stars itself, now that the strip table is the geometry it draws from: the tint
+# comes from the draw table's rgb triple and is set once per star, and the shape a star
+# gets is the one its size looks up -- one rectangle at or under STARS_DISC_MIN_SIZE,
+# the clamped row stack of a disc entry above it.
+# ---------------------------------------------------------------------------
+
+def test_draw_stars_tints_each_star_from_its_own_rgb_once_before_its_primitives() -> None:
+    """The packed B-V tint reaches the screen through the fill colour of the star it was
+    computed for: one rdpq_set_fill_color call, fed the three channels of
+    g_star_draw[i].rgb, taken after the visibility skip and before any rectangle of that
+    star is queued, so a blue star's neighbour is still red.
+
+    The grey the dot used to be filled with is gone from the draw stage: it stays what
+    draw_precompute tinted from, and a fill that rebuilt it per frame would draw the
+    untinted field the ticket exists to replace."""
+    body = _draw_stars_body()
+
+    colour = re.search(
+        r"rdpq_set_fill_color\s*\(\s*RGBA32\s*\(\s*"
+        r"g_star_draw\[i\]\.rgb\[0\]\s*,\s*g_star_draw\[i\]\.rgb\[1\]\s*,\s*"
+        r"g_star_draw\[i\]\.rgb\[2\]\s*,\s*255\s*\)\s*\)\s*;",
+        body,
+    )
+    assert colour is not None, (
+        "rom/main.c does not fill a star with RGBA32 of the rgb triple draw_precompute "
+        "tinted for it, so the packed B-V index never reaches the screen"
+    )
+    assert len(re.findall(r"rdpq_set_fill_color\s*\(", body)) == 1, (
+        "rom/main.c sets the star fill colour more than once, so a star is drawn with the "
+        "tint of another one"
+    )
+    assert colour.start() > body.index("continue;"), (
+        "the fill colour is set before the visibility skip, i.e. outside the per-star loop "
+        "the one-call-per-star rule is about"
+    )
+    assert colour.start() < body.index("rdpq_fill_rectangle"), (
+        "rom/main.c sets a star's fill colour after queueing its primitives, so every star "
+        "draws in the tint of the previous one"
+    )
+    assert re.search(r"RGBA32\s*\(\s*grey", body) is None, (
+        "rom/main.c still fills a star with the grey of g_star_draw instead of the tinted "
+        "channels of the same record"
+    )
+    assert ".grey" not in body, (
+        "draw_stars reads the grey field of the draw table, which the tint replaced as the "
+        "fill colour"
+    )
+
+
+def _rdpq_subpixel_drop_rule() -> tuple[int, int]:
+    """``(subpixels per pixel, the subpixel extent rdpq_rect.h drops at)``, read out of
+    the header rather than restated: the coordinates rdpq_fill_rectangle hands the RDP and
+    the x0 + thin >= x1 test that silently discards a thinner rectangle.  The exact shape
+    of both is asserted here so the two gates that replay star geometry share one reading
+    of the rule they hold those primitives to."""
+    header = RDPQ_RECT_HEADER.read_text(encoding="utf-8")
+    assert re.search(
+        r"__rdpq_fill_rectangle_fx\(\(x0\)\*4,\s*\(y0\)\*4,\s*\(x1\)\*4,\s*\(y1\)\*4\)",
+        header,
+    ), (
+        f"{RDPQ_RECT_HEADER} no longer feeds rdpq_fill_rectangle's coordinates to the "
+        "FILL_RECTANGLE command times four, so the subpixel arithmetic below is unverified"
+    )
+    scale = re.search(r"__rdpq_fill_rectangle_fx\(\(x0\)\*([0-9]+),\s*\(y0\)\*([0-9]+)", header)
+    assert scale is not None and scale.group(1) == scale.group(2), (
+        f"{RDPQ_RECT_HEADER} no longer feeds rdpq_fill_rectangle's coordinates to the RDP "
+        "times four, so the subpixel arithmetic below is unverified"
+    )
+    subpixels = int(scale.group(1))
+    assert re.search(
+        r"if\s*\(__UNLIKELY\(\s*x0\+3\s*>=\s*x1\s*\|\|\s*y0\+3\s*>=\s*y1\s*\)\)\s*return;",
+        header,
+    ), (
+        f"{RDPQ_RECT_HEADER} no longer drops a rectangle under {subpixels} subpixels wide "
+        "or tall, so the rule these gates hold the star primitives to is unverified"
+    )
+    drop = re.search(r"if\s*\(__UNLIKELY\(\s*x0\+([0-9]+)\s*>=\s*x1", header)
+    assert drop is not None, (
+        f"{RDPQ_RECT_HEADER} no longer drops a rectangle under {subpixels} subpixels wide "
+        "or tall, so the rule these gates hold the star primitives to is unverified"
+    )
+    return subpixels, int(drop.group(1))
+
+
+def test_draw_stars_stacks_a_bigger_star_into_clamped_disc_strips() -> None:
+    """docs/specs/N64P-10-prd.yaml US-2's drawing step, pinned against the table the
+    previous bead built: draw_stars asks disc_geometry_for_size and nothing else about its
+    shape -- a star at or under STARS_DISC_MIN_SIZE is still the one clamped rectangle, a
+    bigger star queues one strip per row of its disc entry, centred on the cached x and
+    stacked from the top of a diameter-tall box centred on the cached y -- so its bounding
+    box is the diameter wide and tall and it is not the single axis-aligned square the
+    ticket replaces.
+
+    The clamp itself -- the far edge capped at STARS_SCREEN_WIDTH/HEIGHT, the near edge
+    floored at 0, the box moved inside the surface rather than cut, and the guarantee that
+    no primitive of either path is under the pixel rdpq_rect.h drops -- is pinned in
+    test_no_star_primitive_is_thinner_than_the_pixel_the_rdp_would_drop over the same
+    positions and sizes.  What is pinned here is the shape that replay is built from: the
+    diameter box is centred on the cached position, every strip is inset by half what the
+    row lacks of the diameter, and the rows stack one STARS_DISC_ROW_HEIGHT after another
+    from the top of that box, so the disc straddles the star's own position and is not the
+    single axis-aligned square the ticket replaces."""
+    body = _draw_stars_body()
+
+    branch = re.search(r"disc\s*=\s*disc_geometry_for_size\s*\(\s*size\s*\)\s*;", body)
+    assert branch is not None, (
+        "draw_stars does not ask disc_geometry_for_size which shape the star's size gets, "
+        "so the strip table is data nothing draws from"
+    )
+    single = _draw_stars_single_branch()
+    assert re.search(r"rdpq_fill_rectangle\s*\(\s*x0,\s*y0,\s*x1,\s*y1\s*\)\s*;\s*continue;",
+                     single), (
+        "the single-rectangle path does not queue its one fill and skip the disc path"
+    )
+
+    for pattern, missing in (
+        (r"disc_x\s*=\s*screen\.x\s*-\s*\(float\)disc->diameter\s*\*\s*0\.5f;",
+         "the disc's left edge is not half a diameter left of the cached x"),
+        (r"disc_y\s*=\s*screen\.y\s*-\s*\(float\)disc->diameter\s*\*\s*0\.5f;",
+         "the disc's top edge is not half a diameter above the cached y"),
+        (r"for\s*\(\s*int row = 0;\s*row < disc->row_count;\s*row\+\+\s*\)",
+         "draw_stars does not queue one strip per row of the disc entry"),
+        (r"inset\s*=\s*\(\(float\)disc->diameter\s*-\s*\(float\)disc->row_width\[row\]\)"
+         r"\s*\*\s*0\.5f;",
+         "a strip is not inset by half the difference between its width and the diameter, "
+         "i.e. it is not centred on the star's position"),
+        (r"x0\s*=\s*disc_x\s*\+\s*inset;", "a strip does not start at the clamped box edge"),
+        (r"x1\s*=\s*x0\s*\+\s*\(float\)disc->row_width\[row\];",
+         "a strip's width is not its table row width"),
+        (r"y0\s*=\s*disc_y\s*\+\s*\(float\)row\s*\*\s*\(float\)STARS_DISC_ROW_HEIGHT;",
+         "a strip's row is not STARS_DISC_ROW_HEIGHT steps below the top of the box"),
+        (r"y1\s*=\s*y0\s*\+\s*\(float\)STARS_DISC_ROW_HEIGHT;",
+         "a strip is not STARS_DISC_ROW_HEIGHT tall"),
+    ):
+        assert re.search(pattern, body), f"rom/main.c's draw_stars: {missing}"
+
+    for call in ("sinf", "cosf", "sqrtf", "atan2f", "sky_sqrtf", "starfield_magnitude_scale"):
+        assert re.search(rf"\b{call}\s*\(", body) is None, (
+            f"draw_stars calls {call}, so the disc path brought per-frame maths back into "
+            "the frame loop"
+        )
+
+    geometry = _star_geometry()
+
+    # Every position a visible star can be reported at, sampled across the surface and
+    # walked along all four edges, against the whole size band starfield.c states.  The
+    # whole-pixel and inside-the-surface half of that replay is pinned in
+    # test_no_star_primitive_is_thinner_than_the_pixel_the_rdp_would_drop; what these
+    # samples hold here is where a disc sits relative to the star's own position, which is
+    # the half the strip statements above are written for.
+    discs = 0
+    for x, y in _star_surface_samples(geometry):
+        for size in _star_size_band(geometry):
+            if size <= geometry.disc_min:
+                continue
+
+            rects = _star_primitives(geometry, x, y, size)
+            diameter, row_count, widths = _star_disc(geometry, size)
+            discs += 1
+            assert len(rects) == row_count, (
+                f"a star of {size} px queued {len(rects)} strips for the {row_count}-row disc "
+                f"of diameter {diameter}"
+            )
+            assert len(set(widths[:row_count])) > 1, (
+                f"the disc a {size} px star gets stacks the equal widths {widths[:row_count]}, "
+                "i.e. the axis-aligned square the ticket replaces"
+            )
+            assert rects[0][1] <= y + 1e-4 and rects[-1][3] >= y - 1e-4, (
+                f"the {row_count}-row disc a star at y={y} gets spans {rects[0][1]}.."
+                f"{rects[-1][3]}, which does not straddle the star's own position"
+            )
+            assert rects[-1][3] - rects[0][1] == row_count * geometry.row_height, (
+                f"the disc a {size} px star gets is {rects[-1][3] - rects[0][1]} px tall "
+                f"rather than the {row_count * geometry.row_height} px its rows stack to"
+            )
+            assert max(rect[2] - rect[0] for rect in rects) >= size, (
+                f"the widest strip of the disc a {size} px star gets is "
+                f"{max(rect[2] - rect[0] for rect in rects)} px, under the size "
+                "starfield_magnitude_scale gave the star"
+            )
+
+            left = x - diameter / 2.0
+            top = y - diameter / 2.0
+            if left >= 0.0 and left + diameter <= geometry.screen_width:
+                for rect in rects:
+                    assert abs((rect[0] + rect[2]) / 2.0 - x) < 1e-4, (
+                        f"the strip {rect} of a star at x={x} is not centred on the cached x"
+                    )
+            if top >= 0.0 and top + diameter <= geometry.screen_height:
+                assert abs(rects[0][1] - top) < 1e-4, (
+                    f"the disc a star at y={y} starts at {rects[0][1]} rather than the top of "
+                    f"its diameter box, {top}"
+                )
+                assert abs(rects[-1][3] - (top + diameter)) < 1e-4, (
+                    f"the disc a star at y={y} ends at {rects[-1][3]} rather than the bottom "
+                    f"of its diameter box, {top + diameter}"
+                )
+            if left < 0.0:
+                assert min(rect[0] for rect in rects) == 0.0, (
+                    f"the {diameter} px disc of a star at x={x} hangs left of the surface and "
+                    "its near edge is not floored at 0"
+                )
+            if left + diameter > geometry.screen_width:
+                assert max(rect[2] for rect in rects) == geometry.screen_width, (
+                    f"the {diameter} px disc of a star at x={x} passes the last column and "
+                    "its far edge is not capped at STARS_SCREEN_WIDTH"
+                )
+            if top < 0.0:
+                assert min(rect[1] for rect in rects) == 0.0, (
+                    f"the {diameter} px disc of a star at y={y} hangs above the surface and "
+                    "its near edge is not floored at 0"
+                )
+            if top + diameter > geometry.screen_height:
+                assert max(rect[3] for rect in rects) == geometry.screen_height, (
+                    f"the {diameter} px disc of a star at y={y} passes the last row and its "
+                    "far edge is not capped at STARS_SCREEN_HEIGHT"
+                )
+
+    assert discs > 0, (
+        "no size the render layer can report reaches a disc entry, so the disc path above "
+        "replayed over an empty set"
+    )
+
