@@ -523,16 +523,198 @@ What it draws: the one fixed instant `2026-11-29T03:00:00Z` over `SKY_OBSERVER_B
 precessed and put on Beacon's horizon per catalog record, then shown through the fixed
 90 x 67.5 degree gnomonic view of `src/render/starfield.h` on the 320x240 screen,
 panned by the port 1 analog stick (`starfield_apply_view`, altitude clamped to
-`[0, 90]`). Each visible star is a filled rectangle whose size comes from
-`starfield_magnitude_scale` (1..3 px over the packed vmag range); the frame time is
-printed in the top-left corner. B-V is in every record and is not consulted by any of
-that in part 1.
+`[0, 90]`). Each visible star is a tinted dot: `starfield_magnitude_scale` gives it a size
+(1..3 px over the packed vmag range), its B-V gives it an RGB through
+`starfield_bv_to_rgb`, and `draw_stars` queues one clamped `rdpq_fill_rectangle` at or under
+2 px or a stack of row strips above that. `## Star colour and star shapes (N64P-10)`
+documents the mapping, its sources, the saturation boost and the per-size shapes;
+`### Measured ticks and hue counts (N64P-10)` records what `make smoke` measures on it. The
+frame time is printed in the top-left corner.
 
 If the catalog is not in the image, or its header is not what the format says, the ROM
 does not draw a broken sky: `catalog_load` in `rom/main.c` checks the magic, the version,
 the record size against its own `struct star_entry`, the count against the file length and
 the `STARS_MAX_RECORDS` capacity, and stops with an on-screen message naming which of
 those failed.
+
+## Star colour and star shapes (N64P-10)
+
+`draw_precompute` in `rom/main.c` puts each record's magnitude grey through
+`starfield_bv_to_rgb` (`src/render/starfield.c`) once at boot, and `draw_stars` sets one
+`rdpq_set_fill_color` per star from that record's RGB triple, so the B-V packed in the fourth
+field of every `stars.bin` record is what the dot is drawn in. Startup reports both passes on
+their own stage lines in `build/ares_stdout.log`: `stage: draw table tinted: records=4161
+pairing_violations=0` (the luma-order guard over the finished table) and `stage: disc
+geometry: disc_stars=99 disc_diameters=1 disc_violations=0` (the disc shapes below, walked
+over the finished draw table).
+
+### The B-V to RGB mapping and its sources
+
+Two published fits of the Planckian locus, applied in order and written as float32 literals
+in `src/render/starfield.c` rather than derived per call. They are fits, not a
+colour-managed transform: their accuracy is that of a blackbody approximation of a stellar
+photosphere — enough to put Betelgeuse on the red side and Rigel on the blue side, not to
+reproduce a spectrum.
+
+1. **Ballesteros 2012** (Astronomical Outreach note 1, "Color of a blackbody and temperature")
+   turns the B-V colour index into the effective temperature, in kelvins, of the blackbody
+   that matches that colour: `STARFIELD_BV_TEMP_SCALE` (4600.0f) times the sum of two
+   reciprocal linear terms, `1 / (STARFIELD_BV_TEMP_FACTOR (0.92f) * bv +
+   STARFIELD_BV_TEMP_OFFSET_NEAR (1.7f))` and `1 / (0.92f * bv +
+   STARFIELD_BV_TEMP_OFFSET_FAR (0.62f))`.
+2. **Tanner Helland 2012** ("Color Temperature RGB conversion") turns that temperature into an
+   8-bit red, green and blue. The fit is piecewise on units of 100 K
+   (`STARFIELD_BV_TEMP_UNITS` 100.0f): a warm branch above `STARFIELD_HELLAND_SPLIT` (66.0f,
+   i.e. 6600 K), a cool branch below it, and `STARFIELD_HELLAND_BLUE_ZERO` (19.0f, i.e.
+   1900 K) as the point under which the fit gives no blue at all. Its coefficients are quoted
+   as the reference implementation states them (`STARFIELD_HELLAND_RED_WARM`,
+   `STARFIELD_HELLAND_GREEN_COOL`, `STARFIELD_HELLAND_BLUE_COOL` and the rest, in
+   `src/render/starfield.c`) and are held by the host harness, not re-derived here.
+
+The input is clamped to `STARFIELD_BV_MIN` (-0.4f) .. `STARFIELD_BV_MAX` (4.0f), which
+brackets the packed BSC5 span (-0.28 .. 3.86) and keeps the Ballesteros pole at `bv = -0.67`
+out of a division by zero; a B-V beyond an end takes that end's colour. A NaN B-V — the
+sentinel of the 238 of the 8,355 packed records whose B-V column BSC5 leaves blank — is read
+off its float32 bits before any of the maths and drawn untinted, at its own grey. About 6500 K
+(B-V of roughly 0.47, near the Sun's 0.65) comes out near-neutral, so a solar-coloured star
+stays the grey the magnitude layer sized it at.
+
+**Where this departs from the PRD.** docs/specs/N64P-10-prd.yaml EPIC-2 records two
+Decisions that the implemented mapping does not follow. It names a cubic B-V to RGB
+approximation as the base mapping, attributed to a 2015 source that publishes no such cubic:
+there are no published coefficients to quote, so implementing that Decision would mean this
+project fitting a polynomial itself and storing numbers no reference states. The implemented
+mapping is the Ballesteros 2012 temperature fit followed by the Helland 2012
+temperature-to-RGB fit instead, because those two publish their constants as plain float32
+literals that `src/render/starfield.c` quotes verbatim, and the pair reaches the temperature a
+star's colour is normally discussed in. The spec copy keeps the Decision's wording unchanged —
+docs/specs/README.md states that a recorded spec stays byte-identical to the approved PRD — so
+the departure is recorded here and in docs/reviews/N64P-10-final-review.md rather than by
+editing the spec. It also says to scale each channel's deviation from the **mean**;
+`src/render/starfield.h` documents the substitution of the Rec. 601 luma for the mean — the
+weights sum to 1, so the deviation set is luma-neutral and a star keeps the brightness its grey
+says at every boost, which a mean-neutral set does not guarantee. The PRD's own acceptance
+criteria (blue-white bluer than red, orange-red redder than blue, NaN to white, out-of-range to
+the nearest endpoint, the boost reaching its stated limits inside [0, 255]) are gated unchanged
+by `tests/test_render_starfield_c.py` and `tests/c/render_main.c` on chosen cases, and by
+`tests/test_n64p10_round_coloured_stars.py` and `tests/c/star_colour_main.c` on the packed
+catalog itself.
+
+### The saturation boost
+
+Each channel's deviation from the triple's luma is multiplied by `STARFIELD_CHROMA_BOOST`
+(1.5f) — the "gentle but noticeable" tint the PRD asks for, so the colour survives a dot a
+few pixels across on a CRT. The two limits are named constants the mapping asserts it sits
+inside: `STARFIELD_CHROMA_BOOST_MIN` (1.0f) is the fit's own colour with no boost at all,
+`STARFIELD_CHROMA_BOOST_MAX` (1.5f) the widest tint this layer draws. The deviations are
+taken from the Rec. 601 luma — `STARFIELD_REC601_LUMA_RED` 0.299f,
+`STARFIELD_REC601_LUMA_GREEN` 0.587f, `STARFIELD_REC601_LUMA_BLUE` 0.114f, the same weights
+`tools/check_screenshot.py` compares a screenshot on — and not from the mean of the triple:
+the weights sum to 1, so a star keeps the brightness its grey level says at every colour, its
+luma is never above its grey, and a star cannot be made brighter by being coloured. A boost
+is capped below the maximum for a star whose grey cannot pay for the full tint at the dark end
+of the grey ramp, and a channel pushed past 255 is clamped, which is what
+`starfield_luma_order_pass` repairs when the clamping would make a star dimmer than a fainter
+one — any fainter star in the draw table and not only its neighbour, since a run of dips each
+inside `STARFIELD_LUMA_ORDER_TOLERANCE` adds up into a pair that is outside it.
+
+**How the whole packed catalog is gated on these rules.** `tests/c/star_colour_main.c` mirrors
+the ROM's startup chain on the host — `catalog_load` of the packed `stars.bin`, the size, grey
+and tint of `draw_precompute`, the grey counting sort and `starfield_luma_order_pass` of
+`draw_luma_order`, and the disc split and screen clamp of `draw_stars` — over all 8,355 packed
+records rather than the 4,161 above Beacon's horizon, printing one row per record and the
+aggregates the gate reads. `tests/test_n64p10_round_coloured_stars.py` compiles and runs it,
+re-measures every row against the double-precision tint and order references of
+`tests/test_render_harness_c.py` and `tests/test_render_starfield_c.py`, replays the geometry off
+`g_star_disc_geometry` and the `rdpq_rect.h` drop rule, and stacks the whole draw table into a
+320x240 image that `tools/check_screenshot.py`'s own `classify_pixels` then counts: 8,355 rows,
+238 of them blank-B-V and untinted, 44 inverted pairs before the order pass and none after
+(worst dip 0.9240 luma units against the tolerance of 1.0), 46 records repaired, 223 records
+reaching a 3 px disc and 8,132 staying one rectangle, 8,801 queued primitives, and 770 blue-white
+plus 634 orange-red pixels over the checker's 100 and 200 minima. Run it with
+`python3 -m pytest -q tests/test_n64p10_round_coloured_stars.py`.
+
+### The disc primitive and its per-size strips
+
+A star at or under `STARS_DISC_MIN_SIZE` (2.0f px) is still the one clamped
+`rdpq_fill_rectangle` it has been since part 1. Above 2 px it is a small filled disc stacked
+out of `rdpq_fill_rectangle` strips — one inset strip per row of a table entry, each
+`STARS_DISC_ROW_HEIGHT` (1) px tall, centred on the cached x/y, with the whole diameter box
+clamped onto the 320x240 surface by moving the box in rather than dropping a strip. The table
+is `g_star_disc_geometry` in `rom/main.c`, on the diameters
+`STARS_DISC_DIAMETER_MIN` (3) .. `STARS_DISC_DIAMETER_MAX` (5):
+
+| disc diameter | rows (`row_count`) | strip widths, top row down (`row_width`) |
+| --- | --- | --- |
+| 3 px | 3 | 2, 3, 2 |
+| 4 px | 4 | 2, 4, 4, 2 |
+| 5 px | 5 | 3, 5, 5, 5, 3 |
+
+`STARS_DISC_DIAMETERS` (3) is the number of entries that table has, `STARS_DISC_MAX_ROWS` (5)
+the longest `row_width` list an entry can carry, and the unused tail of each shorter entry is
+zero-filled.
+
+`disc_geometry_for_size` rounds the cached size up to a whole pixel and clamps it onto that
+range, so the disc's width and height meet the size `starfield_magnitude_scale` gave the star
+(`STARFIELD_SIZE_MIN` 1.0f .. `STARFIELD_SIZE_MAX` 3.0f), and a star exactly at
+`STARS_DISC_MIN_SIZE` stays a 2 px square. Measured at this HEAD, 99 of the 4,161 records
+above Beacon's horizon reach a disc and only the 3 px row is reached — `disc_stars=99
+disc_diameters=1` on the stage line — because `STARFIELD_SIZE_MAX` is 3.0f; the 4 and 5 px
+entries are headroom the clamped lookup cannot walk off, not shapes the shipping catalog
+draws. `draw_disc_geometry_check` walks the finished table once at boot and reports
+`disc_violations=0` for a table whose rows add up to the diameter, peak at the centre row and
+never exceed it.
+
+### Measured ticks and hue counts (N64P-10)
+
+Copied out of two fresh `make smoke` runs at this HEAD (`build/ares_stdout.log`'s
+`stage: frame timing:` lines and the checker's own `PASS` line; ticks are raw COP0 `COUNT`
+distances, ms is those ticks through `TICKS_TO_MS` at 46,875 ticks/ms, medians are
+`median_low` of the run's lines):
+
+| frame kind | lines measured | total_ticks min .. max | median | 60 fps (781,250) | 30 fps (1,562,500) |
+| --- | --- | --- | --- | --- | --- |
+| opening view at rest (`make smoke`) | 16 | 602,903 .. 622,540 | 612,909 (13 ms) | under | under |
+| view moving, projection rebuilt (`make smoke SIMULATED_PAN_FRAMES=120`) | 5 | 1,744,491 .. 1,795,606 | 1,788,820 (38 ms) | **over** | **over** |
+| at rest again after the simulated pan (the same run) | 13 | 640,705 .. 661,947 | 650,117 (13 ms) | under | under |
+
+The moving/at-rest split of the second run is read off the `proj` window the same lines
+report: 1,118,727 .. 1,145,153 ticks on the five frames that rebuild the cache, 1,026 .. 1,044
+ticks on the thirteen whose view cache is idle. Every `delta_ms` readout of both runs is
+16.715, so the emulated display interval is not what these totals pay for — the tick total is
+the metric, as it has been since docs/specs/N64P-9-interview.yaml Q01.
+
+**Both at-rest totals stay inside the gates, and no geometry had to be cut to keep them
+there.** The opening view is 168,341 ticks (3.5 ms) under the 781,250-tick 60 fps budget at
+its median and 158,710 ticks under it at the run's worst line; at rest after the pan it is
+131,133 ticks under at the median and 119,303 under at the worst line. Against the
+lines-on opening-view median `### Frame time with the lines on and off (N64P-5)` measures at
+HEAD `1f1436b` (548,729), the tint and the discs cost +64,180 ticks (1.3 ms), and the whole
+of it lands in the draw-queue stage: `cpu` is 582,922 .. 584,201 at rest here against
+520,376 .. 523,243 there, for one `rdpq_set_fill_color` per visible star and 99 stars drawn as
+3 strips instead of 1 rectangle. The shape cap the PRD's constraint anticipates is already in
+the geometry: only 99 of the 4,161 drawn records reach a disc at all, and `STARFIELD_SIZE_MAX`
+keeps them at the 3 px row, so `STARS_DISC_DIAMETER_MAX` (5) and its 5-row entry are never
+reached. The moving frame is 1,007,570 ticks (21.5 ms) past 781,250 and 226,320 ticks (4.8 ms)
+past 1,562,500 — the overrun docs/specs/N64P-10-prd.yaml's constraints say this ticket reports
+rather than fixes, and the `LINES=0` moving frame of the N64P-5 tables (1,079,084) is the same
+`proj` rebuild without the line stage on top of it.
+
+The hue counts, from the same two runs' `PASS` line (a lit pixel outside the 320x240 frame's
+text box is blue-white when B > R + `BLUEWHITE_BLUE_OVER_RED_MARGIN` (48) and orange-red when
+R > B + `ORANGERED_RED_OVER_BLUE_MARGIN` (48), both in `tools/check_screenshot.py`):
+
+| run | lit pixels outside the text box | blue-white | orange-red |
+| --- | --- | --- | --- |
+| `make smoke` | 1,748 (362 lit inside the box, not counted) | 218 | 415 |
+| `make smoke SIMULATED_PAN_FRAMES=120` | 1,955 (287 inside the box) | 210 | 432 |
+
+Both counts clear their gate minima `MIN_BLUEWHITE_PIXELS` (100) and `MIN_ORANGERED_PIXELS`
+(200) with the half-the-measurement headroom those constants state, and both runs pass the
+checker's size, lit-count and sky rules unchanged (`non-black fraction` 0.0451 and 0.0553,
+`max luma` 241 and 202, `LIT_LUMINANCE_MIN` and `BLACK_LUMINANCE_MAX` unchanged by this
+ticket). The counts are the stars' tint, not the stick figures' colour: the constellation
+line colour is `B − R = 40`, under the 48 margin, so it carries neither count.
 
 ## stars.bin format
 
@@ -571,9 +753,12 @@ What the packer puts in those records:
   extragalactic entries `catalog.py` skips) are already gone before the magnitude cut,
   and the record count is counted from the data rather than written by hand.
 - **Blank B-V is a value, not a missing field:** it is written as the quiet NaN
-  `0x7FC00000`, which `unpack_catalog` reads back as `None` and the ROM never touches.
-- **B-V is packed and unused in part 1:** it is in the file so a later tinting step can
-  use it; no part of the current star field reads it.
+  `0x7FC00000`, which `unpack_catalog` reads back as `None`. The ROM reads it too:
+  `starfield_bv_to_rgb` detects the sentinel off its float32 bits before any arithmetic and
+  draws those records untinted — 238 of the 8,355 packed records.
+- **B-V was packed and unused in part 1:** it went into the file so a later tinting step
+  could use it, and N64P-10 is that step — the packed index is what `starfield_bv_to_rgb`
+  colours every drawn star with. See `## Star colour and star shapes (N64P-10)`.
 - **Every number is float32:** a catalog value that is not a finite float32 is a hard
   pack failure naming its HR, so no NaN position reaches the console.
 
@@ -674,7 +859,7 @@ and fails on any byte of drift against the file already there.
 | `tools/check_screenshot.py` | the checker `make smoke` runs on `build/smoke.png`: a stdlib PNG reader plus the three named-threshold rules (the 320x240 size, `MIN_LIT_PIXELS` lit pixels outside `TEXT_REGION_EXCLUDE`, and a black sky within `MAX_NONBLACK_FRACTION`); exits 0 on a pass, 1 on a threshold violation, 2 on an unusable input |
 | `tests/` | the pytest suite; `tests/oracle.py` is the Skyfield + DE421 oracle handle that every oracle test goes through |
 | `tests/vectors/` | the committed float32 vector contract (`instants.json`, `model_outputs.json`, `site_crosscheck.json` for the 78 N / 78 S cross-check) plus the generated C header `sky_vectors.h` the C port diffs against |
-| `tests/c/` | the host C harnesses: `main.c` (the whole `src/sky/` path at once) and `render_main.c` (the projection, look control and magnitude map of `src/render/starfield.c`), both of which `make test-c` builds and runs, plus the harnesses the pytest gates compile and run — per-unit `time_main.c`, `coords_main.c`, `sun_main.c`, `twilight_main.c`, `moon_main.c`, `planets_main.c`, `starfield_main.c`, the end-to-end `pipeline_main.c` (the packed `stars.bin` through the fixed-instant sky core into the opening-view projection), the constellation clip `constellation_clip_main.c` (the packed `constellations.bin` through the same fixed-instant sky core into the whole-segment clip of `src/render/starfield.c`), and the N64P-9 cost gate `n64p9_cost_main.c` (the cached unit-vector/basis path against `starfield_project` at the opening view and the views a pan walks it through) |
+| `tests/c/` | the host C harnesses: `main.c` (the whole `src/sky/` path at once) and `render_main.c` (the projection, look control and magnitude map of `src/render/starfield.c`), both of which `make test-c` builds and runs, plus the harnesses the pytest gates compile and run — per-unit `time_main.c`, `coords_main.c`, `sun_main.c`, `twilight_main.c`, `moon_main.c`, `planets_main.c`, `starfield_main.c`, the end-to-end `pipeline_main.c` (the packed `stars.bin` through the fixed-instant sky core into the opening-view projection), the constellation clip `constellation_clip_main.c` (the packed `constellations.bin` through the same fixed-instant sky core into the whole-segment clip of `src/render/starfield.c`), and the N64P-9 cost gate `n64p9_cost_main.c` (the cached unit-vector/basis path against `starfield_project` at the opening view and the views a pan walks it through), and the N64P-10 colour gate `star_colour_main.c` (the whole packed `stars.bin` through the ROM's size, grey, tint, luma order and disc split) |
 | `tests/test_screenshot_checker.py` | the gate over `tools/check_screenshot.py`: `classify_pixels` on in-memory RGB arrays and `check_image`/`main` on PNGs written into `build/screenshot_fixtures/` by its own stdlib writer — the drawn field it must accept and the four refusals (all black, too few lit, mostly white, text only inside `TEXT_REGION_EXCLUDE`), each with its exit code, plus the calibration pin of `MIN_LIT_PIXELS` to the pipeline harness's drawn-star count; no PNG fixture is committed |
 | `data/` | `de421.bsp` (JPL DE421, 1900–2050), `bsc5.dat.gz` and its format description `bsc5-readme.txt`; see `data/README.md` |
 | `docs/` | `docs/PLAN.md` (plan, features, build order) and `docs/ACCURACY.md` (budgets and measured worst errors) |

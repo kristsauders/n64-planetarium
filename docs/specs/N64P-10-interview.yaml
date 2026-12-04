@@ -1,0 +1,164 @@
+schema_version: 1
+ticket_id: N64P-10
+artifact: interview
+status: approved
+generated_by:
+  winner_model: local/strata-flashnext
+  generated_at: '2026-12-04T01:06:45.143Z'
+  canonicalization: server_normalized
+questions:
+  - id: Q01
+    phase: Foundation
+    prompt: >-
+      If round-disc rendering pushes the measured at-rest frame cost past the existing 781,250-tick gate, which
+      direction do you want the implementation to take?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: hard_gate_cap
+        label: Treat 781,250/1,562,500 ticks as hard gates and cap disc geometry until they pass
+      - id: accept_regression
+        label: Keep the round look, document the overrun, and re-derive the gates in README/tests
+      - id: sprite_first
+        label: Use precomputed sprites or cheaper blits first, and only cap geometry if gates still fail
+    answer:
+      skipped: false
+      selected_option_ids: []
+      free_text: >-
+        (a) Treat 781250 / 1562500 as hard gates; do not re-derive them. There is a lot of headroom (at rest is ~276k of
+        781250), and only stars larger than about 2 px become discs, so this should fit. Use the cheapest round shape
+        that reads as round (a few stacked fills or a small sprite per size, whichever measures cheaper) and record the
+        measured at-rest and moving frame ticks in README.md. If it still goes over, cap the disc geometry until the
+        gates are green.
+      answered_by: user
+      answered_at: '2026-12-04T01:05:15.578Z'
+  - id: Q02
+    phase: Structure
+    prompt: >-
+      Should tools/check_screenshot.py add a hue-separation check for visible blue-white and orange-red stars, or should
+      the smoke gate remain luma/count-based while colour correctness is proven only by host unit tests?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: 'yes'
+        label: 'Yes'
+      - id: 'no'
+        label: 'No'
+    answer:
+      skipped: false
+      selected_option_ids: []
+      free_text: >-
+        Yes, add a modest hue check. The hardware feedback was that colour is not noticeable, so check_screenshot.py
+        should count lit pixels outside the text box that are distinctly blue-white and distinctly orange-red, require a
+        minimum of each, and record the measured counts. Set the minimums well below the measured counts (about half) so
+        the gate is not brittle. Keep the host unit tests for the B-V mapping as well.
+      answered_by: user
+      answered_at: '2026-12-04T01:05:15.578Z'
+  - id: Q03
+    phase: Assembly
+    prompt: >-
+      For the rule 'a brighter star must never draw smaller or dimmer than a fainter one', should the B-V tint be
+      constrained to stay within each star's existing grey luminance ceiling so measured luma ordering follows
+      magnitude, or should ordering constrain only drawn size/footprint while the tint may change a star's luma relative
+      to the old grey ramp?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: luma_ceiling
+        label: Tint stays within the star's grey luminance ceiling; measured luma ordering must still follow magnitude
+      - id: footprint_only
+        label: >-
+          Ordering constrains drawn size/footprint only; tint may alter luma ordering and screenshot thresholds may need
+          re-derivation
+    answer:
+      skipped: false
+      selected_option_ids: []
+      free_text: >-
+        Measure ordering on luma (Rec. 601). Neither option exactly: scale the B-V tint so the star's luma stays equal
+        to its current grey level (within rounding), letting individual channels go above the grey value and clamping at
+        255. For the brightest stars, where clamping lowers luma, allow that small drop, but luma must still be
+        non-decreasing with brightness, and size must never shrink with brightness. Re-derive check_screenshot.py luma
+        thresholds only if the measured values actually change, and record the new numbers.
+      answered_by: user
+      answered_at: '2026-12-04T01:05:32.231Z'
+  - id: Q04
+    phase: Assembly
+    prompt: >-
+      Anything else to add before PRD generation? Please mention any remaining visual, timing, testing, documentation,
+      or acceptance preferences. Note: after this answer, the next step is an interview coverage check, which may still
+      create targeted follow-up questions if gaps are found, and there is still an interview approval step before PRD
+      drafting begins.
+    source: final_free_form
+    follow_up_round: null
+    answer_type: free_text
+    options: []
+    answer:
+      skipped: false
+      selected_option_ids: []
+      free_text: >-
+        Keep the existing behaviour otherwise: constellation lines, C-down toggle, controls and the text overlay stay as
+        they are. Draw order stays lines first, then stars. Single-pixel faint stars keep their current look apart from
+        the tint. Record in README.md the B-V to RGB mapping used (with its source), the saturation boost, the disc
+        sizes, the measured at-rest and moving frame ticks, and the hue-check counts. The user will check the ROM on
+        real hardware (EverDrive on a CRT), so prefer a tint that is visible on a CRT over a subtle one.
+      answered_by: user
+      answered_at: '2026-12-04T01:05:52.065Z'
+follow_up_rounds: []
+summary:
+  goals:
+    - >-
+      Make stars look like stars by drawing stars larger than about 2 px as round discs while single-pixel stars remain
+      single pixels.
+    - Add a gentle but noticeable B-V based colour tint, with a saturation boost strong enough to be visible on a CRT.
+    - Keep NaN or missing B-V stars white.
+    - 'Preserve brightness ordering: brighter stars must never draw smaller or dimmer than fainter stars.'
+    - >-
+      Keep the frame under the existing 781,250-tick at-rest and 1,562,500-tick logged gates and document measured frame
+      costs.
+    - >-
+      Extend the screenshot smoke gate to verify measurable colour separation in addition to host unit tests for the B-V
+      mapping.
+  constraints:
+    - 781250 and 1562500 tick gates are hard; they must not be re-derived.
+    - >-
+      Use the cheapest round rendering that reads as round, whether stacked fills or small per-size sprites, and cap
+      geometry if the gates are approached.
+    - Only stars larger than about 2 px become discs; single-pixel faint stars keep their current look apart from tint.
+    - Colour ordering is measured with Rec. 601 luma.
+    - >-
+      B-V tint must be scaled so each star's luma stays equal to its current grey level within rounding, allowing
+      channels above grey but clamping at 255.
+    - >-
+      Clamping may slightly lower luma for the brightest stars, but luma must remain non-decreasing with brightness and
+      drawn size must never shrink with brightness.
+    - >-
+      tools/check_screenshot.py must count distinctly blue-white and distinctly orange-red lit pixels outside the text
+      box, require minimums around half the measured counts, and record measured counts.
+    - >-
+      Luma thresholds and max-luma records in check_screenshot.py are re-derived only if measured values actually
+      change, and new numbers are recorded.
+    - Existing constellation lines, C-down toggle, controls, text overlay, and draw order remain unchanged.
+    - Draw order stays constellation lines first, then stars.
+    - >-
+      README.md must record the B-V to RGB mapping and source, saturation boost, disc sizes, measured at-rest and moving
+      frame ticks, and hue-check counts.
+  non_goals:
+    - Do not change constellation line behaviour.
+    - Do not change the C-down toggle.
+    - Do not change controls.
+    - Do not change the text overlay.
+    - Do not change the existing star draw order.
+    - Do not re-derive the 781250 or 1562500 tick gates.
+    - Do not re-derive screenshot luma thresholds unless measured values actually change.
+  final_free_form_answer: >-
+    Keep the existing behaviour otherwise: constellation lines, C-down toggle, controls and the text overlay stay as
+    they are. Draw order stays lines first, then stars. Single-pixel faint stars keep their current look apart from the
+    tint. Record in README.md the B-V to RGB mapping used (with its source), the saturation boost, the disc sizes, the
+    measured at-rest and moving frame ticks, and the hue-check counts. The user will check the ROM on real hardware
+    (EverDrive on a CRT), so prefer a tint that is visible on a CRT over a subtle one.
+approval:
+  approved_by: user
+  approved_at: '2026-12-04T01:08:01.441Z'

@@ -33,6 +33,20 @@ What is new here, rather than a re-run of the per-link gates:
 * README's N64P-5 stage tables are recomputed from their own tick columns (46,875 ticks/ms),
   the lines-on totals are shown to cost more than the lines-off ones, and every "under"/"over"
   verdict is re-derived from the 781,250 and 1,562,500 tick budgets.
+* the star drawing the lines are queued behind is now held to its round-disc contract across
+  three layers at once -- the render layer's size range (``STARFIELD_SIZE_MIN/MAX``), the ROM's
+  ``g_star_disc_geometry`` strip table, and README's per-size disc table -- so a star above
+  ``STARS_DISC_MIN_SIZE`` has to be the same stack of >=1 px filled strips in all three, and a
+  star at or under it the same single clamped rectangle;
+* the tint the ROM draws each star in is followed back to the packed B-V field that produced it:
+  ``tools/pack_catalog.py`` writes B-V as the fourth float32 (byte 12) of each 16-byte record,
+  ``starfield.h``'s ``struct star_entry`` keeps it last, ``rom/main.c`` reads it back at byte 12
+  and hands that star's own B-V to the render layer's ``starfield_bv_to_rgb`` before
+  ``draw_stars`` fills with the result -- the same colour index, the same mapping, one value
+  carried from the packed record to the drawn pixel;
+* the ticket this star work built on and the round-coloured-star ticket itself are both findable:
+  the spec index carries the N64P-5 line row and the N64P-10 round-star row, and README names the
+  artifacts a reader needs to re-run either gate.
 
 Deterministic: the fixed night and the opening view the harness projects, no network, no
 emulator.  Only the ROM-image test touches the MIPS toolchain, and it skips when
@@ -41,6 +55,8 @@ emulator.  Only the ROM-image test touches the MIPS toolchain, and it skips when
 
 from __future__ import annotations
 
+import itertools
+import math
 import os
 import re
 import shutil
@@ -57,6 +73,7 @@ GEOJSON = ROOT / "data" / "constellations" / "constellations.lines.json"
 LICENSE = ROOT / "data" / "constellations" / "LICENSE"
 DATA_README = ROOT / "data" / "README.md"
 PACKER = ROOT / "tools" / "pack_constellations.py"
+CATALOG_PACKER = ROOT / "tools" / "pack_catalog.py"
 ROM_MAIN = ROOT / "rom" / "main.c"
 ROM_MAKEFILE = ROOT / "rom" / "Makefile"
 STARFIELD_H = ROOT / "src" / "render" / "starfield.h"
@@ -82,7 +99,9 @@ for extra in (str(SRC), str(TOOLS)):
     if extra not in sys.path:
         sys.path.insert(0, extra)
 
+import pack_catalog as starpack  # noqa: E402
 import pack_constellations as pack  # noqa: E402
+from skymodel.catalog import StarRecord  # noqa: E402
 
 NEEDS_TOOLCHAIN = not os.environ.get("N64_INST")
 
@@ -560,6 +579,312 @@ def test_cdown_and_the_build_knob_drive_the_one_line_flag() -> None:
 
 
 # ---------------------------------------------------------------------------
+# N64P-10: the round-disc star contract the lines are queued behind
+# ---------------------------------------------------------------------------
+
+
+def _draw_stars_body(text: str) -> str:
+    """draw_stars' body, sliced from its definition to the start of ``main``."""
+    start = text.index("static void draw_stars(void)")
+    end = text.index("\nint main(void)", start)
+    return text[start:end]
+
+
+def _disc_table_from_rom(text: str) -> dict[int, tuple[int, list[int]]]:
+    """``g_star_disc_geometry`` as the ROM defines it: diameter -> (row_count, row widths)."""
+    array = text.index("g_star_disc_geometry[")
+    block = text[text.index("{", array) : text.index("\n};", array)]
+    rows: dict[int, tuple[int, list[int]]] = {}
+    for match in re.finditer(r"\{\s*(\d+)\s*,\s*(\d+)\s*,\s*\{([^}]*)\}\s*\}", block):
+        diameter, row_count = int(match.group(1)), int(match.group(2))
+        widths = [int(cell) for cell in match.group(3).split(",") if cell.strip()]
+        rows[diameter] = (row_count, widths)
+    assert rows, "rom/main.c names no g_star_disc_geometry rows"
+    return rows
+
+
+def _disc_table_from_readme(report: str) -> dict[int, tuple[int, list[int]]]:
+    """README's per-size disc table: diameter -> (row_count, row widths)."""
+    block = report[report.index("| disc diameter") :]
+    rows: dict[int, tuple[int, list[int]]] = {}
+    for cells in _table_rows(block):
+        label = re.fullmatch(r"(\d+) px", cells[0])
+        if label is None:
+            continue
+        rows[int(label.group(1))] = (
+            _number(cells[1]),
+            [int(cell) for cell in cells[2].split(",") if cell.strip()],
+        )
+    assert rows, "README's disc table carries no per-size rows"
+    return rows
+
+
+def test_the_round_disc_shape_is_one_contract_across_the_render_layer_the_rom_and_readme() -> None:
+    """The star shape the lines are queued behind, held across three layers at once: the size
+    range ``src/render/starfield.h`` lets a star reach, the strip table ``rom/main.c`` stacks a
+    disc from, and README's per-size disc table have to describe the same discs.  A star above
+    ``STARS_DISC_MIN_SIZE`` is the same stack of at-least-1 px filled strips in all three (the
+    round-disc contract), and a star at or under it stays the single clamped rectangle, so a
+    change to one layer moves the assertions instead of letting the layers drift apart."""
+    main = _read(ROM_MAIN)
+    render_c = _read(STARFIELD_C)
+    report = _star_report()
+
+    min_size = _float_define(main, "STARS_DISC_MIN_SIZE")
+    diameter_min = _int_define(main, "STARS_DISC_DIAMETER_MIN")
+    diameter_max = _int_define(main, "STARS_DISC_DIAMETER_MAX")
+    row_height = _int_define(main, "STARS_DISC_ROW_HEIGHT")
+    max_rows = _int_define(main, "STARS_DISC_MAX_ROWS")
+    size_min = _float_define(render_c, "STARFIELD_SIZE_MIN")
+    size_max = _float_define(render_c, "STARFIELD_SIZE_MAX")
+
+    # The disc range has to bracket exactly the whole-pixel sizes the render layer can hand a
+    # star: the smallest disc is the ceiling of the render layer's largest point size, and the
+    # single-rectangle line sits below the smallest disc -- the "larger than about 2 px" rule.
+    assert size_min < min_size < diameter_min, (
+        f"the single-rectangle line {min_size} px does not sit under the smallest disc "
+        f"{diameter_min} px and above the render layer's smallest size {size_min} px"
+    )
+    assert diameter_min == math.ceil(size_max) <= diameter_max, (
+        f"the disc table [{diameter_min}, {diameter_max}] does not reach from the render "
+        f"layer's largest point size ({size_max} px rounds up to {math.ceil(size_max)})"
+    )
+
+    rom_rows = _disc_table_from_rom(main)
+    readme_rows = _disc_table_from_readme(report)
+    expected = set(range(diameter_min, diameter_max + 1))
+    assert set(rom_rows) == expected, (
+        f"rom/main.c's disc table carries {sorted(rom_rows)}, not the diameters "
+        f"{diameter_min}..{diameter_max} its constants name"
+    )
+    assert set(readme_rows) == expected, (
+        f"README's disc table carries {sorted(readme_rows)}, not the diameters "
+        f"{diameter_min}..{diameter_max} rom/main.c draws"
+    )
+
+    for diameter in expected:
+        rom_count, rom_widths = rom_rows[diameter]
+        readme_count, readme_widths = readme_rows[diameter]
+        assert rom_count == readme_count, (
+            f"the {diameter} px disc has {rom_count} rows in rom/main.c and {readme_count} "
+            "in README"
+        )
+        assert rom_count <= max_rows, (
+            f"the {diameter} px disc names {rom_count} rows, past STARS_DISC_MAX_ROWS ({max_rows})"
+        )
+        assert len(rom_widths) == max_rows, (
+            f"the {diameter} px disc's width slots ({rom_widths}) are not padded to "
+            f"STARS_DISC_MAX_ROWS ({max_rows}) so a lying row_count could read past them"
+        )
+        geometry = rom_widths[:rom_count]
+        assert all(width == 0 for width in rom_widths[rom_count:]), (
+            f"the {diameter} px disc leaves slots past its {rom_count} rows non-zero: {rom_widths}"
+        )
+        assert geometry == readme_widths, (
+            f"the {diameter} px disc is drawn from widths {geometry} in rom/main.c but README "
+            f"reports {readme_widths}"
+        )
+        assert rom_count * row_height == diameter, (
+            f"the {diameter} px disc's {rom_count} rows of {row_height} px do not tile its height"
+        )
+        assert all(1 <= width <= diameter for width in geometry), (
+            f"the {diameter} px disc has a strip outside [1, {diameter}] px ({geometry}); a strip "
+            "under 1 px is dropped by the rdpq subpixel rule the PRD's reliability constraint names"
+        )
+        peak = max(geometry)
+        assert peak == diameter, (
+            f"the {diameter} px disc's widest strip is {peak}, not the {diameter} px that meets "
+            "the star's size"
+        )
+        peak_last = max(index for index, width in enumerate(geometry) if width == peak)
+        ascending = all(a <= b for a, b in itertools.pairwise(geometry[: peak_last + 1]))
+        descending = all(a >= b for a, b in itertools.pairwise(geometry[peak_last:]))
+        assert ascending and descending, (
+            f"the {diameter} px disc {geometry} leans instead of rising to its centre rows and "
+            "falling back"
+        )
+
+    # The ROM's draw stage has to turn that table into the primitives the contract describes.
+    stars = _draw_stars_body(main)
+    assert "rdpq_triangle" not in stars, "draw_stars queues triangles, not the fill rectangles"
+    assert stars.count("rdpq_set_fill_color(") == 1, (
+        "draw_stars does not set exactly one fill colour per drawn star"
+    )
+    assert re.search(
+        r"rdpq_set_fill_color\(RGBA32\(g_star_draw\[i\]\.rgb\[0\],\s*g_star_draw\[i\]\.rgb\[1\],"
+        r"\s*g_star_draw\[i\]\.rgb\[2\],\s*255\)\)", stars
+    ), "draw_stars does not fill from the tinted triple the draw table carries"
+    skip = stars.index("if (!screen.visible) {")
+    colour = stars.index("rdpq_set_fill_color(")
+    assert skip < colour, (
+        "draw_stars sets a colour before the visibility skip, paying for culled stars"
+    )
+    single = stars[stars.index("if (disc == NULL) {") : stars.index("for (int row = 0")]
+    assert single.count("rdpq_fill_rectangle(") == 1, (
+        "the at-or-under-STARS_DISC_MIN_SIZE path is not a single clamped rectangle"
+    )
+    assert "(float)STARS_SCREEN_WIDTH" in single and "(float)STARS_SCREEN_HEIGHT" in single, (
+        "the single rectangle is not clamped onto the 320x240 surface"
+    )
+    disc_loop = stars[stars.index("for (int row = 0;") :]
+    assert "disc->row_count" in disc_loop and "disc->row_width[row]" in disc_loop, (
+        "the disc path does not queue one strip per row of the table entry"
+    )
+    assert re.search(r"for \(int row = 0; row < disc->row_count; row\+\+\)", disc_loop), (
+        "the disc row loop does not iterate exactly the table entry's row_count"
+    )
+    assert disc_loop.count("rdpq_fill_rectangle(") == 1, (
+        "the disc row loop queues other than one rectangle per strip"
+    )
+    assert re.search(r"x1 = x0 \+ \(float\)disc->row_width\[row\];", disc_loop), (
+        "each strip's width is not the table entry's own row_width[row] this gate cross-checks"
+    )
+    assert re.search(
+        r"inset = \(\(float\)disc->diameter - \(float\)disc->row_width\[row\]\) \* 0\.5f;",
+        disc_loop,
+    ), "each strip is not centred inside the diameter by the row_width inset that makes it round"
+    assert re.search(
+        r"y0 = disc_y \+ \(float\)row \* \(float\)STARS_DISC_ROW_HEIGHT;", disc_loop
+    ), "the strips do not stack one STARS_DISC_ROW_HEIGHT apart"
+    assert re.search(r"rdpq_fill_rectangle\(x0, y0, x1, y1\);", disc_loop), (
+        "the strip queued is not the rectangle the loop built from row_width[row]"
+    )
+    assert "disc->diameter" in disc_loop or "disc->diameter" in stars[
+        stars.index("disc_geometry_for_size") : stars.index("for (int row = 0;")
+    ], "the disc's bounding box is not clamped onto the surface by moving it in"
+    assert "disc_geometry_for_size(size)" in stars, (
+        "draw_stars does not consult the disc table for the star's cached size"
+    )
+
+
+# ---------------------------------------------------------------------------
+# N64P-10: the tint reaches each star from the packed B-V that produced it
+# ---------------------------------------------------------------------------
+
+
+def _packed_bv_offsets(blob: bytes, records: int) -> list[int]:
+    """Return each packed record's fourth float32, read at the byte 12 offset the packer and
+    the ROM agree on."""
+    offsets = []
+    for index in range(records):
+        base = starpack.HEADER_SIZE + index * starpack.RECORD_SIZE
+        offsets.append(struct.unpack("<f", blob[base + 12 : base + 16])[0])
+    return offsets
+
+
+def test_the_rom_tints_each_star_with_the_render_mapping_of_its_own_packed_bv() -> None:
+    """The colour a star is drawn in, followed back to the byte that produced it: the packer
+    writes B-V as the fourth float32 of every 16-byte ``stars.bin`` record, the render header's
+    ``struct star_entry`` keeps it last, ``rom/main.c`` reads it back at that same byte and
+    hands *that* star's own B-V -- never a neighbour's -- to the render layer's
+    ``starfield_bv_to_rgb`` before ``draw_stars`` fills from the result.  A blank B-V stays the
+    packer's NaN sentinel all the way to the mapping that draws it untinted.  Every link is the
+    same format contract read from both sides, so a byte-layout change anywhere fails here."""
+    main = _read(ROM_MAIN)
+    header = _read(STARFIELD_H)
+    render_c = _read(STARFIELD_C)
+
+    # The packer's own bytes: B-V is the fourth float32, and a blank one is the NaN sentinel.
+    assert starpack.RECORD_SIZE == 16 and starpack._RECORD.format == "<ffff"
+    filled = StarRecord(hr=1, name="filled", ra_hours=3.0, dec_degrees=30.0, vmag=3.0,
+                        bv=0.65, pm_ra=0.0, pm_dec=0.0)
+    blank = StarRecord(hr=2, name="blank", ra_hours=4.0, dec_degrees=20.0, vmag=4.0,
+                       bv=None, pm_ra=0.0, pm_dec=0.0)
+    blob = starpack.pack_catalog([filled, blank])
+    assert len(blob) == starpack.HEADER_SIZE + 2 * starpack.RECORD_SIZE
+    bv_values = _packed_bv_offsets(blob, 2)
+    assert abs(bv_values[0] - 0.65) < 1e-6, (
+        f"the packed fourth field is {bv_values[0]}, not the 0.65 B-V"
+    )
+    base = starpack.HEADER_SIZE + starpack.RECORD_SIZE
+    sentinel = struct.unpack("<I", blob[base + 12 : base + 16])[0]
+    assert sentinel == starpack.BV_NAN_BITS, (
+        f"a blank B-V packs as {sentinel:#010x}, not the {starpack.BV_NAN_BITS:#010x} NaN sentinel"
+    )
+
+    # The record size and the byte the ROM reads B-V at have to be the packer's.
+    record_bytes = _int_define(main, "STARS_RECORD_BYTES")
+    assert record_bytes == starpack.RECORD_SIZE, (
+        f"rom/main.c reads {record_bytes}-byte records while tools/pack_catalog.py writes "
+        f"{starpack.RECORD_SIZE}"
+    )
+    convert = _function_body(main, "static void catalog_convert(int count)")
+    read = re.search(r"g_stars\[i\]\.bv\s*=\s*le_f32\(bytes \+ (\d+)\)", convert)
+    assert read is not None, "catalog_convert does not read the packed B-V with le_f32"
+    assert int(read.group(1)) == record_bytes - 4, (
+        f"the ROM reads B-V at byte {read.group(1)}, not the last float32 of a "
+        f"{record_bytes}-byte record (byte {record_bytes - 4})"
+    )
+
+    # The render header's record type keeps B-V last, in the same order as the packed record.
+    struct_start = header.index("struct star_entry {")
+    struct_body = header[struct_start : header.index("};", struct_start)]
+    fields = re.findall(r"float\s+(\w+);", struct_body)
+    assert fields == ["ra_hours", "dec_degrees", "vmag", "bv"], (
+        f"struct star_entry declares {fields}, not the packer's (ra_hours, dec_degrees, vmag, bv)"
+    )
+    assert re.search(r"sizeof\(struct star_entry\)\s*==\s*STARS_RECORD_BYTES", main), (
+        "rom/main.c does not assert its record type is the packed record size"
+    )
+
+    # The mapping lives in the render layer, clamps a range that brackets the packed span, and
+    # the ROM asks it for each kept star's own B-V and its grey before it draws.
+    bv_min = _float_define(render_c, "STARFIELD_BV_MIN")
+    bv_max = _float_define(render_c, "STARFIELD_BV_MAX")
+    assert bv_min <= -0.28 and bv_max >= 3.86, (
+        f"the mapping's clamp [{bv_min}, {bv_max}] does not bracket the packed BSC5 span "
+        "(-0.28 .. 3.86) README reports"
+    )
+    assert "starfield_bv_to_rgb" in header and "NaN" in header, (
+        "the render header does not declare the B-V to RGB mapping and its NaN rule"
+    )
+
+    # A blank B-V stays the packer's NaN sentinel all the way into the render mapping, whose bit
+    # test has to classify that exact sentinel as NaN and draw it untinted (three channels at the
+    # grey), while leaving the infinity pattern (mantissa zero) to the clamp below it.
+    exponent = int(
+        re.search(r"STARFIELD_FLOAT32_EXPONENT_BITS\s+0x([0-9a-fA-F]+)u", render_c).group(1), 16
+    )
+    mantissa = int(
+        re.search(r"STARFIELD_FLOAT32_MANTISSA_BITS\s+0x([0-9a-fA-F]+)u", render_c).group(1), 16
+    )
+    nan_sentinel = starpack.BV_NAN_BITS
+    assert nan_sentinel & exponent == exponent and nan_sentinel & mantissa != 0, (
+        f"the packer's {nan_sentinel:#010x} sentinel is not the NaN the render bit test "
+        f"catches (exponent {exponent:#010x}, mantissa {mantissa:#010x})"
+    )
+    assert (0x7F800000 & mantissa) == 0, (
+        "the mantissa mask no longer separates the packer's NaN from the infinity the "
+        "mapping defers to its clamp"
+    )
+    nan_branch = render_c[render_c.index("bv_bits & STARFIELD_FLOAT32_EXPONENT_BITS") :]
+    nan_branch = nan_branch[: nan_branch.index("return;")]
+    assert "out[0] = starfield_channel_byte(grey_level);" in nan_branch, (
+        "the NaN branch does not write the clamped grey into the first channel"
+    )
+    assert "out[1] = out[0];" in nan_branch and "out[2] = out[0];" in nan_branch, (
+        "a blank B-V is not drawn untinted: its three channels are not all set to the grey"
+    )
+
+    copy = re.search(r"g_sky_stars\[g_sky_star_count\]\.bv\s*=\s*g_stars\[i\]\.bv;", main)
+    assert copy is not None, "sky_precompute does not copy the kept record's own packed B-V"
+    precompute = _function_body(main, "static void draw_precompute(void)")
+    assert "int grey = grey_level(size);" in precompute, (
+        "draw_precompute does not grey the star from its size"
+    )
+    assert re.search(
+        r"starfield_bv_to_rgb\(\s*g_sky_stars\[i\]\.bv\s*,\s*\(float\)grey\s*,\s*g_star_draw\[i\]\.rgb\s*\)",
+        precompute,
+    ), "draw_precompute does not tint g_star_draw[i] from this star's own packed B-V and grey"
+
+    stars = _draw_stars_body(main)
+    assert re.search(
+        r"rdpq_set_fill_color\(RGBA32\(g_star_draw\[i\]\.rgb\[0\],\s*g_star_draw\[i\]\.rgb\[1\],"
+        r"\s*g_star_draw\[i\]\.rgb\[2\],\s*255\)\)", stars
+    ), "draw_stars fills from other than the packed-B-V tint draw_precompute left in the draw table"
+
+
+# ---------------------------------------------------------------------------
 # US-5: the reported frame time is arithmetically what the budgets say
 # ---------------------------------------------------------------------------
 
@@ -788,14 +1113,113 @@ def test_the_gate_the_lines_build_on_is_restored_byte_identically() -> None:
 
 
 def test_the_ticket_is_recorded_in_the_spec_index_and_named_in_the_readme() -> None:
-    """The ticket is findable: the spec index carries its row, and the README names the two
-    new artifacts a reader needs to re-run the line gate."""
+    """The tickets are findable: the spec index carries both the N64P-5 line row and the
+    round-coloured-star N64P-10 row this gate cross-checks, and the README names the artifacts a
+    reader needs to re-run either gate -- the line gate's packer/harness/knob and the star gate's
+    B-V packer and its frame-time/hue report."""
     specs = _read(SPECS_README)
     row = next((line for line in specs.splitlines() if line.startswith("| N64P-5 ")), None)
     assert row is not None, "docs/specs/README.md has no N64P-5 row"
     assert "constellation" in row.lower() and "lines" in row.lower(), (
         f"the N64P-5 row says {row!r}, which does not name the stick figures"
     )
+    star_row = next((line for line in specs.splitlines() if line.startswith("| N64P-10 ")), None)
+    assert star_row is not None, "docs/specs/README.md has no N64P-10 row"
+    lowered = star_row.lower()
+    colours = "colour" in lowered or "color" in lowered
+    assert "round" in lowered and colours and "b-v" in lowered, (
+        f"the N64P-10 row says {star_row!r}, which does not name the round, B-V-coloured stars"
+    )
     readme = _read(READMD)
     for name in ("tests/c/constellation_clip_main.c", "tools/pack_constellations.py", "LINES"):
         assert name in readme, f"README does not name {name}"
+    for name in (STAR_REPORT_SECTION, "starfield_bv_to_rgb", "tools/pack_catalog.py",
+                 "starfield_magnitude_scale"):
+        assert name in readme, f"README does not name {name}"
+
+
+#: The `## Star colour and star shapes (N64P-10)` report and the checker its hue counts are
+#: judged against.  This ticket's README gate re-reads that report with this ticket's own
+#: tick rate and budgets, so the two reports cannot drift apart.
+STAR_REPORT_SECTION = "## Star colour and star shapes (N64P-10)"
+CHECKER = ROOT / "tools" / "check_screenshot.py"
+TICK_RANGE_RE = re.compile(r"^[\d,]+ \.\. [\d,]+$")
+
+
+def _star_report() -> str:
+    text = _read(READMD)
+    start = text.index("\n" + STAR_REPORT_SECTION + "\n") + 1
+    end = text.find("\n## ", start + len(STAR_REPORT_SECTION))
+    assert end != -1, "the star report is not followed by another README section"
+    return text[start:end]
+
+
+def test_readme_star_report_holds_against_this_tickets_budgets_and_gate() -> None:
+    """N64P-10 records measured at-rest and moving frame ticks and hue counts.  They are
+    re-checked with the numbers this ticket's own README gate uses: the tick rate and the two
+    budgets come out of the N64P-5 section, the at-rest rows have to sit inside them, the
+    moving row has to state its overrun of both, and the hue counts have to clear the minima
+    `tools/check_screenshot.py` gates a smoke screenshot on."""
+    lines_section = _section("### Frame time with the lines on and off (N64P-5)")
+    ticks_per_ms = _number(re.search(r"\((\d[\d,]*) ticks/ms\)", lines_section).group(1))
+    budget_60 = ticks_per_ms * 1000 // 60
+    budget_30 = ticks_per_ms * 1000 // 30
+    report = _star_report()
+
+    tick_rows = [row for row in _table_rows(report)
+                 if len(row) == 6 and TICK_RANGE_RE.match(row[2])]
+    assert len(tick_rows) >= 3, f"the star report carries {len(tick_rows)} measured-ticks rows"
+    moving_rows = 0
+    for row in tick_rows:
+        kind = row[0].lower()
+        low, high = (_number(part) for part in row[2].replace(",", "").split(".."))
+        median_match = re.search(r"([\d,]+) \((\d+) ms\)", row[3])
+        assert median_match is not None, f"the {kind} row states no median with its ms: {row[3]}"
+        median, ms = _number(median_match.group(1)), int(median_match.group(2))
+        assert low <= median <= high, f"the {kind} row's ticks do not order: {row[2]} vs {row[3]}"
+        assert median // ticks_per_ms == ms, (
+            f"the {kind} row's {ms} ms is not {median} ticks through TICKS_TO_MS "
+            f"at {ticks_per_ms} ticks/ms"
+        )
+        if "moving" in kind:
+            moving_rows += 1
+            assert median > budget_30, f"the moving frame is not past both budgets: {median}"
+            verdicts = (row[4], row[5])
+            assert all("over" in v for v in verdicts), f"the moving row hides {verdicts}"
+            for budget in (budget_60, budget_30):
+                overrun = str(median - budget)
+                assert overrun in report.replace(",", ""), (
+                    f"the star report never states the moving frame's {overrun}-tick overrun "
+                    f"of the {budget}-tick budget"
+                )
+        else:
+            assert high < budget_60, f"an at-rest worst line passes {budget_60} ticks: {row[2]}"
+            verdicts = (row[4], row[5])
+            assert verdicts == ("under", "under"), f"an at-rest row is not under: {verdicts}"
+    assert moving_rows == 1, f"the star report carries {moving_rows} moving-frame rows"
+
+    opening = next(row for row in tick_rows if "opening view" in row[0].lower())
+    opening_median = _number(re.search(r"([\d,]+) \(\d+ ms\)", opening[3]).group(1))
+    baseline = _stage_tables(lines_section)[0]["total"][0]
+    assert opening_median > baseline, (
+        f"the tinted, disc-drawn opening view ({opening_median}) is not more expensive than the "
+        f"lines-on opening view ({baseline}) this ticket measured"
+    )
+    delta = str(opening_median - baseline)
+    assert delta in report.replace(",", ""), (
+        f"the star report never states the +{delta}-tick cost its own median implies"
+    )
+
+    checker = _read(CHECKER)
+    min_blue = int(re.search(r"^MIN_BLUEWHITE_PIXELS = (\d+)", checker, re.MULTILINE).group(1))
+    min_red = int(re.search(r"^MIN_ORANGERED_PIXELS = (\d+)", checker, re.MULTILINE).group(1))
+    hue_rows = [row for row in _table_rows(report)
+                if len(row) == 4 and row[0].startswith("`make smoke")]
+    assert len(hue_rows) >= 2, f"the star report carries {len(hue_rows)} hue-count rows"
+    for row in hue_rows:
+        lit = _number(re.match(r"[\d,]+", row[1]).group(0))
+        blue, red = _number(row[2]), _number(row[3])
+        assert blue >= min_blue, f"blue-white {blue} is under the checker's {min_blue}-pixel gate"
+        assert red >= min_red, f"orange-red {red} is under the checker's {min_red}-pixel gate"
+        assert lit > blue + red, f"the hue counts {blue}+{red} do not fit the {lit} lit pixels"
+        assert "text box" in report, "the hue counts do not say which pixels are counted"

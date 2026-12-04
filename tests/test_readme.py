@@ -14,7 +14,9 @@ points `src/sky/sky.h` actually declares and states the ranges it binds, and eve
 in its Accuracy summary is a number docs/ACCURACY.md records as measured.
 """
 
+import math
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -24,6 +26,12 @@ README_PATH = ROOT / "README.md"
 MAKEFILE_PATH = ROOT / "Makefile"
 ACCURACY_PATH = ROOT / "docs" / "ACCURACY.md"
 PLAN_PATH = ROOT / "docs" / "PLAN.md"
+
+# test_readme_star_section_names_the_blank_bv_records_the_packer_makes re-runs the packer
+# over data/bsc5.dat.gz, so tools/ is importable here the way tests/test_catalog_pack.py
+# makes it importable there (src/ already comes from conftest.py).
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
 
 MAKE_TARGET_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*):", re.MULTILINE)
 README_MAKE_REF_RE = re.compile(r"`make ([a-z][a-z0-9-]*)`")
@@ -562,3 +570,491 @@ def test_readme_lines_rows_are_mirrored_in_the_measurements_file(readme):
     assert spec_rows, f"{MEASUREMENTS_PATH} carries no lines on/off stage row"
     missing = [row for row in rows if row not in spec_rows]
     assert not missing, f"README lines rows not in the measurements file: {missing}"
+
+
+# The `## Star colour and star shapes (N64P-10)` section (N64P-10): the mapping the render
+# layer implements, its sources, its boost, the disc shapes the ROM draws, and the ticks and
+# hue counts `make smoke` measures with them on.  Every number here is re-read from a source
+# file or from a table in README and re-derived, so the section cannot state a constant the
+# code does not have or a measurement its own table contradicts.
+STAR_SECTION = "## Star colour and star shapes (N64P-10)"
+STAR_MAPPING_SUBSECTION = "### The B-V to RGB mapping and its sources"
+STAR_BOOST_SUBSECTION = "### The saturation boost"
+STAR_DISC_SUBSECTION = "### The disc primitive and its per-size strips"
+STAR_MEASURED_SUBSECTION = "### Measured ticks and hue counts (N64P-10)"
+STAR_TICKS_TABLE_HEADER = (
+    "| frame kind | lines measured | total_ticks min .. max | median | "
+    "60 fps (781,250) | 30 fps (1,562,500) |"
+)
+STAR_HUE_TABLE_HEADER = "| run | lit pixels outside the text box | blue-white | orange-red |"
+STAR_DISC_TABLE_HEADER = (
+    "| disc diameter | rows (`row_count`) | strip widths, top row down (`row_width`) |"
+)
+STAR_AT_REST_ROWS = ("opening view at rest", "at rest again after the simulated pan")
+STAR_MOVING_ROW = "view moving, projection rebuilt"
+STARFIELD_SOURCE_PATH = ROOT / "src" / "render" / "starfield.c"
+STARFIELD_HEADER_PATH = ROOT / "src" / "render" / "starfield.h"
+ROM_MAIN_PATH = ROOT / "rom" / "main.c"
+CHECKER_PATH = ROOT / "tools" / "check_screenshot.py"
+HUE_CALIBRATION_PATH = ROOT / "tests" / "test_screenshot_checker.py"
+# The mapping README names, and the two it must name as its published sources.
+STAR_MAPPING_FUNCTIONS = ("starfield_bv_to_rgb", "draw_precompute", "draw_stars")
+STAR_MAPPING_SOURCES = ("Ballesteros 2012", "Helland 2012")
+# The float32 defines README quotes a value for, and the README phrase that has to carry it.
+STAR_FLOAT_DEFINES = (
+    "STARFIELD_BV_MIN",
+    "STARFIELD_BV_MAX",
+    "STARFIELD_BV_TEMP_SCALE",
+    "STARFIELD_BV_TEMP_FACTOR",
+    "STARFIELD_BV_TEMP_OFFSET_NEAR",
+    "STARFIELD_BV_TEMP_OFFSET_FAR",
+    "STARFIELD_BV_TEMP_UNITS",
+    "STARFIELD_HELLAND_SPLIT",
+    "STARFIELD_HELLAND_BLUE_ZERO",
+    "STARFIELD_SIZE_MIN",
+    "STARFIELD_SIZE_MAX",
+    "STARFIELD_CHROMA_BOOST",
+    "STARFIELD_CHROMA_BOOST_MIN",
+    "STARFIELD_CHROMA_BOOST_MAX",
+    "STARFIELD_REC601_LUMA_RED",
+    "STARFIELD_REC601_LUMA_GREEN",
+    "STARFIELD_REC601_LUMA_BLUE",
+)
+REC601_WEIGHT_NAMES = ("STARFIELD_REC601_LUMA_RED", "STARFIELD_REC601_LUMA_GREEN",
+                       "STARFIELD_REC601_LUMA_BLUE")
+# A "Surname YYYY" source citation, the way README names a published source.
+CITED_SOURCE_RE = re.compile(r"\b([A-Z][A-Za-z']+) ((?:19|20)[0-9]{2})\b")
+
+
+def _source(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def _float_define(source: str, name: str) -> float:
+    match = re.search(rf"#define {name} \(?(-?[0-9.]+)f\)?", source)
+    assert match, f"{name} is not a float32 #define in the source"
+    return float(match.group(1))
+
+
+def _int_define(source: str, name: str) -> int:
+    match = re.search(rf"#define {name} \(?(-?[0-9]+)\)?", source)
+    assert match, f"{name} is not an integer #define in the source"
+    return int(match.group(1))
+
+
+def _module_constant(source: str, name: str) -> int:
+    match = re.search(rf"^{name} = (-?[0-9]+)$", source, re.MULTILINE)
+    assert match, f"{name} is not a module constant in the source"
+    return int(match.group(1))
+
+
+def _int(text: str) -> int:
+    return int(text.replace(",", "").strip())
+
+
+def _leading_int(text: str) -> int:
+    match = re.match(r"\s*([\d,]+)", text)
+    assert match, f"{text!r} names no number"
+    return int(match.group(1))
+
+
+def _star_section(readme: str) -> str:
+    """The body of the star section, anchored on its own heading line: README names the
+    heading in prose before it is written, so `_section` would find that mention instead."""
+    start = readme.index(f"\n{STAR_SECTION}\n")
+    rest = readme[start + len(STAR_SECTION) + 2 :]
+    end = rest.find("\n## ")
+    return rest if end < 0 else rest[:end]
+
+
+def _star_subsection(readme: str, heading: str) -> str:
+    return _subsection(_star_section(readme), heading)
+
+
+def _star_tables(text: str, header: str) -> list[list[list[str]]]:
+    """Tables with this exact header row, as rows of stripped cells (`**` stripped too)."""
+    lines = text.splitlines()
+    tables: list[list[list[str]]] = []
+    index = 0
+    while index < len(lines):
+        if lines[index].strip() == header:
+            rows: list[list[str]] = []
+            index += 2
+            while index < len(lines) and lines[index].startswith("|"):
+                rows.append([cell.strip().strip("*").strip()
+                             for cell in lines[index].strip().strip("|").split("|")])
+                index += 1
+            tables.append(rows)
+        else:
+            index += 1
+    return tables
+
+
+def _star_ticks_rows(readme: str) -> list[dict[str, object]]:
+    """Each measured-ticks row as its frame kind, min/median/max ticks and budget verdicts."""
+    rows: list[dict[str, object]] = []
+    for table in _star_tables(_subsection(_star_section(readme), STAR_MEASURED_SUBSECTION),
+                              STAR_TICKS_TABLE_HEADER):
+        for row in table:
+            assert len(row) == 6, f"a measured-ticks row is not 6 cells: {row}"
+            kind = row[0].lower()
+            low, high = row[2].split("..")
+            median_match = re.search(r"([\d,]+) \((\d+) ms\)", row[3])
+            assert median_match, f"a measured-ticks median is not 'ticks (n ms)': {row[3]}"
+            rows.append({
+                "kind": kind,
+                "lines": _int(row[1]),
+                "min": _int(low),
+                "max": _int(high),
+                "median": _int(median_match.group(1)),
+                "median_ms": int(median_match.group(2)),
+                "at_60fps": row[4],
+                "at_30fps": row[5],
+            })
+    assert rows, "README carries no measured-ticks row"
+    return rows
+
+
+def _star_hue_rows(readme: str) -> list[dict[str, object]]:
+    """Each hue-count row as its run name, lit-pixel count and the two colour counts."""
+    rows: list[dict[str, object]] = []
+    for table in _star_tables(_subsection(_star_section(readme), STAR_MEASURED_SUBSECTION),
+                              STAR_HUE_TABLE_HEADER):
+        for row in table:
+            assert len(row) == 4, f"a hue-count row is not 4 cells: {row}"
+            lit_match = re.match(r"([\d,]+)", row[1])
+            assert lit_match, f"a hue-count row names no lit-pixel count: {row[1]}"
+            rows.append({
+                "run": row[0],
+                "lit": _int(lit_match.group(1)),
+                "blue_white": _int(row[2]),
+                "orange_red": _int(row[3]),
+            })
+    assert rows, "README carries no hue-count row"
+    return rows
+
+
+def _rom_disc_rows() -> list[tuple[int, int, tuple[int, ...]]]:
+    """`g_star_disc_geometry` in rom/main.c as (diameter, row_count, strip widths)."""
+    source = _source(ROM_MAIN_PATH)
+    start = source.index("g_star_disc_geometry[")
+    end = source.index("\n};", start)
+    rows = re.findall(r"\{\s*(\d+),\s*(\d+),\s*\{([^}]*)\}\s*\}", source[start:end])
+    assert rows, "rom/main.c declares no g_star_disc_geometry entry"
+    return [(int(diameter), int(row_count),
+             tuple(int(width) for width in widths.split(",") if width.strip()))
+            for diameter, row_count, widths in rows]
+
+
+def _states_define(text: str, name: str, literal: str) -> None:
+    """The text names this #define with the literal the source writes for it."""
+    pattern = rf"{name}`?\s*\(?{re.escape(literal)}"
+    assert re.search(pattern, text), (
+        f"README never names {name} with the value src/render/starfield.c gives it ({literal})"
+    )
+
+
+def test_readme_documents_the_star_colour_mapping_and_its_sources(readme):
+    """The bead's first requirement: README names the mapping the render layer implements
+    (the function, the stage that calls it and the stage that draws with it) and cites both
+    published sources by name and year, so a reader can find where a colour comes from."""
+    section = _star_section(readme)
+    for name in STAR_MAPPING_FUNCTIONS:
+        assert name in section, f"the star section does not name {name!r}"
+    for source_name in STAR_MAPPING_SOURCES:
+        assert source_name in section, f"the star section does not cite {source_name!r}"
+    mapping = _subsection(section, STAR_MAPPING_SUBSECTION)
+    assert "B-V" in mapping, "the mapping subsection never names the B-V index"
+    assert "kelvin" in mapping.lower(), "the mapping subsection does not name the temperature step"
+    assert "RGB" in mapping or "red, green and blue" in mapping, (
+        "the mapping subsection does not name the RGB output"
+    )
+    for name in ("STARFIELD_BV_TEMP_SCALE", "STARFIELD_BV_TEMP_FACTOR",
+                 "STARFIELD_BV_TEMP_OFFSET_NEAR", "STARFIELD_BV_TEMP_OFFSET_FAR",
+                 "STARFIELD_BV_TEMP_UNITS", "STARFIELD_HELLAND_SPLIT",
+                 "STARFIELD_HELLAND_BLUE_ZERO", "STARFIELD_BV_MIN", "STARFIELD_BV_MAX"):
+        _states_define(mapping, name, f"{_float_define(_source(STARFIELD_SOURCE_PATH), name)}f")
+    assert "accuracy" in mapping.lower(), "the mapping subsection says nothing about its accuracy"
+    assert "fit" in mapping.lower(), "the mapping subsection does not say these are fits"
+
+
+def _cited_sources(text: str) -> list[str]:
+    """Every "Surname YYYY" citation the text makes: the way README names a published source."""
+    return [f"{match[1]} {match[2]}" for match in CITED_SOURCE_RE.finditer(text)]
+
+
+def test_readme_names_what_it_changed_and_what_it_kept_from_the_prd(readme):
+    """The PRD's EPIC-2 Decisions name another mapping and a mean-neutral boost; the code
+    uses neither.  README has to say so, and has to name the acceptance criteria the
+    existing host gates still hold, instead of pretending the decisions were followed."""
+    mapping = _subsection(_star_section(readme), STAR_MAPPING_SUBSECTION)
+    assert "docs/specs/N64P-10-prd.yaml" in mapping, "the PRD departure cites no PRD"
+    assert "Decision" in mapping, "the departure from the PRD's Decision is not named as one"
+    assert "byte-identical" in mapping, (
+        "the departure does not say why the spec copy still carries the wording README drops"
+    )
+    assert "mean" in mapping, "the mean-vs-luma departure from the PRD is not stated"
+    assert "tests/test_render_starfield_c.py" in mapping and "tests/c/render_main.c" in mapping, (
+        "the PRD's acceptance criteria are stated without naming the gates that hold them"
+    )
+
+
+def test_readme_cites_only_sources_the_render_layer_itself_names(readme):
+    """docs/reviews/N64P-10-final-review.md finding 1 was rejected because the cubic base the
+    PRD's Decision names has no published source to take coefficients from: a mapping this
+    project fitted by hand is not a citation.  So every source the mapping subsection names
+    has to be one src/render/starfield.c names in its own documentation, which is what makes
+    the shipped mapping's coefficients traceable instead of invented."""
+    mapping = _subsection(_star_section(readme), STAR_MAPPING_SUBSECTION)
+    source = _source(STARFIELD_SOURCE_PATH)
+    cited = _cited_sources(mapping)
+    assert sorted(set(cited)) == sorted(STAR_MAPPING_SOURCES), (
+        f"the mapping subsection cites {sorted(set(cited))}, expected exactly"
+        f" {sorted(STAR_MAPPING_SOURCES)}"
+    )
+    for name in cited:
+        assert name in source, (
+            f"README names {name!r} as a source of the shipped mapping, but"
+            f" src/render/starfield.c never cites it"
+        )
+
+
+def test_readme_star_boost_limits_and_luma_weights_are_the_render_layers(readme):
+    """The boost and the weights README quotes are read out of src/render/starfield.c: the
+    section cannot advertise a boost the code does not apply, limits the code does not
+    assert, or weights that do not sum to 1 (the property the luma-neutral claim rests on)."""
+    boost = _subsection(_star_section(readme), STAR_BOOST_SUBSECTION)
+    source = _source(STARFIELD_SOURCE_PATH)
+    values = {name: _float_define(source, name) for name in (
+        "STARFIELD_CHROMA_BOOST", "STARFIELD_CHROMA_BOOST_MIN", "STARFIELD_CHROMA_BOOST_MAX",
+        *REC601_WEIGHT_NAMES)}
+    for name, literal in values.items():
+        _states_define(boost, name, f"{literal}f")
+    assert (values["STARFIELD_CHROMA_BOOST_MIN"] <= values["STARFIELD_CHROMA_BOOST"]
+            <= values["STARFIELD_CHROMA_BOOST_MAX"]), (
+        "src/render/starfield.c applies a boost outside the limits it names"
+    )
+    weights = sum(values[name] for name in REC601_WEIGHT_NAMES)
+    assert abs(weights - 1.0) < 1e-6, f"the Rec. 601 weights sum to {weights}, not 1"
+    for phrase in ("clamped", "luma"):
+        assert phrase in boost.lower(), f"the boost section does not mention {phrase!r}"
+    assert "255" in boost, "the boost section does not state the channel bound"
+
+
+def test_readme_star_disc_shapes_are_the_rom_disc_table(readme):
+    """Every row of `g_star_disc_geometry` is in README's table with the same diameter, row
+    count and strip widths, and the shape constants the lookup uses are named with their
+    source values: a reader who copies the table gets the shape the RDP draws."""
+    disc = _subsection(_star_section(readme), STAR_DISC_SUBSECTION)
+    source = _source(ROM_MAIN_PATH)
+    rom_rows = _rom_disc_rows()
+    table = _star_tables(disc, STAR_DISC_TABLE_HEADER)
+    assert len(table) == 1, f"README carries {len(table)} disc-shape tables, expected one"
+    rows = table[0]
+    assert len(rows) == len(rom_rows), (
+        f"README has {len(rows)} disc rows for {len(rom_rows)} g_star_disc_geometry entries"
+    )
+    for (diameter, row_count, widths), row in zip(rom_rows, rows, strict=True):
+        assert _leading_int(row[0]) == diameter, f"disc row {row} is not the {diameter} px one"
+        assert _leading_int(row[1]) == row_count, f"disc row {row} states the wrong row count"
+        stated = tuple(int(cell) for cell in row[2].split(","))
+        assert stated == widths[:row_count], (
+            f"README disc row {row} states {stated}, the ROM draws {widths[:row_count]}"
+        )
+        assert all(width == 0 for width in widths[row_count:]), (
+            f"the {diameter} px entry has a non-zero tail {widths[row_count:]}"
+        )
+        assert len(stated) == row_count, (
+            f"the {diameter} px entry has {len(stated)} widths for {row_count} rows"
+        )
+        assert sum(stated) <= diameter * row_count, f"the {diameter} px entry overflow its box"
+        assert max(stated) == diameter, f"the {diameter} px entry never reaches its diameter"
+    assert _float_define(source, "STARS_DISC_MIN_SIZE") == 2.0
+    assert _int_define(source, "STARS_DISC_ROW_HEIGHT") == 1
+    for name, literal in (("STARS_DISC_MIN_SIZE", "2.0f"), ("STARS_DISC_DIAMETER_MIN", "3"),
+                          ("STARS_DISC_DIAMETER_MAX", "5"), ("STARS_DISC_ROW_HEIGHT", "1")):
+        _states_define(disc, name, literal)
+    minimum = _int_define(source, "STARS_DISC_DIAMETER_MIN")
+    maximum = _int_define(source, "STARS_DISC_DIAMETER_MAX")
+    assert _int_define(source, "STARS_DISC_MAX_ROWS") == maximum
+    assert f"`STARS_DISC_DIAMETERS` ({maximum - minimum + 1})" in disc, (
+        "README does not state how many diameters the ROM table covers"
+    )
+    assert [row[0] for row in rom_rows] == sorted(range(minimum, maximum + 1)), (
+        "g_star_disc_geometry does not cover its declared diameter range"
+    )
+
+
+def test_readme_star_disc_reach_is_the_size_cap_the_render_layer_has(readme):
+    """The PRD asks README to record which disc sizes are actually reachable.  They follow
+    from STARFIELD_SIZE_MAX and the ceil-and-clamp of `disc_geometry_for_size`, so the reach
+    README states is computed here and compared, and the stage-line count it quotes has to
+    be the same count."""
+    disc = _subsection(_star_section(readme), STAR_DISC_SUBSECTION)
+    size_max = _float_define(_source(STARFIELD_SOURCE_PATH), "STARFIELD_SIZE_MAX")
+    size_min = _float_define(_source(STARFIELD_SOURCE_PATH), "STARFIELD_SIZE_MIN")
+    min_size = _float_define(_source(ROM_MAIN_PATH), "STARS_DISC_MIN_SIZE")
+    diameters = _rom_disc_rows()
+    low = _int_define(_source(ROM_MAIN_PATH), "STARS_DISC_DIAMETER_MIN")
+    high = _int_define(_source(ROM_MAIN_PATH), "STARS_DISC_DIAMETER_MAX")
+    reachable = sorted({
+        min(max(math.ceil(size), low), high)
+        for size in (size_min, size_max)
+        if size > min_size
+    })
+    assert reachable, "no disc size is reachable at this STARFIELD_SIZE_MAX"
+    assert reachable == [3], f"the reachable disc diameters are {reachable}, not the 3 px row"
+    assert f"{reachable[0]} px row" in disc, "README does not name the disc row that is reached"
+    stage_match = re.search(r"disc_stars=(\d+)\s+disc_diameters=(\d+)", " ".join(disc.split()))
+    assert stage_match, "README quotes no `stage: disc geometry:` counts"
+    assert int(stage_match.group(2)) == len(reachable), (
+        f"README quotes disc_diameters={stage_match.group(2)} for {len(reachable)} diameters"
+    )
+    unreachable = [diameter for diameter, _rows, _widths in diameters if diameter not in reachable]
+    assert unreachable, "every declared disc size is reachable, so the cap claim is stale"
+    assert "headroom" in disc or "never reached" in disc, (
+        "README states unreachable disc sizes without saying they are headroom"
+    )
+    assert "rdpq_fill_rectangle" in disc, "the disc section does not name the primitive it stacks"
+
+
+def test_readme_star_tick_table_is_measured_and_within_its_own_budgets(readme):
+    """The at-rest rows of the measured-ticks table: min <= median <= max, the ms beside each
+    median is that many ticks through TICKS_TO_MS, and every at-rest total -- the worst line
+    of the run, not just the median -- sits under the 781250-tick 60 fps budget the row is
+    judged against, with the headroom README claims stated in the section."""
+    section = _subsection(_star_section(readme), STAR_MEASURED_SUBSECTION)
+    rows = _star_ticks_rows(readme)
+    at_rest = [row for row in rows if any(kind in str(row["kind"]) for kind in STAR_AT_REST_ROWS)]
+    assert len(at_rest) >= 2, f"no at-rest tick row pair: {[row['kind'] for row in rows]}"
+    for phrase in ("781,250", "1,562,500", "stage: frame timing:"):
+        assert phrase in section, f"the measured-ticks section does not name {phrase!r}"
+    for row in at_rest:
+        assert row["min"] <= row["median"] <= row["max"], f"the ticks do not order: {row}"
+        assert row["lines"] > 0, f"a tick row measures no timing lines: {row}"
+        assert row["median_ms"] == row["median"] // TICKS_PER_MS, (
+            f"{row['kind']}: {row['median_ms']} ms is not {row['median']} ticks through TICKS_TO_MS"
+        )
+        verdicts = (row["at_60fps"], row["at_30fps"])
+        assert verdicts == ("under", "under"), f"an at-rest row is over: {verdicts}"
+        assert row["max"] < BUDGET_60FPS, f"an at-rest run's worst line passes 781250 ticks: {row}"
+        for figure in (str(BUDGET_60FPS - row["median"]), str(BUDGET_60FPS - row["max"])):
+            assert figure in section.replace(",", ""), (
+                f"{row['kind']}: the section never states the {figure}-tick headroom it implies"
+            )
+
+
+def test_readme_star_tick_overrun_is_stated_not_hidden(readme):
+    """The moving frame is the frame the PRD says this ticket reports rather than fixes: its
+    median is past both budgets, its rows say so, and both overrun sizes are stated in the
+    section rather than rounded away."""
+    section = _subsection(_star_section(readme), STAR_MEASURED_SUBSECTION)
+    rows = _star_ticks_rows(readme)
+    moving = [row for row in rows if STAR_MOVING_ROW in str(row["kind"])]
+    assert moving, f"no row for the frame whose view moves: {[row['kind'] for row in rows]}"
+    assert "**over**" in section, "the section hides the moving-frame overrun"
+    for row in moving:
+        assert row["min"] <= row["median"] <= row["max"], f"the ticks do not order: {row}"
+        verdicts = (row["at_60fps"], row["at_30fps"])
+        assert verdicts == ("over", "over"), f"a moving row hides its cost: {verdicts}"
+        assert row["median"] > BUDGET_30FPS, f"the moving median is not past both budgets: {row}"
+        for budget, name in ((BUDGET_60FPS, "60 fps budget"), (BUDGET_30FPS, "30 fps budget")):
+            overrun = str(row["median"] - budget)
+            assert overrun in section.replace(",", ""), (
+                f"the section never states the moving frame's {overrun}-tick overrun of the {name}"
+            )
+        assert "proj" in section, "the moving frame is reported without the stage that costs it"
+
+
+def test_readme_star_ticks_are_read_against_the_lines_on_baseline(readme):
+    """The bead asks what the tint and the discs cost.  README answers with the opening-view
+    median of this section against the lines-on opening median docs/specs/N64P-9-measurements.md
+    records at HEAD 1f1436b, so the delta it states has to be that subtraction and both
+    numbers have to be in the section."""
+    section = _subsection(_star_section(readme), STAR_MEASURED_SUBSECTION)
+    opening = next(row for row in _star_ticks_rows(readme)
+                   if STAR_AT_REST_ROWS[0] in str(row["kind"]))
+    baseline_rows = [row for row in _lines_tables(_source(MEASUREMENTS_PATH))[0]
+                     if row[0] == "total"]
+    assert baseline_rows, f"{MEASUREMENTS_PATH} carries no opening-view total row"
+    baseline = int(baseline_rows[0][1])
+    delta = int(opening["median"]) - baseline
+    assert str(baseline).replace(",", "") in section.replace(",", ""), (
+        f"the star section omits the {baseline}-tick lines-on opening baseline it compares to"
+    )
+    assert str(delta).replace(",", "") in section.replace(",", ""), (
+        f"the star section never states the +{delta}-tick cost its median implies"
+    )
+    assert delta > 0, f"the tint and discs are no measured cost: {opening['median']} vs {baseline}"
+    assert "draw" in section.lower(), "the section names no stage the added cost lands in"
+
+
+def test_readme_star_hue_counts_clear_the_screenshot_checker_minima(readme):
+    """The hue counts README reports are the same measurement `make smoke` gates on: the
+    margins and gate minima it quotes are read from tools/check_screenshot.py, its at-rest
+    counts are the calibration tests/test_screenshot_checker.py records, and every count is
+    inside the lit-pixel count of the same row."""
+    section = _subsection(_star_section(readme), STAR_MEASURED_SUBSECTION)
+    checker = _source(CHECKER_PATH)
+    margins = {name: _module_constant(checker, name) for name in (
+        "BLUEWHITE_BLUE_OVER_RED_MARGIN", "ORANGERED_RED_OVER_BLUE_MARGIN",
+        "MIN_BLUEWHITE_PIXELS", "MIN_ORANGERED_PIXELS")}
+    for name, value in margins.items():
+        _states_define(section, name, str(value))
+    calibration = _source(HUE_CALIBRATION_PATH)
+    calib_blue = _module_constant(calibration, "SMOKE_BLUEWHITE_PIXELS")
+    calib_red = _module_constant(calibration, "SMOKE_ORANGERED_PIXELS")
+    rows = _star_hue_rows(readme)
+    assert len(rows) >= 2, "README reports hue counts for fewer than the two smoke runs"
+    assert "`make smoke`" in section and "SIMULATED_PAN_FRAMES=120" in section, (
+        "the hue-count rows do not name the two runs they come from"
+    )
+    for row in rows:
+        assert row["blue_white"] >= margins["MIN_BLUEWHITE_PIXELS"], (
+            f"blue-white {row['blue_white']} is under the checker minimum"
+        )
+        assert row["orange_red"] >= margins["MIN_ORANGERED_PIXELS"], (
+            f"orange-red {row['orange_red']} is under the checker minimum"
+        )
+        lit, hues = row["lit"], row["blue_white"] + row["orange_red"]
+        assert lit > hues, f"the hue counts {hues} exceed the {lit} lit pixels"
+    assert (int(rows[0]["blue_white"]), int(rows[0]["orange_red"])) == (calib_blue, calib_red), (
+        f"the at-rest hue counts {rows[0]} are not the calibrated "
+        f"{calib_blue}+{calib_red} tests/test_screenshot_checker.py records"
+    )
+    assert "text box" in section, "the hue counts do not say which pixels are counted"
+
+
+def test_readme_star_section_names_the_blank_bv_records_the_packer_makes(readme):
+    """The untinted-star count README states is the packer's own census over the shipped
+    catalog, not a number carried from a run log: it is recomputed here and compared."""
+    import pack_catalog as pack
+    from skymodel import catalog
+
+    section = _star_section(readme)
+    records = catalog.read_catalog(ROOT / "data" / "bsc5.dat.gz").records
+    packed = pack.pack_catalog(records, limit_mag=pack.DEFAULT_LIMIT_MAG)
+    unpacked = pack.unpack_catalog(packed)
+    blank = sum(1 for star in unpacked if star.bv is None)
+    flat = section.replace(",", "")
+    assert f"{blank} of the {len(unpacked)}" in flat or f"{blank} packed records" in flat, (
+        f"README does not state the {blank} blank-B-V records of the {len(unpacked)} packed ones"
+    )
+    assert str(len(unpacked)) in flat, (
+        f"README never names the {len(unpacked)} packed records it counts blanks out of"
+    )
+
+
+def test_readme_no_longer_claims_that_the_rom_leaves_bv_unused(readme):
+    """The part 1 claims have to become history rather than stay present tense: the sentence
+    that said no part of the star field reads B-V is gone, the stars.bin bullet says what part
+    1 packed and names the ticket that reads it, and the section that reads it exists."""
+    assert "not consulted by any of that in part 1" not in readme
+    assert "no part of the current star field reads it" not in readme
+    assert "B-V was packed and unused in part 1" in readme, (
+        "the stars.bin bullet no longer says what part 1 packed and who reads it now"
+    )
+    assert "unused in part 1" in readme, "the part 1 phrase the packer gate relies on is gone"
+    assert STAR_SECTION in readme
+    mapping = _subsection(_star_section(readme), STAR_MAPPING_SUBSECTION)
+    assert "NaN" in mapping, "the untinted-sentinel rule is not stated where the mapping is"
