@@ -37,12 +37,56 @@
  *      clamp to the size bound of that end.
  *   7. the look-direction delta: azimuth wraps into [0, 360) and altitude clamps
  *      into [0, 90] for wraps past 360 and below 0 and for altitude past the bounds.
+ *   8. the B-V tint (starfield_bv_to_rgb): every channel of a printed case sits inside
+ *      0..255, and the colours the layer is meant to produce hold at the cases it
+ *      prints -- blue above red at B-V -0.4 and red above blue at B-V 2.0, a gap of at
+ *      least 100 channels at both ends of the colour sweep (the saturation the boost is
+ *      there for), red non-decreasing and blue non-increasing along each side of the
+ *      fit's 6600 K branch join, every channel of a colour up to B-V 2.0 clear of the
+ *      0 and 255 bounds, channels within 8 of each other at the near-neutral B-V 0.47,
+ *      black at grey 0 for every colour, a Rec. 601 luma that never rises more than a
+ *      unit above the grey it was given, stays within a unit of it whenever no channel
+ *      of it was clamped at 255, and stays non-decreasing along the grey ramp at a fixed
+ *      colour (the clamped-at-255 drops under it are the ones the mapping documents, and
+ *      are held to 50), three channels equal
+ *      to grey for the NaN colour index, the colour of the end it is past for a
+ *      colour index outside the packed range, and black or grey 255 for a grey outside
+ *      the 8-bit range.  Each case is also printed as a `tint
+ *      case=... bv=... grey=... r=... g=... b=...` data row, which the render gate
+ *      compares against the same mapping implemented in double.
+ *   9. a fixed set of B-V colour cases -- a finite blue-white, a finite orange-red, both
+ *      ends of the packed range where the boost saturates, both out-of-range clamped
+ *      colour indices and the NaN sentinel -- printed as `bvcase name=... bv=... grey=...
+ *      r=... g=... b=...` data rows for the host oracle gate
+ *      (tests/test_render_starfield_c.py) to compare byte for byte against its reference.
+ *      These rows carry no check() call, so they do not move the check counter above.
+ *  10. the cross-colour luma order (starfield_luma_order_pass): a 27-record draw array
+ *      built the way the draw table builds it -- magnitudes 0.0 .. 6.5 in 0.25 steps
+ *      through starfield_magnitude_scale and rom/main.c's grey ramp, coloured by a cycle
+ *      over the ends of the packed B-V range, the near-neutral point and both saturating
+ *      warm colours -- has its luma measured before and after the pass, and the pass
+ *      leaves no pair, adjacent or not, with the fainter record brighter than the brighter
+ *      one; the point sizes along that array never rise either, so the size order the
+ *      magnitude layer produced still matches the luma order the pass produced; a blue-white
+ *      record at grey 255 next to a near-neutral record at grey 248 starts out dimmer than
+ *      its fainter neighbour and ends up at or above it; three records of one grey whose
+ *      every neighbour dip sits inside STARFIELD_LUMA_ORDER_TOLERANCE, while their outer
+ *      pair does not, show that the guarantee is measured against every fainter record
+ *      rather than against the neighbour alone; every record the pass did change kept its
+ *      grey, moved each of its channels toward that grey without passing it, shrank its
+ *      chroma and raised its luma; and an array that is already ordered (the sweep's
+ *      faintest six magnitudes) and a one-record array come out byte for byte as
+ *      starfield_bv_to_rgb wrote them.  Each case is also printed as a `lumaorder
+ *      kind=... case=... vmag=... bv=... size=... grey=... before=... after=...
+ *      luma_before=... luma_after=...` data row, which the render gate compares against
+ *      the same pass implemented in double.
  *
  * The comparison is pure geometry: nothing here calls sky_time_build or any
  * time-dependent function.
  */
 
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 
 #include "src/render/starfield.h"
@@ -343,7 +387,757 @@ static void test_magnitude(void)
           float_close(starfield_magnitude_scale(9.9f), 1.0f, MAG_CLAMP_EPS), detail);
 }
 
+/* ---- tint (starfield_bv_to_rgb) ------------------------------------------------- */
+
+/* Bands on the tint, all of them read off the reference the render gate implements in
+ * double (tests/test_render_harness_c.py): the gap a colour must open between its two
+ * end channels to survive a dot, the luma band a tint that fits its grey is held to,
+ * the worst drop a clamped tint is allowed, and the channel spread of the near-neutral
+ * colour. */
+#define TINT_GREY_TOP 255.0f
+#define TINT_GREY_MID 160.0f
+#define TINT_GREY_BLACK 0.0f
+#define TINT_BV_RANGE_MIN (-0.4f)
+#define TINT_BV_RANGE_MAX 4.0f
+#define TINT_NEUTRAL_BV 0.47f
+#define TINT_COOL_EDGE 2.0f
+#define TINT_CHROMA_GAP_MIN 100.0f
+#define TINT_LUMA_EPS 1.0f
+#define TINT_LUMA_DROP_MAX 50.0f
+#define TINT_NEUTRAL_SPREAD_MAX 8.0f
+
+/* The colour sweep at one grey.  It stops at B-V 0.4 and restarts at 0.5 because
+ * Helland's fit joins its two branches at 6600 K (B-V of about 0.455), where its green
+ * and blue formulas meet a few channels apart: monotonicity is what the fit does on
+ * each side of that join, not across it. */
+static const float TINT_COOL_SWEEP[] = {
+    -0.4f, -0.3f, -0.2f, -0.1f, 0.0f, 0.1f, 0.2f, 0.3f, 0.4f,
+};
+static const float TINT_WARM_SWEEP[] = {
+    0.5f, 0.65f, 0.8f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f, 3.86f, 4.0f,
+};
+/* The grey ramp of the magnitude layer (rom/main.c's STARS_GREY_MIN .. STARS_GREY_MAX)
+ * with its endpoints and the black end added, at colours that exercise each corner of
+ * the mapping: blue-white, near-neutral, mid-warm, cool, and the clamp edge. */
+static const float TINT_GREY_RAMP[] = {
+    0.0f, 96.0f, 112.0f, 128.0f, 144.0f, 160.0f, 176.0f, 192.0f, 208.0f, 224.0f, 240.0f, 255.0f,
+};
+static const float TINT_RAMP_COLOURS[] = { -0.4f, 0.47f, 1.5f, 2.0f, 4.0f };
+
+static int tint_case_index;
+
+/* Prints one tint case as a data row the render gate parses and compares with its own
+ * double reference: a NaN colour index prints bv=nan because %.6f of a NaN is not a
+ * number the gate could read back. */
+static void print_tint_case(float bv, float grey, const uint8_t rgb[3])
+{
+    if (isnan(bv)) {
+        printf("tint case=%d bv=nan grey=%.6f r=%u g=%u b=%u\n", tint_case_index,
+               (double)grey, (unsigned)rgb[0], (unsigned)rgb[1], (unsigned)rgb[2]);
+    } else {
+        printf("tint case=%d bv=%.6f grey=%.6f r=%u g=%u b=%u\n", tint_case_index,
+               (double)bv, (double)grey, (unsigned)rgb[0], (unsigned)rgb[1], (unsigned)rgb[2]);
+    }
+    ++tint_case_index;
+}
+
+/* Rec. 601 luma of a printed triple, in float32, with the weights the render layer
+ * documents.  The render layer's own luma helper is internal to it, so the harness
+ * measures the output the way tools/check_screenshot.py measures a screenshot. */
+static float tint_luma(const uint8_t rgb[3])
+{
+    return 0.299f * (float)rgb[0] + 0.587f * (float)rgb[1] + 0.114f * (float)rgb[2];
+}
+
+static int tint_on_bound(const uint8_t rgb[3])
+{
+    return rgb[0] == 0u || rgb[1] == 0u || rgb[2] == 0u
+        || rgb[0] == 255u || rgb[1] == 255u || rgb[2] == 255u;
+}
+
+static int tint_clamped_at_top(const uint8_t rgb[3])
+{
+    return rgb[0] == 255u || rgb[1] == 255u || rgb[2] == 255u;
+}
+
+static int tint_channels_equal(const uint8_t rgb[3])
+{
+    return rgb[0] == rgb[1] && rgb[1] == rgb[2];
+}
+
+static void test_tint(void)
+{
+    uint8_t rgb[3];
+    char detail[256];
+    size_t i;
+    size_t j;
+    int monotone = 1;
+    int fits_bounds = 1;
+    int black_ok = 1;
+    int luma_band = 1;
+    int fitted_band = 1;
+    int drop_band = 1;
+    int ramp_luma_monotone = 1;
+    float previous_luma;
+    float gap_cool;
+    float gap_blue_white;
+    float spread;
+    float min_channel;
+    float luma;
+    uint8_t low_end[3];
+    uint8_t high_end[3];
+    uint8_t white_end[3];
+
+    starfield_bv_to_rgb(TINT_NEUTRAL_BV, TINT_GREY_MID, rgb);
+    print_tint_case(TINT_NEUTRAL_BV, TINT_GREY_MID, rgb);
+    min_channel = (float)rgb[0];
+    spread = (float)rgb[0];
+    for (i = 1; i < 3; ++i) {
+        if ((float)rgb[i] > spread) {
+            spread = (float)rgb[i];
+        }
+    }
+    for (i = 0; i < 3; ++i) {
+        if ((float)rgb[i] < min_channel) {
+            min_channel = (float)rgb[i];
+        }
+    }
+    spread -= min_channel;
+    snprintf(detail, sizeof(detail), "B-V 0.47 at grey 160: r=%u g=%u b=%u spread=%.1f",
+             (unsigned)rgb[0], (unsigned)rgb[1], (unsigned)rgb[2], (double)spread);
+    check("tint: near-neutral colour B-V 0.47 keeps its channels within 8 of each other",
+          spread <= TINT_NEUTRAL_SPREAD_MAX, detail);
+
+    starfield_bv_to_rgb(-0.4f, TINT_GREY_MID, rgb);
+    print_tint_case(-0.4f, TINT_GREY_MID, rgb);
+    gap_blue_white = (float)rgb[2] - (float)rgb[0];
+    snprintf(detail, sizeof(detail), "B-V -0.4 at grey 160: r=%u g=%u b=%u gap=%.1f",
+             (unsigned)rgb[0], (unsigned)rgb[1], (unsigned)rgb[2], (double)gap_blue_white);
+    check("tint: blue-white colour has blue above red at grey 160",
+          rgb[2] > rgb[0] && rgb[2] > rgb[1], detail);
+    snprintf(detail, sizeof(detail), "gap=%.1f, want at least %.1f",
+             (double)gap_blue_white, (double)TINT_CHROMA_GAP_MIN);
+    check("tint: chroma gap at the blue-white end of the colour sweep is at least 100 channels",
+          gap_blue_white >= TINT_CHROMA_GAP_MIN, detail);
+
+    starfield_bv_to_rgb(TINT_COOL_EDGE, TINT_GREY_MID, rgb);
+    print_tint_case(TINT_COOL_EDGE, TINT_GREY_MID, rgb);
+    gap_cool = (float)rgb[0] - (float)rgb[2];
+    snprintf(detail, sizeof(detail), "B-V 2.0 at grey 160: r=%u g=%u b=%u gap=%.1f",
+             (unsigned)rgb[0], (unsigned)rgb[1], (unsigned)rgb[2], (double)gap_cool);
+    check("tint: cool colour has red above blue at grey 160",
+          rgb[0] > rgb[2] && rgb[0] > rgb[1], detail);
+    snprintf(detail, sizeof(detail), "B-V -0.4 gap=%.1f B-V 2.0 gap=%.1f",
+             (double)gap_blue_white, (double)gap_cool);
+    check("tint: chroma gap at the cool end of the colour sweep is at least 100 channels",
+          gap_cool >= TINT_CHROMA_GAP_MIN, detail);
+
+    /* The two sides of the fit's branch join, at one grey: red non-decreasing and blue
+     * non-increasing as the colour index warms, and every channel of the colours up to
+     * B-V 2.0 clear of the 0 and 255 bounds it has no reason to reach. */
+    for (i = 0; i < 2; ++i) {
+        const float *sweep = (i == 0) ? TINT_COOL_SWEEP : TINT_WARM_SWEEP;
+        const size_t count = (i == 0) ? sizeof(TINT_COOL_SWEEP) / sizeof(TINT_COOL_SWEEP[0])
+                                      : sizeof(TINT_WARM_SWEEP) / sizeof(TINT_WARM_SWEEP[0]);
+        uint8_t previous[3];
+        int have_previous = 0;
+
+        for (j = 0; j < count; ++j) {
+            starfield_bv_to_rgb(sweep[j], TINT_GREY_MID, rgb);
+            print_tint_case(sweep[j], TINT_GREY_MID, rgb);
+            if (have_previous && (rgb[0] < previous[0] || rgb[2] > previous[2])) {
+                monotone = 0;
+                snprintf(detail, sizeof(detail),
+                         "B-V %.2f r=%u b=%u after B-V %.2f r=%u b=%u",
+                         (double)sweep[j], (unsigned)rgb[0], (unsigned)rgb[2],
+                         (double)sweep[j - 1], (unsigned)previous[0], (unsigned)previous[2]);
+                check("tint: red is non-decreasing and blue non-increasing along each side of the colour sweep",
+                      0, detail);
+            }
+            if (fabsf(sweep[j]) <= TINT_COOL_EDGE && tint_on_bound(rgb)) {
+                fits_bounds = 0;
+                snprintf(detail, sizeof(detail), "B-V %.2f at grey 160 hits a bound: r=%u g=%u b=%u",
+                         (double)sweep[j], (unsigned)rgb[0], (unsigned)rgb[1], (unsigned)rgb[2]);
+                check("tint: colours up to B-V 2.0 at grey 160 keep every channel off the 0 and 255 bounds",
+                      0, detail);
+            }
+            previous[0] = rgb[0];
+            previous[1] = rgb[1];
+            previous[2] = rgb[2];
+            have_previous = 1;
+        }
+    }
+    if (monotone) {
+        snprintf(detail, sizeof(detail), "%d samples on the cool side, %d on the warm side",
+                 (int)(sizeof(TINT_COOL_SWEEP) / sizeof(TINT_COOL_SWEEP[0])),
+                 (int)(sizeof(TINT_WARM_SWEEP) / sizeof(TINT_WARM_SWEEP[0])));
+        check("tint: red is non-decreasing and blue non-increasing along each side of the colour sweep",
+              1, detail);
+    }
+    if (fits_bounds) {
+        snprintf(detail, sizeof(detail),
+                 "every B-V from -2.0 to 2.0 of the sweep sits strictly inside 0..255 at grey 160");
+        check("tint: colours up to B-V 2.0 at grey 160 keep every channel off the 0 and 255 bounds",
+              1, detail);
+    }
+
+    /* The grey ramp at fixed colours: the luma never rises past the grey it was given,
+     * stays within a unit of it whenever the tint fits, drops below it only where a
+     * channel had to be clamped at 255, and never goes backwards along the ramp. */
+    for (i = 0; i < sizeof(TINT_RAMP_COLOURS) / sizeof(TINT_RAMP_COLOURS[0]); ++i) {
+        previous_luma = -1.0f;
+        for (j = 0; j < sizeof(TINT_GREY_RAMP) / sizeof(TINT_GREY_RAMP[0]); ++j) {
+            float grey = TINT_GREY_RAMP[j];
+
+            starfield_bv_to_rgb(TINT_RAMP_COLOURS[i], grey, rgb);
+            print_tint_case(TINT_RAMP_COLOURS[i], grey, rgb);
+            luma = tint_luma(rgb);
+            if (grey == TINT_GREY_BLACK && (rgb[0] != 0u || rgb[1] != 0u || rgb[2] != 0u)) {
+                black_ok = 0;
+                snprintf(detail, sizeof(detail), "B-V %.2f at grey 0: r=%u g=%u b=%u",
+                         (double)TINT_RAMP_COLOURS[i], (unsigned)rgb[0], (unsigned)rgb[1],
+                         (unsigned)rgb[2]);
+                check("tint: a star at grey 0 is black at every colour", 0, detail);
+            }
+            if (luma > grey + TINT_LUMA_EPS) {
+                luma_band = 0;
+                snprintf(detail, sizeof(detail), "B-V %.2f grey=%.1f luma=%.3f",
+                         (double)TINT_RAMP_COLOURS[i], (double)grey, (double)luma);
+                check("tint: luma never rises more than 1 above the grey the star is drawn at",
+                      0, detail);
+            }
+            if (!tint_clamped_at_top(rgb) && fabsf(luma - grey) > TINT_LUMA_EPS) {
+                fitted_band = 0;
+                snprintf(detail, sizeof(detail), "B-V %.2f grey=%.1f luma=%.3f r=%u g=%u b=%u",
+                         (double)TINT_RAMP_COLOURS[i], (double)grey, (double)luma,
+                         (unsigned)rgb[0], (unsigned)rgb[1], (unsigned)rgb[2]);
+                check("tint: a tint that fits its grey keeps luma within 1 of grey", 0, detail);
+            }
+            if (tint_clamped_at_top(rgb) && (luma > grey + TINT_LUMA_EPS
+                                             || grey - luma > TINT_LUMA_DROP_MAX)) {
+                drop_band = 0;
+                snprintf(detail, sizeof(detail), "B-V %.2f grey=%.1f luma=%.3f r=%u g=%u b=%u",
+                         (double)TINT_RAMP_COLOURS[i], (double)grey, (double)luma,
+                         (unsigned)rgb[0], (unsigned)rgb[1], (unsigned)rgb[2]);
+                check("tint: a tint clamped at 255 stays at most 50 under its grey", 0, detail);
+            }
+            if (j > 0 && luma < previous_luma) {
+                ramp_luma_monotone = 0;
+                snprintf(detail, sizeof(detail),
+                         "B-V %.2f grey=%.1f luma=%.3f below grey=%.1f luma=%.3f",
+                         (double)TINT_RAMP_COLOURS[i], (double)grey, (double)luma,
+                         (double)TINT_GREY_RAMP[j - 1], (double)previous_luma);
+                check("tint: luma is non-decreasing along the grey ramp at a fixed colour", 0, detail);
+            }
+            previous_luma = luma;
+        }
+    }
+    if (black_ok) {
+        snprintf(detail, sizeof(detail), "all %d ramp colours print 0 0 0 at grey 0",
+                 (int)(sizeof(TINT_RAMP_COLOURS) / sizeof(TINT_RAMP_COLOURS[0])));
+        check("tint: a star at grey 0 is black at every colour", 1, detail);
+    }
+    if (luma_band) {
+        check("tint: luma never rises more than 1 above the grey the star is drawn at", 1,
+              "60 ramp samples measured against their grey");
+    }
+    if (fitted_band) {
+        check("tint: a tint that fits its grey keeps luma within 1 of grey", 1,
+              "every ramp sample with no channel at 255");
+    }
+    if (drop_band) {
+        check("tint: a tint clamped at 255 stays at most 50 under its grey", 1,
+              "every ramp sample with a channel at 255");
+    }
+    if (ramp_luma_monotone) {
+        check("tint: luma is non-decreasing along the grey ramp at a fixed colour", 1,
+              "11 steps per colour, 5 colours");
+    }
+
+    /* Out of the packed range: a colour index past either end takes the colour of that
+     * end exactly -- the same rule the magnitude layer applies to magnitudes -- and the
+     * colour it takes is still the colour of that end, not a grey or the other end's. */
+    starfield_bv_to_rgb(TINT_BV_RANGE_MIN, TINT_GREY_TOP, low_end);
+    starfield_bv_to_rgb(-5.0f, TINT_GREY_TOP, rgb);
+    print_tint_case(-5.0f, TINT_GREY_TOP, rgb);
+    snprintf(detail, sizeof(detail), "B-V -5: r=%u g=%u b=%u, B-V -0.4: r=%u g=%u b=%u",
+             (unsigned)rgb[0], (unsigned)rgb[1], (unsigned)rgb[2],
+             (unsigned)low_end[0], (unsigned)low_end[1], (unsigned)low_end[2]);
+    check("tint: a colour index below the packed range gives the colour of the low end",
+          rgb[0] == low_end[0] && rgb[1] == low_end[1] && rgb[2] == low_end[2]
+              && low_end[2] > low_end[0], detail);
+
+    starfield_bv_to_rgb(TINT_BV_RANGE_MAX, TINT_GREY_TOP, high_end);
+    starfield_bv_to_rgb(9.0f, TINT_GREY_TOP, rgb);
+    print_tint_case(9.0f, TINT_GREY_TOP, rgb);
+    snprintf(detail, sizeof(detail), "B-V 9: r=%u g=%u b=%u, B-V 4: r=%u g=%u b=%u",
+             (unsigned)rgb[0], (unsigned)rgb[1], (unsigned)rgb[2],
+             (unsigned)high_end[0], (unsigned)high_end[1], (unsigned)high_end[2]);
+    check("tint: a colour index above the packed range gives the colour of the high end",
+          rgb[0] == high_end[0] && rgb[1] == high_end[1] && rgb[2] == high_end[2]
+              && high_end[0] > high_end[2], detail);
+
+    /* The NaN sentinel of a star BSC5 gives no colour index for. */
+    starfield_bv_to_rgb(NAN, TINT_GREY_MID, rgb);
+    print_tint_case(NAN, TINT_GREY_MID, rgb);
+    snprintf(detail, sizeof(detail), "NaN at grey 160: r=%u g=%u b=%u",
+             (unsigned)rgb[0], (unsigned)rgb[1], (unsigned)rgb[2]);
+    check("tint: a NaN colour index gives three channels equal to grey",
+          tint_channels_equal(rgb) && rgb[0] == (uint8_t)TINT_GREY_MID, detail);
+
+    /* Out of the 8-bit range a grey has to be inside.  Both ends take the value of the
+     * end they are past, as the two clamps above do: a grey below 0 has no brightness
+     * for the black-floor cap to divide by, and a grey above 255 is not a star the
+     * frame buffer can hold -- it gets the colour grey 255 gets, byte for byte. */
+    starfield_bv_to_rgb(TINT_RAMP_COLOURS[2], -20.0f, rgb);
+    print_tint_case(TINT_RAMP_COLOURS[2], -20.0f, rgb);
+    snprintf(detail, sizeof(detail), "B-V 1.5 at grey -20: r=%u g=%u b=%u",
+             (unsigned)rgb[0], (unsigned)rgb[1], (unsigned)rgb[2]);
+    check("tint: a grey below the 8-bit range is clamped to black",
+          rgb[0] == 0u && rgb[1] == 0u && rgb[2] == 0u, detail);
+
+    starfield_bv_to_rgb(TINT_RAMP_COLOURS[2], 300.0f, rgb);
+    print_tint_case(TINT_RAMP_COLOURS[2], 300.0f, rgb);
+    starfield_bv_to_rgb(TINT_RAMP_COLOURS[2], TINT_GREY_TOP, white_end);
+    snprintf(detail, sizeof(detail), "B-V 1.5 at grey 300: r=%u g=%u b=%u, at grey 255: "
+             "r=%u g=%u b=%u",
+             (unsigned)rgb[0], (unsigned)rgb[1], (unsigned)rgb[2],
+             (unsigned)white_end[0], (unsigned)white_end[1], (unsigned)white_end[2]);
+    check("tint: a grey above the 8-bit range is clamped to the colour of grey 255",
+          rgb[0] == white_end[0] && rgb[1] == white_end[1] && rgb[2] == white_end[2]
+              && tint_clamped_at_top(white_end), detail);
+}
+
+/* Prints one fixed B-V colour case as a `bvcase` data row the host oracle gate parses: a
+ * NaN colour index prints bv=nan because %.6f of a NaN is not a number a gate can read
+ * back.  This row carries no check() call, so the render gate's check counter is unmoved. */
+static void print_bv_case(const char *name, float bv, float grey, const uint8_t rgb[3])
+{
+    if (isnan(bv)) {
+        printf("bvcase name=%s bv=nan grey=%.6f r=%u g=%u b=%u\n", name,
+               (double)grey, (unsigned)rgb[0], (unsigned)rgb[1], (unsigned)rgb[2]);
+    } else {
+        printf("bvcase name=%s bv=%.6f grey=%.6f r=%u g=%u b=%u\n", name,
+               (double)bv, (double)grey, (unsigned)rgb[0], (unsigned)rgb[1], (unsigned)rgb[2]);
+    }
+}
+
+/* The fixed set the host oracle gate compares against its own double reference: a finite
+ * blue-white and a finite orange-red at a mid grey, the two ends of the packed B-V range
+ * at the top grey (where the fixed chroma boost saturates a channel), two colour indices
+ * past either end of the range (which take the colour of the end they are past), and the
+ * NaN sentinel at the top grey (which gives white). */
+static void test_bv_oracle_rows(void)
+{
+    uint8_t rgb[3];
+
+    starfield_bv_to_rgb(TINT_BV_RANGE_MIN, TINT_GREY_MID, rgb);
+    print_bv_case("blue_white", TINT_BV_RANGE_MIN, TINT_GREY_MID, rgb);
+
+    starfield_bv_to_rgb(TINT_COOL_EDGE, TINT_GREY_MID, rgb);
+    print_bv_case("orange_red", TINT_COOL_EDGE, TINT_GREY_MID, rgb);
+
+    starfield_bv_to_rgb(TINT_BV_RANGE_MIN, TINT_GREY_TOP, rgb);
+    print_bv_case("bv_low", TINT_BV_RANGE_MIN, TINT_GREY_TOP, rgb);
+
+    starfield_bv_to_rgb(TINT_BV_RANGE_MAX, TINT_GREY_TOP, rgb);
+    print_bv_case("bv_high", TINT_BV_RANGE_MAX, TINT_GREY_TOP, rgb);
+
+    starfield_bv_to_rgb(-5.0f, TINT_GREY_TOP, rgb);
+    print_bv_case("clamp_low", -5.0f, TINT_GREY_TOP, rgb);
+
+    starfield_bv_to_rgb(9.0f, TINT_GREY_TOP, rgb);
+    print_bv_case("clamp_high", 9.0f, TINT_GREY_TOP, rgb);
+
+    starfield_bv_to_rgb(NAN, TINT_GREY_TOP, rgb);
+    print_bv_case("nan", NAN, TINT_GREY_TOP, rgb);
+}
+
+/* ---- luma order (starfield_luma_order_pass) ------------------------------------- */
+
+/* The magnitude sweep the draw table would be built from, and the colours it is walked
+ * with: the sweep steps over the whole packed magnitude range in 0.25 steps, and the
+ * colours cycle through the ends of the packed B-V range, the near-neutral point, both
+ * saturating warm colours and the clamp edge, so that a pair of adjacent records is a
+ * pair of different colours at almost every step. */
+#define LUMA_ORDER_SWEEP_COUNT 27
+#define LUMA_ORDER_SWEEP_STEP 0.25f
+static const float LUMA_ORDER_SWEEP_BVS[10] = {
+    -0.4f, 0.47f, 1.5f, 2.0f, 4.0f, -0.2f, 0.1f, 1.0f, 2.5f, 3.86f,
+};
+/* The tail of the sweep -- the faintest six magnitudes at colours whose tint fits its
+ * grey -- as a draw array of its own: its lumas are already in the order its greys give
+ * it, so the pass has no reason to touch it. */
+#define LUMA_ORDER_ORDERED_COUNT 6
+static const int LUMA_ORDER_ORDERED_GREYS[LUMA_ORDER_ORDERED_COUNT] = {
+    132, 126, 120, 114, 108, 102,
+};
+static const float LUMA_ORDER_ORDERED_BVS[LUMA_ORDER_ORDERED_COUNT] = {
+    -0.4f, 0.47f, 1.5f, 2.0f, 4.0f, -0.2f,
+};
+/* The grey ramp of the magnitude layer, restated from rom/main.c's grey_level so the
+ * harness can build the records that table builds. */
+#define LUMA_ORDER_GREY_MIN 96
+#define LUMA_ORDER_GREY_MAX 255
+/* Three stars the magnitude layer sized alike -- one grey, as two stars of the same point
+ * size share it in the draw table -- at B-V values a twentieth of a colour index apart, all
+ * three clamped at 255.  Each sits under the one a step fainter by *less* than
+ * STARFIELD_LUMA_ORDER_TOLERANCE, so a walk that compares a record only with its immediate
+ * fainter neighbour has nothing to repair, while the brightest of the three sits more than one
+ * LSB under the faintest: the pair docs/specs/N64P-10-prd.yaml "Brightness ordering" also
+ * names, and the accumulation of neighbour-band dips that a neighbour-only repair misses. */
+#define LUMA_ORDER_CHAIN_COUNT 3
+#define LUMA_ORDER_CHAIN_GREY 250
+static const float LUMA_ORDER_CHAIN_BVS[LUMA_ORDER_CHAIN_COUNT] = {1.65f, 1.6f, 1.55f};
+
+static int luma_order_case_index;
+
+/* Prints one luma-order case as a `lumaorder` data row the render gate parses and
+ * compares with its own double pass over the same records.  The before channels are the
+ * ones starfield_bv_to_rgb wrote, the after channels the ones the pass left. */
+static void print_luma_order_case(const char *kind, float vmag, float bv, float size,
+                                  const struct star_colour_record *before,
+                                  const struct star_colour_record *after)
+{
+    printf("lumaorder kind=%s case=%d vmag=%.6f bv=%.6f size=%.6f grey=%d "
+           "before=%u,%u,%u after=%u,%u,%u luma_before=%.6f luma_after=%.6f\n",
+           kind, luma_order_case_index, (double)vmag, (double)bv, (double)size, after->grey,
+           (unsigned)before->rgb[0], (unsigned)before->rgb[1], (unsigned)before->rgb[2],
+           (unsigned)after->rgb[0], (unsigned)after->rgb[1], (unsigned)after->rgb[2],
+           (double)tint_luma(before->rgb), (double)tint_luma(after->rgb));
+    ++luma_order_case_index;
+}
+
+/* The grey rom/main.c's grey_level gives a drawn star, from the size
+ * starfield_magnitude_scale gave it. */
+static int luma_order_grey(float size)
+{
+    float fraction = (size - 1.0f) * 0.5f;
+
+    if (fraction < 0.0f) {
+        fraction = 0.0f;
+    }
+    if (fraction > 1.0f) {
+        fraction = 1.0f;
+    }
+    return (int)((float)LUMA_ORDER_GREY_MIN
+                 + fraction * (float)(LUMA_ORDER_GREY_MAX - LUMA_ORDER_GREY_MIN));
+}
+
+static int luma_order_channels_equal(const struct star_colour_record *a,
+                                     const struct star_colour_record *b)
+{
+    return a->rgb[0] == b->rgb[0] && a->rgb[1] == b->rgb[1] && a->rgb[2] == b->rgb[2];
+}
+
+static int luma_order_channel_difference(int channel, int grey)
+{
+    int deviation = channel - grey;
+
+    return deviation < 0 ? -deviation : deviation;
+}
+
+/* How far a record's furthest channel sits from its grey, in channels: the size of its
+ * chroma, which a repair has to make strictly smaller. */
+static int luma_order_chroma(const struct star_colour_record *record)
+{
+    int spread = luma_order_channel_difference((int)record->rgb[0], record->grey);
+    int green = luma_order_channel_difference((int)record->rgb[1], record->grey);
+    int blue = luma_order_channel_difference((int)record->rgb[2], record->grey);
+
+    if (green > spread) {
+        spread = green;
+    }
+    if (blue > spread) {
+        spread = blue;
+    }
+    return spread;
+}
+
+/* Whether a repaired channel moved toward the record's grey and stopped there: it stays
+ * between the colour it started at and the grey, which is the same as saying the repair
+ * shrank that channel's deviation from grey and never carried it past the grey to the
+ * other side. */
+static int luma_order_channel_towards_grey(int before, int grey, int after)
+{
+    if (before > grey) {
+        return after >= grey && after <= before;
+    }
+    if (before < grey) {
+        return after <= grey && after >= before;
+    }
+    return after == grey;
+}
+
+static void test_luma_order(void)
+{
+    struct star_colour_record sweep[LUMA_ORDER_SWEEP_COUNT];
+    struct star_colour_record started[LUMA_ORDER_SWEEP_COUNT];
+    float sizes[LUMA_ORDER_SWEEP_COUNT];
+    float bv[LUMA_ORDER_SWEEP_COUNT];
+    struct star_colour_record ordered[LUMA_ORDER_ORDERED_COUNT];
+    struct star_colour_record ordered_start[LUMA_ORDER_ORDERED_COUNT];
+    struct star_colour_record pair[2];
+    struct star_colour_record pair_start[2];
+    struct star_colour_record single[1];
+    struct star_colour_record single_start[1];
+    struct star_colour_record chain[LUMA_ORDER_CHAIN_COUNT];
+    struct star_colour_record chain_start[LUMA_ORDER_CHAIN_COUNT];
+    char detail[400];
+    char repair_detail[160];
+    char rising_detail[160];
+    char pair_detail[160];
+    char unchanged_detail[160];
+    char chain_detail[240];
+    char chain_fix_detail[240];
+    int changed = 0;
+    int nudged = 0;
+    int repair_local = 1;
+    int rising = 0;
+    int size_rising = 0;
+    int pair_fixed = 1;
+    int unchanged_local = 1;
+    int chain_witness = 1;
+    int chain_fixed = 1;
+    int a;
+    int b;
+    int i;
+
+    for (i = 0; i < LUMA_ORDER_SWEEP_COUNT; ++i) {
+        float vmag = LUMA_ORDER_SWEEP_STEP * (float)i;
+        int j = i % 10;
+
+        bv[i] = LUMA_ORDER_SWEEP_BVS[j];
+        sizes[i] = starfield_magnitude_scale(vmag);
+        sweep[i].grey = luma_order_grey(sizes[i]);
+        starfield_bv_to_rgb(bv[i], (float)sweep[i].grey, sweep[i].rgb);
+        started[i] = sweep[i];
+    }
+
+    starfield_luma_order_pass(LUMA_ORDER_SWEEP_COUNT, sweep);
+
+    for (i = 0; i < LUMA_ORDER_SWEEP_COUNT; ++i) {
+        print_luma_order_case("sweep", LUMA_ORDER_SWEEP_STEP * (float)i, bv[i], sizes[i],
+                              &started[i], &sweep[i]);
+
+        if (!luma_order_channels_equal(&started[i], &sweep[i])) {
+            float before_luma = tint_luma(started[i].rgb);
+            float after_luma = tint_luma(sweep[i].rgb);
+
+            ++changed;
+            ++nudged;
+            /* A repair may only move channels toward the grey the record keeps, and the
+             * luma it raises has to stay at or under that grey. */
+            if (sweep[i].grey != started[i].grey
+                || !luma_order_channel_towards_grey(started[i].rgb[0], started[i].grey,
+                                                    sweep[i].rgb[0])
+                || !luma_order_channel_towards_grey(started[i].rgb[1], started[i].grey,
+                                                    sweep[i].rgb[1])
+                || !luma_order_channel_towards_grey(started[i].rgb[2], started[i].grey,
+                                                    sweep[i].rgb[2])
+                || luma_order_chroma(&sweep[i]) >= luma_order_chroma(&started[i])
+                || after_luma <= before_luma
+                || after_luma > (float)started[i].grey + STARFIELD_LUMA_ORDER_TOLERANCE) {
+                repair_local = 0;
+                snprintf(repair_detail, sizeof(repair_detail),
+                         "case %d grey %d: %u,%u,%u -> %u,%u,%u luma %.6f -> %.6f chroma %d -> %d",
+                         i, started[i].grey,
+                         (unsigned)started[i].rgb[0], (unsigned)started[i].rgb[1],
+                         (unsigned)started[i].rgb[2],
+                         (unsigned)sweep[i].rgb[0], (unsigned)sweep[i].rgb[1],
+                         (unsigned)sweep[i].rgb[2],
+                         (double)before_luma, (double)after_luma,
+                         luma_order_chroma(&started[i]), luma_order_chroma(&sweep[i]));
+            }
+        }
+    }
+
+    /* Held to no rise at all, which is stricter than the STARFIELD_LUMA_ORDER_TOLERANCE band
+     * the pass is allowed to leave a pair inside: this sweep's pairs are nowhere near that
+     * band, so a dip of even one luma here means the pass stopped repairing early. */
+    for (i = 0; i + 1 < LUMA_ORDER_SWEEP_COUNT; ++i) {
+        float brighter = tint_luma(sweep[i].rgb);
+        float fainter = tint_luma(sweep[i + 1].rgb);
+
+        if (fainter > brighter) {
+            rising = 1;
+            snprintf(rising_detail, sizeof(rising_detail),
+                     "case %d (B-V %.6f, grey %d) luma %.6f under case %d (B-V %.6f, grey %d) "
+                     "luma %.6f",
+                     i, (double)bv[i], sweep[i].grey, (double)brighter, i + 1, (double)bv[i + 1],
+                     sweep[i + 1].grey, (double)fainter);
+        }
+        if (sizes[i + 1] > sizes[i]) {
+            size_rising = 1;
+        }
+    }
+
+    /* A tail of the draw table that needs no repair at all: the faintest six magnitudes
+     * of the sweep at colours whose tint fits its grey, whose lumas are already in the
+     * order their greys give them.  The pass has to leave every one of them byte for
+     * byte as starfield_bv_to_rgb wrote it, and a one-record array is nothing to walk. */
+    for (i = 0; i < LUMA_ORDER_ORDERED_COUNT; ++i) {
+        ordered[i].grey = LUMA_ORDER_ORDERED_GREYS[i];
+        starfield_bv_to_rgb(LUMA_ORDER_ORDERED_BVS[i], (float)LUMA_ORDER_ORDERED_GREYS[i],
+                            ordered[i].rgb);
+        ordered_start[i] = ordered[i];
+    }
+    for (i = 0; i + 1 < LUMA_ORDER_ORDERED_COUNT; ++i) {
+        if (tint_luma(ordered[i + 1].rgb) > tint_luma(ordered[i].rgb)
+            + STARFIELD_LUMA_ORDER_TOLERANCE) {
+            unchanged_local = 0;
+            snprintf(unchanged_detail, sizeof(unchanged_detail),
+                     "the test array was not already ordered at case %d", i);
+        }
+    }
+    single[0].grey = 240;
+    starfield_bv_to_rgb(2.5f, 240.0f, single[0].rgb);
+    single_start[0] = single[0];
+
+    starfield_luma_order_pass(LUMA_ORDER_ORDERED_COUNT, ordered);
+    starfield_luma_order_pass(1, single);
+
+    for (i = 0; i < LUMA_ORDER_ORDERED_COUNT; ++i) {
+        print_luma_order_case("ordered", 0.0f, LUMA_ORDER_ORDERED_BVS[i], 0.0f,
+                              &ordered_start[i], &ordered[i]);
+        if (!luma_order_channels_equal(&ordered_start[i], &ordered[i])) {
+            unchanged_local = 0;
+            snprintf(unchanged_detail, sizeof(unchanged_detail),
+                     "case %d grey %d: %u,%u,%u -> %u,%u,%u",
+                     i, ordered[i].grey,
+                     (unsigned)ordered_start[i].rgb[0], (unsigned)ordered_start[i].rgb[1],
+                     (unsigned)ordered_start[i].rgb[2],
+                     (unsigned)ordered[i].rgb[0], (unsigned)ordered[i].rgb[1],
+                     (unsigned)ordered[i].rgb[2]);
+        }
+    }
+    if (!luma_order_channels_equal(&single_start[0], &single[0])) {
+        unchanged_local = 0;
+        snprintf(unchanged_detail, sizeof(unchanged_detail), "a one-record array was rewritten");
+    }
+    print_luma_order_case("single", 0.0f, 2.5f, 0.0f, &single_start[0], &single[0]);
+
+    /* The case the luma ordering exists for, taken on its own: a blue-white star at the
+     * top of the grey ramp, whose blue channel cannot fit 255, next to the near-neutral
+     * star one step fainter.  Before the pass the brighter of the two is the dimmer one;
+     * after it the order holds and the blue-white star kept its grey. */
+    pair[0].grey = LUMA_ORDER_GREY_MAX;
+    starfield_bv_to_rgb(-0.4f, (float)LUMA_ORDER_GREY_MAX, pair[0].rgb);
+    pair[1].grey = 248;
+    starfield_bv_to_rgb(0.47f, 248.0f, pair[1].rgb);
+    pair_start[0] = pair[0];
+    pair_start[1] = pair[1];
+    starfield_luma_order_pass(2, pair);
+    print_luma_order_case("blue", 0.0f, -0.4f, 0.0f, &pair_start[0], &pair[0]);
+    print_luma_order_case("neighbour", 0.0f, 0.47f, 0.0f, &pair_start[1], &pair[1]);
+    {
+        float before = tint_luma(pair_start[0].rgb);
+        float neighbour = tint_luma(pair_start[1].rgb);
+        float after = tint_luma(pair[0].rgb);
+
+        snprintf(pair_detail, sizeof(pair_detail),
+                 "blue-white %u,%u,%u luma %.6f -> %u,%u,%u luma %.6f against neighbour "
+                 "%u,%u,%u luma %.6f",
+                 (unsigned)pair_start[0].rgb[0], (unsigned)pair_start[0].rgb[1],
+                 (unsigned)pair_start[0].rgb[2], (double)before,
+                 (unsigned)pair[0].rgb[0], (unsigned)pair[0].rgb[1], (unsigned)pair[0].rgb[2],
+                 (double)after,
+                 (unsigned)pair[1].rgb[0], (unsigned)pair[1].rgb[1], (unsigned)pair[1].rgb[2],
+                 (double)neighbour);
+        if (!(before + STARFIELD_LUMA_ORDER_TOLERANCE < neighbour
+              && after >= neighbour - STARFIELD_LUMA_ORDER_TOLERANCE
+              && !luma_order_channels_equal(&pair_start[0], &pair[0])
+              && luma_order_channel_towards_grey(pair_start[0].rgb[0], pair[0].grey,
+                                                 pair[0].rgb[0])
+              && luma_order_channel_towards_grey(pair_start[0].rgb[1], pair[0].grey,
+                                                 pair[0].rgb[1])
+              && luma_order_channel_towards_grey(pair_start[0].rgb[2], pair[0].grey,
+                                                 pair[0].rgb[2])
+              && luma_order_channels_equal(&pair_start[1], &pair[1]))) {
+            pair_fixed = 0;
+        }
+    }
+
+    /* The accumulation witness: the three records of one grey whose every neighbour pair sits
+     * inside the rounding band -- so a repair that looks only at the immediate neighbour is
+     * never asked to run on them -- and whose outer pair does not. */
+    for (i = 0; i < LUMA_ORDER_CHAIN_COUNT; ++i) {
+        chain[i].grey = LUMA_ORDER_CHAIN_GREY;
+        starfield_bv_to_rgb(LUMA_ORDER_CHAIN_BVS[i], (float)LUMA_ORDER_CHAIN_GREY, chain[i].rgb);
+        chain_start[i] = chain[i];
+    }
+    snprintf(chain_detail, sizeof(chain_detail), "%d records at grey %d, B-V 1.65 / 1.60 / 1.55",
+             LUMA_ORDER_CHAIN_COUNT, LUMA_ORDER_CHAIN_GREY);
+    snprintf(chain_fix_detail, sizeof(chain_fix_detail),
+             "%d records at grey %d, B-V 1.65 / 1.60 / 1.55",
+             LUMA_ORDER_CHAIN_COUNT, LUMA_ORDER_CHAIN_GREY);
+    for (i = 0; i + 1 < LUMA_ORDER_CHAIN_COUNT; ++i) {
+        float rise = tint_luma(chain_start[i + 1].rgb) - tint_luma(chain_start[i].rgb);
+
+        if (!(rise > 0.0f && rise < STARFIELD_LUMA_ORDER_TOLERANCE)) {
+            chain_witness = 0;
+            snprintf(chain_detail, sizeof(chain_detail),
+                     "chain case %d -> %d rises %.6f, which is not inside the neighbour band",
+                     i, i + 1, (double)rise);
+        }
+    }
+    {
+        float outer = tint_luma(chain_start[LUMA_ORDER_CHAIN_COUNT - 1].rgb)
+                    - tint_luma(chain_start[0].rgb);
+
+        if (outer <= STARFIELD_LUMA_ORDER_TOLERANCE) {
+            chain_witness = 0;
+            snprintf(chain_detail, sizeof(chain_detail),
+                     "chain outer pair rises %.6f, which is not past the neighbour band",
+                     (double)outer);
+        }
+    }
+
+    starfield_luma_order_pass(LUMA_ORDER_CHAIN_COUNT, chain);
+
+    for (i = 0; i < LUMA_ORDER_CHAIN_COUNT; ++i) {
+        print_luma_order_case("chain", 0.0f, LUMA_ORDER_CHAIN_BVS[i], 0.0f,
+                              &chain_start[i], &chain[i]);
+    }
+    for (a = 0; a < LUMA_ORDER_CHAIN_COUNT; ++a) {
+        for (b = a + 1; b < LUMA_ORDER_CHAIN_COUNT; ++b) {
+            float brighter = tint_luma(chain[a].rgb);
+            float fainter = tint_luma(chain[b].rgb);
+
+            if (fainter > brighter + STARFIELD_LUMA_ORDER_TOLERANCE) {
+                chain_fixed = 0;
+                snprintf(chain_fix_detail, sizeof(chain_fix_detail),
+                         "case %d (B-V %.2f) luma %.6f is under case %d (B-V %.2f) luma %.6f at"
+                         " grey %d: the pair is %.6f apart, past the %.6f band",
+                         a, (double)LUMA_ORDER_CHAIN_BVS[a], (double)brighter,
+                         b, (double)LUMA_ORDER_CHAIN_BVS[b], (double)fainter,
+                         LUMA_ORDER_CHAIN_GREY, (double)(fainter - brighter),
+                         (double)STARFIELD_LUMA_ORDER_TOLERANCE);
+            }
+        }
+    }
+
+    check("luma order: luma never rises from a brighter record to its fainter neighbour",
+          !rising, rising_detail);
+    snprintf(detail, sizeof(detail), "27 sizes from starfield_magnitude_scale over 0.0 .. 6.5");
+    check("luma order: the point sizes of the sweep never rise along it", !size_rising, detail);
+    snprintf(detail, sizeof(detail), "%d of %d records nudged", nudged, LUMA_ORDER_SWEEP_COUNT);
+    check("luma order: a clamped blue-white record is nudged up to its neighbour's luma",
+          pair_fixed && nudged > 0, detail);
+    check("luma order: a repaired record keeps its grey and only moves its channels toward it",
+          repair_local, repair_detail);
+    snprintf(detail, sizeof(detail), "%d of %d sweep records left byte for byte unchanged: %s",
+             LUMA_ORDER_SWEEP_COUNT - changed, LUMA_ORDER_SWEEP_COUNT, unchanged_detail);
+    check("luma order: records that need no repair come out byte for byte unchanged",
+          unchanged_local, detail);
+    check("luma order: a run of neighbour-band dips at one grey is a witness to accumulation",
+          chain_witness, chain_detail);
+    check("luma order: no brighter record is dimmer than any fainter record by a LSB or more",
+          chain_fixed, chain_fix_detail);
+}
+
 static void test_apply_view(void)
+
 {
     struct star_view view;
     char detail[192];
@@ -429,6 +1223,9 @@ int main(void)
     test_cull();
     test_off_screen();
     test_magnitude();
+    test_tint();
+    test_bv_oracle_rows();
+    test_luma_order();
     test_apply_view();
 
     printf("render harness checks %d failures %d\n", checks, failures);
