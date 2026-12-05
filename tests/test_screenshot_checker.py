@@ -1159,9 +1159,10 @@ def test_calibration_band_keeps_the_gate_non_vacuous(
 def test_fixtures_stay_out_of_git(fixture_dir: Path, known_good_png: Path) -> None:
     """Every fixture PNG the gate writes is build output the .gitignore already ignores.
 
-    The PRD's data_model records fixtures as generated, never committed: no PNG is
-    tracked in this repository, and none of the files written here can be committed
-    without a .gitignore change.
+    The PRD's data_model records fixtures as generated, never committed: none of the
+    files written here can be committed without a .gitignore change. The single PNG
+    the repository may track is the README's hand-picked docs/screenshot.png; every
+    other tracked PNG is a violation of this rule.
     """
     probe = fixture_dir / "probe.png"
     probe.write_bytes(_png(2, 2, bytes(_canvas(2, 2, 0))))
@@ -1181,5 +1182,10 @@ def test_fixtures_stay_out_of_git(fixture_dir: Path, known_good_png: Path) -> No
         ["git", "ls-files", "*.png"], cwd=ROOT, capture_output=True, text=True, check=False
     )
     assert tracked.returncode == 0, tracked.stderr
-    assert not tracked.stdout.strip(), f"a PNG is tracked in git: {tracked.stdout}"
+    # The one PNG this repository may track is the README's hand-picked screenshot of
+    # the current ROM (docs/screenshot.png, documentation, not a fixture): every PNG
+    # the gates write is still build output and must stay untracked.
+    assert tracked.stdout.strip() in ("", "docs/screenshot.png"), (
+        f"a PNG other than docs/screenshot.png is tracked in git: {tracked.stdout}"
+    )
 

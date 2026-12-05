@@ -2,8 +2,12 @@
 
 One leaf module pins the observing site for the whole model: every body module
 takes an :class:`Observer` instead of carrying its own copy of the Beacon
-numbers, so the site can only be wrong in one place.  It imports nothing from
-the rest of the package except :mod:`skymodel.precision` (which is itself a
+numbers, so the site can only be wrong in one place.  The site is a project
+default, not a property of the app: ``BEACON`` is the committed example site, and
+changing it here (the C library mirrors it in ``src/sky/observer.c``) or
+constructing your own :class:`Observer` renders the sky from your own location.
+
+It imports nothing from the rest of the package except :mod:`skymodel.precision` (which is itself a
 leaf), so importing it costs no catalog, no ephemeris and no Skyfield.
 
 Longitude convention — the one ``timeutils.lst_hours`` depends on

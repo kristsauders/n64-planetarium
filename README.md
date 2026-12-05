@@ -1,20 +1,54 @@
 # N64 Planetarium
 
-A planetarium app for the Nintendo 64: the real sky over Beacon, NY
-(41.4897° N, -73.9713° east-positive, 60 m), with time travel, twilight and
-constellations. Built with libdragon; runs on an EverDrive 64 X7 and in the ares
-emulator.
+A planetarium app for the Nintendo 64: the real sky — Sun, Moon, planets, 8,355 stars
+with their true B-V colours, constellation stick figures, twilight — with time travel.
+Built with [libdragon](https://github.com/DragonMinded/libdragon); runs on an EverDrive
+64 X7 and in the ares emulator. The host side is a Python reference model (checked
+against Skyfield + JPL DE421) and a portable single-precision C library that both the
+ROM and the host tests share.
+
+![The ROM's opening view under ares: B-V-coloured stars and constellation lines, 16.7 ms per frame](docs/screenshot.png)
 
 - Plan, features and build order: [docs/PLAN.md](docs/PLAN.md)
 - Accuracy budgets and the measured worst errors: [docs/ACCURACY.md](docs/ACCURACY.md)
+- Frame-time and colour measurements, and the emulator-gate history: [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md)
+- Hardware reports: [docs/HARDWARE.md](docs/HARDWARE.md)
 - Rules and tool locations for coding agents: [AGENTS.md](AGENTS.md)
-- Reference data: [data/README.md](data/README.md)
+- Reference data and its licences: [data/README.md](data/README.md)
 
-Status: build order step 1 (Python reference model) — stars, Sun, Moon, planets,
-sidereal time and twilight are in and measured against Skyfield 1.49 with JPL DE421.
-Step 2 (the portable C library) is in too: `src/sky/` reads the committed float32 vectors
-in `tests/vectors/` behind `make test-c`, and `make cross` proves the same code compiles
-and links for the VR4300.
+Status: the Python reference model, the portable C library and the ROM are in and
+measured: packed star catalog, pannable B-V-coloured star field, constellation lines,
+star and constellation names, body markers. At rest a frame fits the 60 fps budget;
+the moving frame is reported as over it (docs/MEASUREMENTS.md and the tables below).
+Real time and a "what's up tonight" mode are the next build step.
+
+The sky is computed for an observer site you configure: the committed default is a
+mid-latitude site — the `BEACON` constant in `src/skymodel/observer.py`, mirrored in
+the C library — and you can edit it to render the sky from your own location.
+Longitude is east-positive, so a west longitude is negative.
+
+## Quick start
+
+Everything is offline: inputs are either committed in the repo (`src/`, `tools/`,
+`tests/`, `data/`) or produced by another target in the same `Makefile`. Run from the
+repository root; there is no install step.
+
+```bash
+make test     # the whole host gate: lint, vectors-check, pytest, host C tests
+make rom      # the console build (needs the libdragon MIPS toolchain)
+make smoke    # boot the ROM in ares under Xvfb and judge the captured frame
+```
+
+`make test` needs python3 with `skyfield`, `numpy`, `pytest` and `ruff`, plus a C
+compiler. `make rom` needs `N64_INST` (the libdragon toolchain). `make smoke` needs
+`ares`, `Xvfb`, ImageMagick, `xwininfo` and a Vulkan driver for ares. A single test
+file: `python3 -m pytest -q tests/test_moon.py`.
+
+The rest of this README is the engineering record: what each gate target actually
+runs, the ROM on console and emulator, the measured frame times, the star-colour
+mapping, the packed data formats, the layout, the C API, the accuracy budgets and the
+effects deliberately ignored. Every number and table in it is pinned by a test, so it
+cannot drift from the code.
 
 ## Commands
 
@@ -72,38 +106,6 @@ becomes available; the other gates do not change.
 | --- | --- |
 | `make rom` | `python3 tools/pack_catalog.py --out-dir rom/filesystem` and `python3 tools/pack_constellations.py --out-dir rom/filesystem` — stage the packed star catalog and the packed constellation lines into the directory `rom/Makefile` names as its DragonFS root — then `make -C rom`, which compiles `rom/main.c` plus the `src/sky/` and `src/render/` units with the libdragon flags, links `rom/build/rom.elf`, packs `rom/build/rom.dfs` from `rom/filesystem/` with `mkdfs`, and assembles `rom/rom.z64` with `n64tool` |
 | `make smoke` | `make rom`'s staging and build, then boot `rom/rom.z64` with `ares --setting Audio/Driver=None` under `Xvfb` (display `:99`, audio off) so `rom/main.c` logs its stages to `build/ares_stdout.log`; wait the fixed `SMOKE_WAIT_SECONDS` (`20`) for a presented frame, capture it with ImageMagick's `import`, derive the render-surface rectangle at runtime from `xwininfo` (the largest unnamed child, so the menu/status chrome is excluded), point-scale it to `build/smoke.png` at `320x240`, and run `python3 tools/check_screenshot.py --image build/smoke.png`. `ares` and `Xvfb` are trapped and reaped on every exit path. Needs `ares`, `Xvfb`, ImageMagick and `xwininfo` on `PATH`; a missing one is named and the gate stops before anything starts. `$(SMOKE_RDP_GUARD)` then reads `build/ares_stdout.log`: if ares reported no RDP renderer (`No RDP rendering support`, `Vulkan init failed`, `Failed to create Vulkan instance`, `Found no Vulkan GPU`), the gate names the Vulkan driver ares needs and exits 2 instead of capturing a picture no emulator drew |
-
-`make smoke` is the emulator smoke gate: it is the only target that boots the ROM in an
-emulator, and it is deliberately **not** a prerequisite of `test` and not a host gate — it
-needs `ares`, `Xvfb`, ImageMagick and `xwininfo`, none of which the host gates use. It builds
-the ROM exactly the way `make rom` does and adds the headless-boot-and-capture pipeline on
-top. It passes on the current ROM (`PASS build/smoke.png: 320x240, 977 lit of 69120 counted
-pixels ... non-black fraction 0.0233, max luma 248`). The all-black picture that N64P-4 opened
-with was **not** the ROM: ares presents the N64 screen through paraLLEl-RDP, which needs a
-Vulkan driver, and this container had none — every run logged `Vulkan init failed: No RDP
-rendering support`, and the known-good `examples/rdpqdemo` ROM captured as pixel-black as our
-ROM did. With a Vulkan driver present (`libvulkan.so.1` plus Mesa's lavapipe software device)
-the unmodified N64P-3 ROM draws the star field and the frame-time readout, so the gate now
-names that missing driver and exits 2 rather than blaming the ROM.
-
-One measurement, now settled rather than just recorded. What N64P-3 recorded was that under lavapipe the ROM
-presents far slower than the 60 Hz target: the on-screen readout settled at **183.866 ms** for the steady frames of
-the opening view (and ~115 ms/frame over 360 frames in the 45 s of a headless run), while the first frame read
-**16.715 ms**, and it attributed that to the software Vulkan device spending ~159 ms compiling its compute shaders
-(`[WARN]: Stalled compile (compute, ...)` lines in `build/ares_stdout.log`). N64P-9 measures it with
-host-independent COP0 `COUNT` ticks instead, and the attribution is **corrected**: the ~115 ms was the **ROM's own
-projection maths**, not lavapipe. The before frame cost 8,073,455 ticks (172 ms) per frame, all of it in one
-`cpu` window; that window is now split, and the same 4161-star projection costs 783,936 .. 819,823 ticks when a
-frame rebuilds it and 577 .. 790 when the view cache reuses it, while the fill rectangles behind it (796 at the
-opening view; a moving view fills its own count) cost 247,666 .. 253,290 (5 ms) at rest and while panning. lavapipe's host-side compiles are real and unchanged —
-165,329.661 us (opening) and 176,198.946 us (pan) in the after runs against 154,692 us and 149,022 us in the
-before ones — and they own the **first frames**: the first timing line of those runs reads `delta_ms=26.001` and
-`delta_ms=56.223`. A host cost that does not move while the ROM's tick total drops 29x (8,073,455 → 276,115) is
-not what the 172 ms was measuring. The first-frame 16.715 ms is also not a cost measurement: `delta_ms` is
-`display_get_delta_time`, a whole number of ares' nominal ~16.715 ms VI intervals (libdragon `src/display.c:177`),
-seeded at one interval on the first presented frame — the reason both the 8,088,352-tick before frame and the
-284,109-tick after frame print `stage: first frame presented: delta_ms=16.715`. The tables are below, and the
-evidence behind them is in [docs/specs/N64P-9-measurements.md](docs/specs/N64P-9-measurements.md).
 
 `make rom` is the only target here that needs the N64 toolchain (`N64_INST`, default
 `/opt/libdragon`), because it is the one that reaches `rom/Makefile` — the only Makefile
@@ -300,6 +302,13 @@ basis + idle-view cache; the grey-quantisation epic was skipped, so nothing draw
 the draw queue on its own is `cpu − proj`. Values are medians; every table's min .. max range and both runs' full
 stage lines are in [docs/specs/N64P-9-measurements.md](docs/specs/N64P-9-measurements.md), which these tables are
 copies of.
+
+Two readings from the early runs, corrected by this one: the first frame's 16.715 ms
+readout is `display_get_delta_time`, a nominal VI interval, not a cost measurement; and
+the ~115 ms/frame that N64P-3 attributed to lavapipe was corrected — the tick evidence
+shows it was the ROM's own projection maths (8,073,455 ticks per frame before the view
+cache, 276,115 after), while lavapipe's host-side compiles only own the first frames.
+The full story, and the emulator-gate history, is in [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md).
 
 Opening view, steady frames:
 
@@ -867,7 +876,7 @@ and fails on any byte of drift against the file already there.
 | `conftest.py` | root pytest config: `sys.path` for `src/` and `tests/`, session fixtures `catalog`, `beacon`, `oracle` |
 | `src/skymodel/__init__.py` | the package: `__version__` (written into the vector headers so the C side can tell which model produced them) and lazy PEP 562 submodule imports |
 | `src/skymodel/precision.py` | float32 helpers (`sinf`, `cosf`, `atan2f`, `sqrtf`, …) that every angular and positional computation goes through, so the Python values match the console's `sinf`/`cosf` bit for bit |
-| `src/skymodel/observer.py` | the `Observer` value object and the `BEACON` constant: the only place the site numbers live; longitude is east-positive, so Beacon is `-73.9713` |
+| `src/skymodel/observer.py` | the `Observer` value object and the `BEACON` constant: the only place the site numbers live — edit them to render from your own site; longitude is east-positive, so a west longitude is negative (the default is `-73.9713`) |
 | `src/skymodel/timeutils.py` | UTC ↔ Julian date, Julian centuries `T`, GMST and local sidereal time (IAU 2000 earth-rotation polynomial plus the IAU Circular 179 precession-in-RA series), and the `DUT1 = 0.0` scale policy |
 | `src/skymodel/coordinates.py` | the shared frame spine: unit vectors, IAU 2006 precession, the equatorial ↔ horizon conversion (azimuth north through east), mean obliquity, separations |
 | `src/skymodel/catalog.py` | the Yale BSC5 reader: the only module that knows the fixed-width byte offsets of `data/bsc5.dat.gz`; returns 9,096 `StarRecord`s of the 9,110 entries (the 14 position-less novae and galaxies are skipped) |

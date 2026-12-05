@@ -26,7 +26,7 @@ Read `docs/PLAN.md` first: it is the plan, feature list and build order.
   `eph = load("de421.bsp")`. Do not download other ephemerides.
 - `data/bsc5.dat.gz`: Yale Bright Star Catalog, 5th revised edition (9,110 entries, fixed-width format described in
   `data/bsc5-readme.txt`). Some entries (novae, galaxies) have no position or magnitude: skip them, do not crash.
-- Observer: Beacon, NY: latitude 41.4897° N, longitude 73.9713° W (east-negative: −73.9713), elevation 60 m.
+- Observer (the project's default site; edit to your own): latitude 41.4897° N, longitude 73.9713° W (east-negative: −73.9713), elevation 60 m.
 
 ## Rules
 

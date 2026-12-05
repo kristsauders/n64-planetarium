@@ -6,7 +6,9 @@
  * were computed at -- is the object SKY_OBSERVER_BEACON refers to here.  The
  * numbers are skymodel.observer's, written with the same digits: latitude
  * 41.4897 N, longitude -73.9713 (east-positive, so Beacon's 73.9713 W is
- * negative), elevation 60 m.
+ * negative), elevation 60 m.  The site is a project default, not a property of
+ * the app: change these three numbers (and skymodel/observer.py, which mirrors
+ * them) to render from your own location.
  *
  * sky_observer_horizon_basis is the once-per-site half of the horizon rotation:
  * a caller that iterates the catalog or the planets at one site calls it once
