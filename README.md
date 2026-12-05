@@ -537,6 +537,40 @@ the record size against its own `struct star_entry`, the count against the file 
 the `STARS_MAX_RECORDS` capacity, and stops with an on-screen message naming which of
 those failed.
 
+### Smoke picture with the bodies and labels (N64P-6)
+
+docs/specs/N64P-6-prd.yaml's reliability constraint requires any smoke lit-pixel or
+non-black-fraction shift caused by the body markers and the text labels to be recorded as
+a Decision with a measurement, not absorbed silently. Two `make smoke` runs on this
+machine in one session, each booting the ROM `make rom` builds from its own tree:
+
+| build | lit pixels outside the text box | blue-white | orange-red | non-black fraction | max luma |
+| --- | --- | --- | --- | --- | --- |
+| `6dd3e75` (N64P-10 HEAD: no markers, no labels) | 1,748 (362 lit inside the box) | 218 | 415 | 0.0451 | 241 |
+| `52fcba1` (N64P-6: markers and labels drawn) | 2,818 (362 lit inside the box) | 204 | 407 | 0.0870 | 248 |
+
+The control build reproduces exactly the counts
+`### Measured ticks and hue counts (N64P-10)` records for `make smoke`. The N64P-6 ROM
+reports `stage: bodies placed: placed=7 above_horizon=2` at the fixed instant — the Sun
+and most of the planets are below the horizon, the risk docs/specs/N64P-6-prd.yaml
+anticipates, and a picture with bodies culled is an accepted one — and
+`stage: labels anchored: stars=25 constellations=88 bodies=7`.
+
+Decision: the shift — +1,070 lit pixels (1,748 to 2,818) and +0.0419 non-black fraction
+(0.0451 to 0.0870) — is caused by the body markers and the text labels: between the two
+builds the only rendering-relevant difference is the N64P-6 marker and label draw stages
+with their committed input tables (the star-name and constellation-name tables and the
+label-placement helpers), and the control build's counts equal the N64P-10 record exactly. The label glyphs print in the debug-mono style's default full white (no
+text-colour call exists in rom/main.c), a neutral colour that carries neither hue and
+covers the tinted star pixels under it, which is consistent with the small hue-count
+dips (−14 blue-white, −8 orange-red) beside the lit-pixel rise. All five checker rules
+still pass with margin — 2,818 over `MIN_LIT_PIXELS` (600), 0.0870 under
+`MAX_NONBLACK_FRACTION` (0.10), 204 over `MIN_BLUEWHITE_PIXELS` (100), 407 over
+`MIN_ORANGERED_PIXELS` (200) — and the lit-inside-the-text-box count is unchanged at
+362, the labels being culled from the reserved readout rectangle, so no threshold in
+`tools/check_screenshot.py` was recalibrated: per the N64P-4 rule a gate constant moves
+only for a proven cause that breaks a gate, and no rule broke.
+
 ## Star colour and star shapes (N64P-10)
 
 `draw_precompute` in `rom/main.c` puts each record's magnitude grey through

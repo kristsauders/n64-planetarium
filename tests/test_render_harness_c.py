@@ -2,7 +2,8 @@
 
 `make test-c` compiles src/render/starfield.c with the src/sky/ units its link reaches
 (coords.c for the trig wrappers, time.c for the angle normalization the look control
-wraps through, observer.c for the horizon basis) plus tests/c/render_main.c into
+wraps through, observer.c for the horizon basis) plus the sun.c, moon.c and planets.c
+units the body placement rows call, and tests/c/render_main.c, into
 build/c/render_harness and runs it.  This file is the pytest side of the same gate, and
 it builds the identical set of translation units itself, so the render unit is checked
 without paying for the whole sky library:
@@ -38,8 +39,22 @@ without paying for the whole sky library:
   reference reproduces with the perturbation applied to it, which is what proves the
   reference models the compiled mapping rather than being tuned to one build.
 
+* the seven body places (the Sun, the Moon and the five visible planets at the one
+  instant rom/main.c fixes) print one `body name=... alt=... az=...` data row each,
+  the harness holds every row to its altitude and azimuth band itself, and this file
+  recomputes the same places from Skyfield over the committed data/de421.bsp and
+  holds every printed number to the tolerance it states next to the test: 0.05 deg
+  for the Sun, 0.3 deg for the Moon and 0.5 deg for each planet.
+
+* the label placement and culling rows (docs/specs/N64P-6-prd.yaml US-5) are held
+  here only as the check set the harness declares; the oracle that recomputes their
+  `label` and `labelstar` data rows from the committed name table, with the scratch
+  builds that prove each culling rule load-bearing, lives in
+  tests/test_label_harness_c.py.
+
 Run with `python3 -m pytest -q tests/test_render_harness_c.py` or as part of `make test`.
-Only the host C compiler is used.
+The harness itself is built and run with only the host C compiler; the body placement
+oracle additionally asks Skyfield, with the committed ephemeris and no network.
 """
 
 import itertools
@@ -47,9 +62,12 @@ import math
 import re
 import shutil
 import subprocess
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+
+from skymodel import coordinates, timeutils
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD_DIR = ROOT / "build" / "c"
@@ -57,12 +75,17 @@ HARNESS = BUILD_DIR / "render_harness"
 
 STARFIELD_C = ROOT / "src" / "render" / "starfield.c"
 MAIN_C = ROOT / "tests" / "c" / "render_main.c"
-# The src/sky/ units the render link reaches, the same three the Makefile names: the
-# trig wrappers, the angle normalization, and the horizon basis coords.c calls.
+# The src/sky/ units the render link reaches, the same list the Makefile's
+# RENDER_HARNESS_SOURCES names: the trig wrappers, the angle normalization, the
+# horizon basis coords.c calls, and the sun, moon and planets units the body
+# placement rows call.
 SKY_LINK_SRCS = (
     ROOT / "src" / "sky" / "coords.c",
     ROOT / "src" / "sky" / "time.c",
     ROOT / "src" / "sky" / "observer.c",
+    ROOT / "src" / "sky" / "sun.c",
+    ROOT / "src" / "sky" / "moon.c",
+    ROOT / "src" / "sky" / "planets.c",
 )
 
 HOST_CFLAGS = ("-std=c99", "-Wall", "-Wextra", "-Werror", "-O2")
@@ -161,6 +184,14 @@ TINT_ROW_RE = re.compile(
     re.MULTILINE,
 )
 
+# A body place the harness computed, printed as a data row next to the check rows:
+# `body name=sun alt=... az=...`, the alt/az the body placement oracle below compares
+# against its Skyfield reference.
+BODY_ROW_RE = re.compile(
+    r"^body name=(?P<name>[a-z]+) alt=(?P<alt>-?[0-9.]+) az=(?P<az>-?[0-9.]+)$",
+    re.MULTILINE,
+)
+
 CENTRE_CHECKS = ("centre: look direction projects to (160, 120)",)
 FOV_CHECKS = (
     "fov span: az +45 at alt 30 lands on the right half, visible",
@@ -227,6 +258,25 @@ LUMA_ORDER_CHECKS = (
     "luma order: a run of neighbour-band dips at one grey is a witness to accumulation",
     "luma order: no brighter record is dimmer than any fainter record by a LSB or more",
 )
+# The seven bodies in the draw order rom/main.c's g_bodies table and the harness's
+# BODY_NAMES hold them: the Sun, the Moon and the five visible planets.
+BODY_NAMES = ("sun", "moon", "mercury", "venus", "mars", "jupiter", "saturn")
+BODY_CHECKS = tuple(f"bodies: {name} alt/az in range" for name in BODY_NAMES)
+# The label placement and culling checks of docs/specs/N64P-6-prd.yaml US-5: the
+# seven hand-picked anchor places and the committed name table's anchor frame.
+# The oracle that recomputes their data rows lives in tests/test_label_harness_c.py.
+LABEL_CHECKS = (
+    "label: an anchor at the look direction is visible at the screen centre",
+    "label: an anchor behind the view is culled (visible 0, x and y at 0)",
+    "label: an anchor off the 320x240 screen is culled (visible 0, x and y at 0)",
+    "label: an anchor in the reserved readout rectangle is culled"
+    " (visible 0, x and y at 0)",
+    "label: an anchor clear of the reserved rectangle in x is visible",
+    "label: an anchor clear of the reserved rectangle in y is visible",
+    "label: a below-horizon anchor in front of the view is visible",
+    "label: every committed star anchor is the unit vector of its"
+    " precessed alt/az",
+)
 CHECK_GROUPS = (
     ("centre", CENTRE_CHECKS),
     ("fov", FOV_CHECKS),
@@ -236,6 +286,8 @@ CHECK_GROUPS = (
     ("apply_view", VIEW_CHECKS),
     ("tint", TINT_CHECKS),
     ("luma order", LUMA_ORDER_CHECKS),
+    ("bodies", BODY_CHECKS),
+    ("label", LABEL_CHECKS),
 )
 ALL_CHECKS = tuple(name for _group, names in CHECK_GROUPS for name in names)
 
@@ -462,10 +514,10 @@ def harness_output() -> str:
     """Build and run tests/c/render_main.c once per session, into build/c/.
 
     The objects and the binary land in the same directory and under the same names
-    `make test-c` uses -- coords.o, time.o, observer.o, starfield.o, render_main.o and
-    render_harness -- so the gate compiles exactly the translation units the console
-    render layer is made of, with the same flags.  The assertion carries both streams,
-    so a failing check prints its own measured numbers.
+    `make test-c` uses -- coords.o, time.o, observer.o, sun.o, moon.o, planets.o,
+    starfield.o, render_main.o and render_harness -- so the gate compiles exactly the
+    translation units the console render layer is made of, with the same flags.  The
+    assertion carries both streams, so a failing check prints its own measured numbers.
     """
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     executable = _build(BUILD_DIR)
@@ -980,3 +1032,100 @@ def test_tint_grey_clamp_is_load_bearing(tmp_path: Path) -> None:
             want = _tint_reference(row["bv"], row["grey"])
             moved = max(moved, _byte_diff(want, row["rgb"]))
     assert moved > TINT_BYTE_TOL, "the removed grey clamp changed no printed byte"
+
+
+# ---- the body placement oracle -------------------------------------------------
+
+# The instant the harness computes the bodies at: the one rom/main.c fixes
+# (docs/specs/N64P-3-prd.yaml), read as UT1 under the same DUT1 = 0 policy
+# src/sky/time.c uses, so the reference and the rows are asked at one date.
+BODY_INSTANT = datetime(2026, 11, 29, 3, 0, 0, tzinfo=UTC)
+
+# The bands the body rows are held to, each the measured budget its body already
+# carries in the sky oracle tests: the Sun's 0.05 deg (TOL_SUN_DEG of
+# tests/test_oracle_sun_moon.py -- the row is the geocentric apparent place, and
+# the topocentric parallax it omits is 8.8 arcsec), the Moon's 0.3 deg
+# (TOL_MOON_DEG there -- the row is the geocentric place sky_moon_altaz reports,
+# and the topocentric gap that test measures reaches 1.1 deg and is not this row's
+# to absorb), and the planets' 0.5 deg (TOL_PLANET_ALT_AZ_DEG of
+# tests/test_oracle_planets.py -- the rows are the geometric places the Keplerian
+# table gives, and the light time and aberration they omit are the 0.025 deg and
+# 22 arcsec residuals recorded there).
+TOL_BODY_SUN_DEG = 0.05
+TOL_BODY_MOON_DEG = 0.3
+TOL_BODY_PLANET_DEG = 0.5
+
+# The names Skyfield's DE421 kernel holds the bodies under, the same rule
+# tests/test_oracle_planets.py's _kernel_name applies: the outer bodies are
+# barycenters in the kernel.
+BODY_KERNEL_BARYCENTRAL = frozenset({"jupiter", "saturn", "uranus", "neptune", "pluto"})
+
+
+def _kernel_name(name: str) -> str:
+    """Return the name the DE421 kernel holds *name* under."""
+    return f"{name} barycenter" if name in BODY_KERNEL_BARYCENTRAL else name
+
+
+def _azimuth_gap_degrees(first: float, second: float) -> float:
+    """Return the smallest angle between two azimuths, wrapping at 360 degrees."""
+    gap = abs(first - second) % 360.0
+    return min(gap, 360.0 - gap)
+
+
+def _body_reference(name: str, jd: float, oracle, beacon) -> tuple[float, float]:
+    """Return the Skyfield altitude and azimuth the harness row for *name* is held to.
+
+    The Sun and the five planets come from ``oracle.skyfield_altaz`` -- the
+    unrefracted topocentric apparent place, the reference the sun and planet
+    oracle tests already hold the model to.  The Moon's row is the **geocentric**
+    place, because sky_moon_altaz reports the geocentre's, so its reference is
+    Skyfield's geocentric apparent place of date put through the same sidereal
+    time and horizon conversion tests/test_oracle_sun_moon.py uses for the same
+    comparison.
+    """
+    if name == "moon":
+        ephemeris = oracle.ephemeris()
+        moment = oracle.time_at(jd)
+        geocentric = ephemeris["earth"].at(moment).observe(ephemeris["moon"]).apparent()
+        ra, dec, _distance = geocentric.radec(epoch="date")
+        sidereal_hours = timeutils.lst_hours(timeutils.gmst_hours(jd), beacon.longitude_degrees)
+        altitude, azimuth = coordinates.altaz_from_equatorial(
+            float(ra.hours), float(dec.degrees), sidereal_hours, beacon.latitude_degrees
+        )
+        return altitude, azimuth
+    reading = oracle.skyfield_altaz(_kernel_name(name), jd)
+    return reading.altitude_degrees, reading.azimuth_degrees
+
+
+def test_body_placement_rows_match_skyfield(oracle, beacon, harness_output: str) -> None:
+    """The seven body rows are the places Skyfield says, within each body's band.
+
+    Tolerances: ``TOL_BODY_SUN_DEG`` (0.05 deg) on the Sun, ``TOL_BODY_MOON_DEG``
+    (0.3 deg) on the Moon and ``TOL_BODY_PLANET_DEG`` (0.5 deg) on each of the five
+    planets, altitude and azimuth alike, azimuth taken the short way round.  The
+    harness computed the rows at ``BODY_INSTANT`` over Beacon through the same
+    three entry points rom/main.c's bodies_precompute uses; this gate asks Skyfield
+    over data/de421.bsp at the same instant and holds every printed number to the
+    band above, so a body whose place drifts -- a swapped name, a wrong entry
+    point, an instant that moved -- fails here and not only on screen.
+    """
+    rows = {match["name"]: match for match in BODY_ROW_RE.finditer(harness_output)}
+    assert set(rows) == set(BODY_NAMES), sorted(set(BODY_NAMES) - set(rows))
+    jd = timeutils.julian_date_from_utc(BODY_INSTANT)
+    for name in BODY_NAMES:
+        want_altitude, want_azimuth = _body_reference(name, jd, oracle, beacon)
+        tolerance = (
+            TOL_BODY_SUN_DEG if name == "sun"
+            else TOL_BODY_MOON_DEG if name == "moon"
+            else TOL_BODY_PLANET_DEG
+        )
+        altitude = float(rows[name]["alt"])
+        azimuth = float(rows[name]["az"])
+        assert abs(altitude - want_altitude) <= tolerance, (
+            f"{name}: harness altitude {altitude:.6f} deg is more than {tolerance} deg "
+            f"from the Skyfield reference {want_altitude:.6f} deg at {BODY_INSTANT}"
+        )
+        assert _azimuth_gap_degrees(azimuth, want_azimuth) <= tolerance, (
+            f"{name}: harness azimuth {azimuth:.6f} deg is more than {tolerance} deg "
+            f"from the Skyfield reference {want_azimuth:.6f} deg at {BODY_INSTANT}"
+        )

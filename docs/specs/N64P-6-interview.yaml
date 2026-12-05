@@ -1,0 +1,167 @@
+schema_version: 1
+ticket_id: N64P-6
+artifact: interview
+status: approved
+generated_by:
+  winner_model: local/strata-flashnext-b
+  generated_at: '2026-12-05T04:06:14.332Z'
+  canonicalization: server_normalized
+questions:
+  - id: Q01
+    phase: Foundation
+    prompt: >-
+      Should the Sun and Moon get text labels next to their markers, and in the C-up cycle should the 'planets only'
+      tier mean the five planets only or all seven sky bodies?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: Label Sun and Moon too; C-up planets-only means the five planets only
+      - id: opt2
+        label: Label Sun and Moon too; C-up planets-only means Sun, Moon, and the five planets
+      - id: opt3
+        label: Do not label Sun or Moon; C-up planets-only means the five planets only
+      - id: opt4
+        label: Label Sun and Moon too; C-up has no planets-only tier, only all labels or none
+    answer:
+      skipped: false
+      selected_option_ids:
+        - opt2
+      free_text: >-
+        Label the Sun and Moon too. The middle C-up tier shows all seven solar-system bodies (Sun, Moon, Mercury, Venus,
+        Mars, Jupiter, Saturn); stars and constellation names only in the all-labels tier.
+      answered_by: user
+      answered_at: '2026-12-05T03:41:34.713Z'
+  - id: Q02
+    phase: Foundation
+    prompt: >-
+      The ROM's fixed instant is 2026-11-29 03:00 UTC, so the Sun and some planets may be below the horizon. Should that
+      instant remain unchanged, with off-screen bodies culled, or may this ticket change it or add a build-time knob so
+      make smoke can verify all seven bodies on screen?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: Keep the existing fixed instant unchanged and allow Sun/Mercury/Venus to be culled
+      - id: opt2
+        label: Add a build-time instant knob with the existing fixed instant as default
+      - id: opt3
+        label: Change the fixed instant permanently so all seven bodies are visible
+      - id: opt4
+        label: Keep the default fixed instant but make make smoke build or use a smoke-specific instant
+    answer:
+      skipped: false
+      selected_option_ids:
+        - opt1
+      free_text: >-
+        Keep the fixed instant 2026-11-29 03:00 UTC unchanged. No build-time knob and no smoke-specific instant in this
+        ticket; bodies that are off-screen at that instant are simply culled, as the ticket already requires.
+      answered_by: user
+      answered_at: '2026-12-05T03:41:34.713Z'
+  - id: Q04
+    phase: Structure
+    prompt: >-
+      For constellation name labels, should the displayed text use the three-letter IAU abbreviations already present in
+      the stick-figure data, or full constellation names requiring a committed abbreviation-to-name lookup table?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: Use the existing three-letter IAU abbreviations
+      - id: opt2
+        label: Use full constellation names from a new committed lookup table
+    answer:
+      skipped: false
+      selected_option_ids:
+        - opt2
+      free_text: >-
+        Use full constellation names (Orion, Cygnus, ...). Add a small committed lookup table mapping the existing
+        three-letter feature IDs to full names, with a host test that every constellation feature ID in the stick-figure
+        data has a name in the table. This matches the ticket wording (constellation names, not abbreviations) and keeps
+        the table small and testable like the HR star-name table.
+      answered_by: user
+      answered_at: '2026-12-05T03:44:29.936Z'
+  - id: Q05
+    phase: Assembly
+    prompt: >-
+      Anything else to add before PRD generation? The next step is interview coverage check, which may still create
+      targeted follow-up questions if gaps are found, and there is still an interview approval step before PRD drafting
+      begins.
+    source: final_free_form
+    follow_up_round: null
+    answer_type: free_text
+    options: []
+    answer:
+      skipped: false
+      selected_option_ids: []
+      free_text: >-
+        Nothing to add. Proceed with PRD generation per the ticket text and the three decisions recorded above: Sun/Moon
+        labelled and the middle C-up tier covering all seven solar-system bodies; the fixed instant 2026-11-29 03:00 UTC
+        unchanged with off-screen culling; full constellation names from a small committed, tested lookup table.
+      answered_by: user
+      answered_at: '2026-12-05T03:48:14.514Z'
+  - id: CFU1
+    phase: Structure
+    prompt: >-
+      The interview dropped the star-name list question without answering it. For the committed HR-to-name table of
+      about 25 bright stars, who owns the list and how is it chosen: should the implementer derive it with a
+      deterministic rule recorded as a Decision (e.g. the brightest BSC5 stars that have widely known proper names,
+      gated by the existing "every HR exists in the catalog and is brighter than magnitude 2.5" test), do you require a
+      specific HR-to-name list and spellings from you, or should the list be drawn only from stars the ROM already
+      renders (the 50 packed stars.bin records, which carry no HR numbers)?
+    source: coverage_follow_up
+    follow_up_round: 1
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: >-
+          Implementer curates it deterministically (brightest proper-named catalog stars under magnitude 2.5, ~25 of
+          them) and records the rule as a Decision
+      - id: opt2
+        label: Implementer curates it, but only from stars the ROM already draws (the 50 packed stars.bin records)
+      - id: opt3
+        label: You will supply the exact HR-to-name list and spellings
+      - id: opt4
+        label: You supply a short must-include set and the implementer fills the rest deterministically
+    answer:
+      skipped: false
+      selected_option_ids:
+        - opt1
+      free_text: >-
+        opt1: the implementer curates the list deterministically - the brightest stars with widely known proper names
+        that are brighter than magnitude 2.5, about 25 entries - and records the exact selection rule and the chosen
+        list as a Decision item in the PRD. The existing test (every HR exists in the catalog and is brighter than
+        magnitude 2.5) gates it. Prefer stars the ROM already renders when several qualify, so labels appear next to
+        drawn stars, but do not restrict the list to them.
+      answered_by: user
+      answered_at: '2026-12-05T04:06:14.330Z'
+follow_up_rounds:
+  - round_number: 1
+    source: coverage
+    question_ids:
+      - CFU1
+summary:
+  goals:
+    - Label the Sun, Moon, and five planets with distinct markers and text labels.
+    - Make the middle C-up label tier show all seven solar-system bodies.
+    - Use full constellation names from a committed, tested lookup table keyed by existing constellation feature IDs.
+  constraints:
+    - Keep the fixed instant 2026-11-29 03:00 UTC unchanged.
+    - Off-screen bodies and label anchors are culled.
+    - Do not add a build-time or smoke-specific time knob in this ticket.
+    - Host tests must cover label placement and culling.
+    - Make test, make rom, and make smoke must pass from a clean checkout.
+  non_goals:
+    - No permanent change to the fixed instant.
+    - No smoke-specific instant override.
+    - No abbreviated constellation labels in the final display.
+  final_free_form_answer: >-
+    Nothing to add. Proceed with PRD generation per the ticket text and the three decisions recorded above: Sun/Moon
+    labelled and the middle C-up tier covering all seven solar-system bodies; the fixed instant 2026-11-29 03:00 UTC
+    unchanged with off-screen culling; full constellation names from a small committed, tested lookup table.
+approval:
+  approved_by: user
+  approved_at: '2026-12-05T04:12:53.464Z'

@@ -32,7 +32,7 @@ SPECS_README = SPECS_DIR / "README.md"
 TICKET_ARTIFACTS = ROOT / ".ticket"
 
 # The recorded tickets: the index rows and the spec copies must move together.
-RECORDED_TICKETS = ("N64P-3", "N64P-4", "N64P-9", "N64P-5", "N64P-13", "N64P-10")
+RECORDED_TICKETS = ("N64P-3", "N64P-4", "N64P-9", "N64P-5", "N64P-13", "N64P-10", "N64P-6")
 
 # The one-sentence summary each index row carries, as approved for that ticket.
 EXPECTED_SUMMARY = {
@@ -63,6 +63,12 @@ EXPECTED_SUMMARY = {
         "stars larger than about 2 px as small filled round discs while single-pixel "
         "stars stay single pixels, preserving brightness ordering."
     ),
+    "N64P-6": (
+        "Places the Sun, Moon and five visible planets from the N64P-2 C core once at "
+        "startup with a distinct marker per body, and draws text labels for all seven "
+        "bodies, 25 proper-named stars and the constellations, culled when off-screen "
+        "or over the readout and cycled with C-up."
+    ),
 }
 
 # The title each index row carries for its ticket.
@@ -73,6 +79,7 @@ EXPECTED_TITLE = {
     "N64P-5": "Coloured stars and constellation lines (build order step 4, part 1)",
     "N64P-13": "Code review: render layer (hy4 review test)",
     "N64P-10": "Round, gently coloured stars",
+    "N64P-6": "Sun, Moon, planets and labels (build order step 4, part 2)",
 }
 
 # SHA-256 of every committed spec copy, taken from the `.ticket/` artifacts at
@@ -90,6 +97,8 @@ RECORDED_SHA256 = {
     "N64P-13-interview.yaml": "515111d83c8598cd99cdfdd0fb2a5207871676c3c9009afdcc08ee61c82298df",
     "N64P-10-prd.yaml": "9f70c488eba1db7bcc2ad9853e227335d502f77a7c02fef83c940109ed656696",
     "N64P-10-interview.yaml": "3d408d949ec5362655ed1371df84d66d0d762aac5d4c5bcf68c39571f0a4a137",
+    "N64P-6-prd.yaml": "0033486952dbba24f31bcd8705ec9a8fa3fccaf5e246811dbbde1dde9a065b98",
+    "N64P-6-interview.yaml": "8de795be83c58eb789facc95c0ae7202e2f0e176d8edb82a81779c47579d2e9d",
 }
 
 TICKET_ID_RE = re.compile(r"N64P-\d+")
