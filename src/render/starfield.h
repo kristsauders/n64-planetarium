@@ -264,6 +264,86 @@ void starfield_project_segment_vector(const struct star_unit_vector *start,
 int starfield_segment_in_guard_band(const struct star_segment_screen *segment);
 
 /* ---------------------------------------------------------------------------
+ * Label anchors, placement and culling (src/render/starfield.c).
+ *
+ * The text labels of docs/specs/N64P-6-prd.yaml EPIC-3 hang off a startup
+ * anchor direction: a star's or a constellation's J2000 place precessed to the
+ * equator and equinox of date and turned into the site-frame unit vector the
+ * stars and the segment endpoints are held in, so a label is anchored in one
+ * and the same frame as everything it is drawn over.  Each frame the anchor is
+ * projected through the same cached basis the stars use (starfield_label_place
+ * is starfield_project_vector plus the one rule the labels add), and a label
+ * is drawn only where its anchor lands: behind the view, off the 320x240
+ * screen or inside the reserved readout rectangle, the placement is reported
+ * not visible with x and y at 0, the zeroed record a culled star or a skipped
+ * segment leaves, so no caller can hand a culled label a coordinate to draw
+ * at.
+ * ------------------------------------------------------------------------- */
+
+/* The reserved readout rectangle: the band of the screen the frame-time
+ * readout owns.  A label whose anchor lands at x < STARFIELD_LABEL_RESERVED_MAX_X
+ * and y < STARFIELD_LABEL_RESERVED_MAX_Y is skipped, so no label text is ever
+ * drawn over the readout.  The rectangle covers the readout printed at (8, 12)
+ * and both fail() lines at (8, 12) and (8, 28) of rom/main.c with the margin
+ * their text needs; the two bounds are the PRD's decision
+ * (docs/specs/N64P-6-prd.yaml EPIC-3), float32 literals as every other bound
+ * here. */
+#define STARFIELD_LABEL_RESERVED_MAX_X 120.0f
+#define STARFIELD_LABEL_RESERVED_MAX_Y 42.0f
+
+/* The glyph metrics the label-rectangle collision check of the draw stage
+ * multiplies a label's character count by: the advance of the built-in debug
+ * monospace font -- the font STARS_FONT_ID registers with
+ * rdpq_font_load_builtin -- is 6 px per character (every glyph of the font's
+ * own data carries that advance), and its glyph cell is 8 px tall (the font
+ * bitmap is 8 rows).  rdpq_text_printf takes (x, y) as the text baseline and
+ * the font's glyphs carry negative yoff, so the rectangle of a label of n
+ * characters printed at baseline (x, y) is n * STARFIELD_GLYPH_ADVANCE_PX wide
+ * and STARFIELD_GLYPH_HEIGHT_PX tall *above* the baseline -- y -
+ * STARFIELD_GLYPH_HEIGHT_PX to y -- and the check that rectangle makes against
+ * another is character-count multiplication alone -- host-testable without
+ * libdragon because the metrics live here, in the render layer. */
+#define STARFIELD_GLYPH_ADVANCE_PX 6.0f
+#define STARFIELD_GLYPH_HEIGHT_PX 8.0f
+
+/* Writes the startup label-anchor direction of the J2000 place
+ * (ra_hours, dec_degrees) into out: it precesses the place to the equator and
+ * equinox of date at time, converts the of-date place to the horizon frame of
+ * the fixed Beacon site -- SKY_OBSERVER_BEACON, the site every packed star,
+ * every segment endpoint and every body vector of this ROM is computed for --
+ * and writes the site-frame unit vector of that horizon place, in the same
+ * frame and the same convention starfield_unit_vector holds, so a label anchor
+ * and the star or figure it names are computed once at startup and land in one
+ * and the same frame.  out is caller-provided; nothing is allocated.
+ * RANGE finite angles: ra_hours, dec_degrees and every field of time must be
+ * finite, with dec_degrees within [-90, +90]; the ranges struct sky_radec and
+ * struct sky_time state for an equatorial place and an instant apply here. */
+void starfield_label_anchor(float ra_hours, float dec_degrees,
+                            const struct sky_time *time,
+                            struct star_unit_vector *out);
+
+/* Places a label anchor through a basis built from the same look direction,
+ * writing the same star_screen starfield_project_vector writes for the
+ * direction the anchor points at -- the view centre lands at (160, 120) -- with
+ * the one rule the labels add on top: a placement is reported with
+ * visible == 0 and x and y at 0 when the anchor is behind the view (its
+ * forward component is not clearly positive, the band starfield_project_vector
+ * culls inside), when it lands off the 320x240 screen, or when it lands inside
+ * the reserved readout rectangle (x < STARFIELD_LABEL_RESERVED_MAX_X and
+ * y < STARFIELD_LABEL_RESERVED_MAX_Y).  The horizon is not a rule here: unlike
+ * a segment endpoint, an anchor below the horizon is placed like any other --
+ * the PRD's label culling names behind the view, off the screen and the
+ * reserved rectangle only, and the startup tables keep what is drawn above
+ * their own horizons.  out->size is left at the point size
+ * starfield_project_vector leaves it at.  out is caller-provided; nothing is
+ * allocated.
+ * RANGE finite angles: every field of anchor and of basis must be finite, and
+ * basis must be a basis starfield_build_basis produced. */
+void starfield_label_place(const struct star_unit_vector *anchor,
+                           const struct star_basis *basis,
+                           struct star_screen *out);
+
+/* ---------------------------------------------------------------------------
  * Colour: the B-V colour index of a star to the RGB its dot is drawn in
  * (src/render/starfield.c).
  *
@@ -421,5 +501,99 @@ struct star_colour_record {
  * RANGE grey level: every records[i].grey and every channel of records[i].rgb is
  * within [0, 255]. */
 void starfield_luma_order_pass(size_t count, struct star_colour_record *records);
+
+/* ---------------------------------------------------------------------------
+ * The committed bright-star name table (src/render/starfield.c).
+ *
+ * Twenty-five rows of HR number, proper name and J2000 position, generated by
+ * tools/generate_star_names.py from data/bsc5.dat.gz through
+ * src/skymodel/catalog.py and committed between the generated-block markers of
+ * src/render/starfield.c.  The table and its row count are exposed here so
+ * rom/main.c and the host harness link and read the same committed unit, and
+ * so tests/test_star_names.py can hold the committed block against what the
+ * generator gives.  Every row is inside the packer's 6.5 magnitude cut, so
+ * every named star is in stars.bin and drawn (docs/specs/N64P-6-prd.yaml
+ * US-3); the rows are ordered by (vmag, hr), brightest first.
+ * ------------------------------------------------------------------------- */
+
+/* One row of the table: the BSC5 / Harvard Revised number -- the catalog's own
+ * primary key, unique among the kept records -- the curated proper name the
+ * label pass draws for it (never empty), and the star's J2000 equatorial place
+ * as the catalog record rounded to the nearest float32: right ascension in
+ * [0, 24) hours and declination in [-90, +90] degrees. */
+struct star_name_entry {
+    int hr;            /* BSC5 / HR number, the catalog's primary key */
+    const char *name;  /* curated proper name, e.g. "Sirius" */
+    float ra_hours;    /* J2000 right ascension, [0, 24) hours */
+    float dec_degrees; /* J2000 declination, [-90, +90] degrees */
+};
+
+/* The number of rows the table holds.  STARFIELD_STAR_NAME_COUNT and the
+ * generated block's row count are one number stated twice: the array below is
+ * declared with this bound, so a block that grows or shrinks without this
+ * moving fails to compile, and tests/test_star_names.py refuses a committed
+ * table that disagrees with the generator. */
+#define STARFIELD_STAR_NAME_COUNT 25
+
+/* The committed table itself: STARFIELD_STAR_NAME_COUNT rows, ordered by
+ * (vmag, hr) from the brightest.  Defined in src/render/starfield.c between
+ * the generated-block markers; nothing here allocates or mutates it, and a
+ * reader walks it by index from 0 to STARFIELD_STAR_NAME_COUNT - 1. */
+extern const struct star_name_entry starfield_star_names[STARFIELD_STAR_NAME_COUNT];
+
+/* ---------------------------------------------------------------------------
+ * The committed constellation full-name table (src/render/starfield.c).
+ *
+ * One row per distinct three-letter stick-figure feature id in
+ * data/constellations/constellations.lines.json, each carrying the full IAU
+ * constellation name the label pass draws -- never the three-letter id --
+ * and the J2000 anchor at the normalised spherical mean of that id's
+ * committed endpoint directions.  Where the JSON carries one id on more than
+ * one feature, as it does for Serpens split into its head and tail line
+ * groups, every committed endpoint direction of all of them is averaged into
+ * that id's single anchor, so the table holds one row per id and not per
+ * feature.
+ *
+ * The table is generated by tools/generate_constellation_names.py from the
+ * committed JSON -- the anchors are derived from the file, never typed -- and
+ * committed between the generated-block markers of src/render/starfield.c.
+ * The table and its row count are exposed here so rom/main.c and the host
+ * harness link and read the same committed unit, and so
+ * tests/test_constellation_names.py can hold the committed block against the
+ * JSON it is derived from (docs/specs/N64P-6-prd.yaml US-4).  The rows are in
+ * first-appearance order of the ids in the JSON.
+ * ------------------------------------------------------------------------- */
+
+/* One row of the table: the three-letter stick-figure feature id exactly as
+ * the committed JSON carries it (never empty), the full IAU constellation
+ * name the label pass draws for it (never empty, and not the id itself), and
+ * the anchor's J2000 equatorial place as the normalised spherical mean of
+ * the feature's committed endpoint directions rounded to the nearest
+ * float32: right ascension in [0, 24) hours and declination in [-90, +90]
+ * degrees, the frame src/sky/sky.h states for an equatorial place. */
+struct constellation_name_entry {
+    const char *id;     /* three-letter feature id, e.g. "And" */
+    const char *name;   /* full IAU constellation name, e.g. "Andromeda" */
+    float ra_hours;     /* J2000 anchor right ascension, [0, 24) hours */
+    float dec_degrees;  /* J2000 anchor declination, [-90, +90] degrees */
+};
+
+/* The number of rows the table holds: one per distinct feature id in
+ * data/constellations/constellations.lines.json, the count the JSON's own ids
+ * give.  STARFIELD_CONSTELLATION_NAME_COUNT and the generated block's row
+ * count are one number stated twice: the array below is declared with this
+ * bound, so a block that grows or shrinks without this moving fails to
+ * compile, and tests/test_constellation_names.py derives the expected count
+ * from the committed JSON and refuses a table or a macro that disagrees with
+ * it -- the gate never hard-codes the number itself. */
+#define STARFIELD_CONSTELLATION_NAME_COUNT 88
+
+/* The committed table itself: STARFIELD_CONSTELLATION_NAME_COUNT rows, in
+ * first-appearance order of the feature ids in the JSON.  Defined in
+ * src/render/starfield.c between the generated-block markers; nothing here
+ * allocates or mutates it, and a reader walks it by index from 0 to
+ * STARFIELD_CONSTELLATION_NAME_COUNT - 1. */
+extern const struct constellation_name_entry
+starfield_constellation_names[STARFIELD_CONSTELLATION_NAME_COUNT];
 
 #endif /* SKYFIELD_STARFIELD_H */

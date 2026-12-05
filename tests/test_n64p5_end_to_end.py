@@ -584,9 +584,14 @@ def test_cdown_and_the_build_knob_drive_the_one_line_flag() -> None:
 
 
 def _draw_stars_body(text: str) -> str:
-    """draw_stars' body, sliced from its definition to the start of ``main``."""
+    """draw_stars' body, sliced from its definition to the start of ``main``, or to the
+    body-marker stage N64P-6 now inserts between the two: this gate is about the star
+    stage alone."""
     start = text.index("static void draw_stars(void)")
     end = text.index("\nint main(void)", start)
+    bodies_at = text.find("\nstatic void draw_bodies(void)", start)
+    if bodies_at != -1 and bodies_at < end:
+        end = bodies_at
     return text[start:end]
 
 

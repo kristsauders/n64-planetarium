@@ -1,0 +1,506 @@
+schema_version: 1
+ticket_id: N64P-6
+artifact: prd
+status: approved
+source_interview:
+  content_sha256: 8de795be83c58eb789facc95c0ae7202e2f0e176d8edb82a81779c47579d2e9d
+product:
+  problem_statement: >-
+    The ROM draws stars and constellation stick figures but no solar-system bodies and no text besides the frame-time
+    readout, so a viewer cannot tell what any dot is. This ticket adds the Sun, Moon and the five visible planets from
+    the N64P-2 C core with distinct markers, and readable text labels for all seven bodies, 25 proper-named stars and
+    the constellations, culled when off-screen or under the readout and cycled with C-up.
+  target_users:
+    - A player holding an N64 controller looking at a night sky over Beacon, NY
+    - A developer running make test, make rom and make smoke on this machine
+    - A reviewer comparing on-screen labels against the committed BSC5 and stick-figure data
+scope:
+  in_scope:
+    - >-
+      Startup positions for Sun, Moon, Mercury, Venus, Mars, Jupiter, Saturn from sky_sun_apparent_position,
+      sky_moon_altaz and sky_planet_altaz at the existing fixed instant
+    - One distinct marker size and colour per body, drawn every frame through the cached view basis
+    - >-
+      Text labels in the already-registered STARS_FONT_ID debug font for all seven solar-system bodies (Sun, Moon,
+      Mercury, Venus, Mars, Jupiter, Saturn), 25 proper-named stars and the constellations
+    - Full constellation names from a small committed table keyed by the stick-figure feature IDs
+    - A committed HR-to-name star table of exactly 25 rows gated by a host test (HR exists in BSC5, vmag < 2.5)
+    - Label culling - off-screen anchors skipped, no label over the frame-time readout
+    - >-
+      C-up cycles label tiers - all labels (bodies, stars, constellations), the seven bodies with text labels, none;
+      independent of the C-down line toggle
+    - Host tests for label placement and culling, following the existing harness-and-pytest-oracle pattern
+  out_of_scope:
+    - Any change to the fixed instant 2026-11-29 03:00 UTC, a build-time instant knob, or a smoke-specific instant
+    - Uranus, Neptune and Pluto markers or labels
+    - Animated or time-advancing ephemerides, and body motion between frames
+    - Changes to the stars.bin or constellations.bin formats, their packers or their magic/version constants
+    - New make targets, new DragonFS assets, new rom/Makefile knob defines
+    - Abbreviated constellation labels in the displayed text
+    - Moon phase rendering, planet discs at true angular size, or planet brightness from distance
+    - Label hit-testing, selecting or panning to a body
+    - Coupling label tiers to stick-figure line visibility - the two toggles stay independent
+technical_requirements:
+  architecture_constraints:
+    - >-
+      Decision: label placement and culling helpers go into src/render/starfield.c/h next to the existing projection, so
+      the ROM and the host harness compile the same unit and rom/Makefile's src list and the Makefile harness source
+      lists do not change.
+    - >-
+      Portable code in src/ stays plain C99 with no libdragon or OS include, no allocation and no status-code returns
+      (tests/test_c_source_rules.py).
+    - >-
+      All libdragon text drawing stays in rom/main.c through rdpq_text_printf with STARS_FONT_ID 1
+      (FONT_BUILTIN_DEBUG_MONO), which main() already registers.
+    - >-
+      Body positions are computed once at startup into static tables, like the star and segment tables; per frame only
+      starfield_project_vector through the cached basis runs, so the frame loop does no trig per body (N64P-9
+      cached-view Decision).
+    - >-
+      Decision: a new draw_bodies() fill-mode stage is inserted after draw_stars() and a new draw_labels() text stage
+      before the frame-time readout printf; tests/test_rom_source.py's frame-loop token-order gate is extended in the
+      same change to name them.
+    - On-console maths stay single precision (float, sky_sinf/sky_cosf wrappers), per docs/ACCURACY.md.
+    - >-
+      The C-up toggle follows the existing pressed.c_down pressed-edge pattern at joypad_get_buttons_pressed, one flip
+      per press, and adds no build-time knob.
+    - >-
+      Decision: the C-up label tiers (all, bodies-only, none) and the existing C-down line toggle (g_lines_on) are
+      independent. Constellation name text in the all-labels tier is shown whether or not stick figures are toggled on;
+      the none label tier hides text labels only and never changes g_lines_on or draw_constellations(); markers are
+      drawn in every label tier regardless of either toggle.
+    - >-
+      Decision: src/sky/ is untouched; sky.h already provides every needed entry point and no new library files are
+      added.
+  data_model:
+    - >-
+      Committed star-name table in src/render/starfield.c - each row is HR number, proper name, J2000 RA hours and Dec
+      degrees, so the ROM can anchor a label without a catalog lookup.
+    - >-
+      Committed constellation label table in src/render/starfield.c - each row is the three-letter stick-figure feature
+      ID, its full name, and a J2000 anchor RA/Dec at the middle of that figure.
+    - >-
+      Body table - seven rows of catalog body name (mercury..saturn, plus sun and moon), label text, marker size and
+      RGBA colour.
+    - >-
+      Startup arrays in rom/main.c - body unit vectors (struct star_unit_vector) and per-frame body screen records
+      (struct star_screen), plus label anchors projected the same way.
+    - >-
+      Decision: constellation anchors are the spherical mean of that feature's committed endpoints, generated from
+      data/constellations/constellations.lines.json by the host oracle and cross-checked against the committed table, so
+      no coordinate is typed from memory.
+    - >-
+      Decision: every star-name table row has vmag < 2.5 which is inside the magnitude-6.5 cut (DEFAULT_LIMIT_MAG) that
+      pack_catalog applies, so every named star is guaranteed to be a drawn star; no runtime fallback path is needed.
+    - >-
+      Decision: label rectangles are computed from character count times a named glyph advance and height constant
+      declared in src/render/starfield.h rather than from rdpq_textmetrics_t, so host tests reproduce them without
+      libdragon.
+  api_contracts:
+    - >-
+      starfield_label_anchor(float ra_hours, float dec_degrees, const struct sky_time *time, struct star_unit_vector
+      *out) - precess and build the startup direction for a label anchor, same frame as the star and segment vectors.
+    - >-
+      starfield_label_place(const struct star_unit_vector *anchor, const struct star_basis *basis, struct star_screen
+      *out) - project an anchor and report visible 0 when it is behind the view, off the 320x240 screen, or inside the
+      reserved readout rectangle.
+    - >-
+      Existing starfield_unit_vector, starfield_build_basis and starfield_project_vector are reused unchanged for
+      bodies.
+    - >-
+      No public entry point in src/ returns a status code or an integer other than the existing predicate style
+      (starfield_segment_in_guard_band).
+  security_constraints:
+    - No network access in any gate; every input is committed in src/, tools/, tests/ or data/.
+    - No secret or key material is introduced.
+  performance_constraints:
+    - >-
+      No trig in the frame loop for bodies or labels - only stored vectors through the cached basis, and only when the
+      view cache is stale or a body is being drawn.
+    - >-
+      Label pass is bounded - at most 7 bodies, 25 star labels and the committed constellation anchors, skipped entirely
+      in the none tier.
+    - >-
+      Decision: the N64P-9 stage timing lines (cpu, proj, rdp, text, total) keep their current format; the bodies and
+      labels land in the existing cpu and text stages rather than adding a sixth stage.
+    - >-
+      Frame budget 781250 ticks (60 fps), 1562500 ticks (30 fps fallback) per docs/specs/N64P-9-measurements.md; if
+      labels push total_ms past 60 fps, measured stages are reported in README.md rather than dropping stars.
+  reliability_constraints:
+    - Bodies below the horizon or more than 90 degrees from the look direction are culled, not clamped onto the screen.
+    - >-
+      The default instant may show the Sun and some planets culled; make smoke must pass with however many bodies are on
+      screen.
+    - >-
+      A committed table row that does not resolve against the catalog or the stick-figure data is a host test failure,
+      never a runtime fallback.
+    - >-
+      Decision: labels off (tier none) reproduce the pre-ticket frame exactly; body markers are unaffected by the label
+      mode.
+    - >-
+      Decision: any smoke lit-pixel or non-black fraction shift caused by markers and labels is recorded as a Decision
+      with a measurement, not absorbed silently.
+  error_handling_rules:
+    - >-
+      Existing fail() reporting on startup load failures is unchanged and keeps its two rdpq_text_printf lines at (8,
+      12) and (8, 28).
+    - >-
+      Decision: label tables are compile-time static arrays, so a missing name has no runtime path; the gates catch it
+      instead.
+    - >-
+      Decision: tests/test_rom_source.py's stage debugf count assertion is extended in the same change to accept the new
+      bodies and label startup counts rather than leaving the startup stage unlogged.
+  tooling_assumptions:
+    - >-
+      Gate targets are the existing ones in the root Makefile - test (lint, vectors-check, python3 -m pytest -q tests,
+      test-c), rom, smoke, test-c; no new target is added.
+    - >-
+      Host C harnesses build with gcc at -std=c99 -Wall -Wextra -Werror -O2 and share build/c, as the sky and render
+      harnesses do.
+    - ROM builds need N64_INST=/opt/libdragon and rom/Makefile's n64.mk include.
+    - Python side uses python3 with the committed data/bsc5.dat.gz reader in src/skymodel/catalog.py.
+    - 'Decision: source_interview.content_sha256 is left as provided; LoopTroop fills it if it must be recomputed.'
+epics:
+  - id: EPIC-1
+    title: Solar-system bodies on the sky
+    objective: Place the Sun, Moon and five planets once at startup and draw each with its own marker.
+    implementation_steps:
+      - >-
+        Add a bodies_precompute() stage in rom/main.c after constellation_precompute(): sky_time_build once, then
+        sky_sun_apparent_position plus sky_altaz_from_equatorial, sky_moon_altaz and sky_planet_altaz over the seven
+        accepted names at SKY_OBSERVER_BEACON.
+      - >-
+        Turn each alt/az into a struct star_unit_vector with starfield_unit_vector and store it beside the marker size
+        and colour.
+      - >-
+        Project the stored vectors through g_basis inside view_cache_refresh or in the draw stage, reusing the
+        cached-view rule so a stale view is the only frame that does the maths.
+      - >-
+        Draw visible bodies in fill mode in draw_bodies() after draw_stars(): the Sun as the largest disc, the Moon
+        next, the planets as smaller discs, each in its own colour.
+    user_stories:
+      - id: US-1
+        title: Seven body positions computed once at startup
+        acceptance_criteria:
+          - >-
+            Startup computes exactly seven bodies at the existing fixed instant, with no per-frame sky_* call in
+            main()'s frame loop
+          - >-
+            Each body comes from sky_sun_apparent_position, sky_moon_altaz or sky_planet_altaz, not from a hand-typed
+            coordinate
+          - A startup debugf line reports how many bodies were placed and how many were above the horizon
+          - >-
+            A host test compares each C body place against the Python reference within the tolerance stated next to the
+            test
+        implementation_steps:
+          - Call the three sky.h entry points with the name strings the header accepts, in a fixed seven-row table.
+          - Store alt/az plus the unit vector in a static aligned array sized seven.
+          - >-
+            Extend tests/c/render_main.c (or a sibling harness added to the existing RENDER_HARNESS_SOURCES list) with
+            body placement rows the pytest oracle compares against a Skyfield reference.
+          - Keep the existing g_time instant untouched.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test-c
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests
+      - id: US-2
+        title: Distinct marker for each body
+        acceptance_criteria:
+          - The seven bodies use seven distinct sizes and seven distinct RGBA colours, no two pairs identical
+          - Every marker is at least one pixel wide and tall so rdpq_fill_rectangle does not drop it
+          - A culled body draws no primitive
+          - Marker sizes and colours are named as float/int constants readable by the source-level gate
+        implementation_steps:
+          - >-
+            Draw in fill mode, re-establishing the fill colour per body before its primitive, as draw_stars does per
+            star.
+          - >-
+            Decision: Sun is the largest marker (yellow), Moon second (pale grey), Jupiter and Saturn medium (orange,
+            pale gold), Mercury/Venus/Mars smaller (grey, cream, red-orange) - the ticket fixes only 'distinct', exact
+            values recorded here.
+          - Insert draw_bodies() between draw_stars() and the text stage so markers never cover the readout.
+          - Extend tests/test_rom_source.py with a token-order and marker-size assertion.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_rom_source.py
+  - id: EPIC-2
+    title: Committed label name tables and their gates
+    objective: Ship the HR-to-name star table and the constellation full-name table as small committed sources with host tests.
+    implementation_steps:
+      - >-
+        Add the star-name table (exactly 25 rows - HR, proper name, J2000 RA hours, Dec degrees) to
+        src/render/starfield.c.
+      - Add the constellation table (one row per stick-figure feature ID - full name plus anchor RA/Dec) beside it.
+      - >-
+        Add a pytest gate that resolves every table HR through src/skymodel/catalog.py's by_hr and asserts the record
+        exists and vmag < 2.5, and that each row's coordinates match that record's RA/Dec within a stated tolerance.
+      - >-
+        Add a pytest gate that every id in data/constellations/constellations.lines.json has exactly one name row, that
+        every row names a real id, and that each anchor equals the spherical mean of that feature's endpoints within a
+        stated tolerance.
+    user_stories:
+      - id: US-3
+        title: Bright star name table gated against the catalog
+        acceptance_criteria:
+          - Every HR in the table resolves to a BSC5 record and that record's vmag is below 2.5
+          - The table holds exactly 25 rows, no duplicate HR; the gate asserts the count equals 25
+          - Each row's RA/Dec equals the catalog record's J2000 place within 1e-3 degrees
+          - >-
+            Decision: every row with vmag < 2.5 is inside the magnitude-6.5 cut (DEFAULT_LIMIT_MAG) that pack_catalog
+            applies, so every named star is guaranteed to appear in stars.bin and be drawn; a row not in the packed set
+            is a test failure.
+        implementation_steps:
+          - >-
+            Decision: the chosen list is curated deterministically - the brightest BSC5 stars with widely known proper
+            names under magnitude 2.5, exactly 25 rows, preferring stars the ROM already renders. The curated anchor set
+            is the HRs the repo already commits in tests: tests/test_oracle_stars.py STAR_SAMPLE (472 Achernar, 1017
+            Mirfak, 1325 Bekda, 1457 Aldebaran, 1708 Capella, 1713 Rigel, 2061 Betelgeuse, 2326 Canopus, 2491 Sirius,
+            2943 Procyon, 2990 Pollux, 3982 Regulus, 4905 Alkaid, 5056 Spica, 5340 Arcturus, 5459 Rigil Kentaurus, 6134
+            Antares, 6527 Shaula, 7001 Vega, 7557 Altair) plus tests/test_vectors.py MANDATORY_HRS (424 Polaris). The
+            implementer's generator completes the set to exactly 25 by (vmag, hr) order using the catalog, and both the
+            generator and its 25-row output are committed so the gate asserts against a concrete committed list, not
+            'about 25'.
+          - >-
+            Write tools/generate_star_names.py that reads BSC5 via src/skymodel/catalog.py, filters vmag < 2.5, applies
+            the curated proper-name mapping, selects exactly 25 rows by (vmag, hr) order, and emits the C table source;
+            its committed output is cross-checked against src/render/starfield.c by tests/test_star_names.py.
+          - Add tests/test_star_names.py modelled on tests/test_catalog.py's imports.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_star_names.py
+      - id: US-4
+        title: Constellation full-name table gated against the stick figures
+        acceptance_criteria:
+          - Every feature id in the committed stick-figure JSON has exactly one full-name row
+          - No table row names an id absent from the JSON
+          - Displayed constellation text is the full name, never the three-letter id
+          - >-
+            Each committed anchor matches the spherical mean of that feature's endpoints within 0.01 degrees; the gate
+            derives the expected row count from the committed JSON rather than a hard-coded number.
+        implementation_steps:
+          - >-
+            Decision: constellations.bin and tools/pack_constellations.py stay untouched, so names and anchors live in
+            the committed C table and tests/test_constellation_pack.py's no-names-in-the-blob rule stays green.
+          - Generate each anchor as the normalised spherical mean of that feature's endpoint directions.
+          - Add tests/test_constellation_names.py reusing tests/test_constellation_pack.py's JSON reader.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_constellation_names.py
+  - id: EPIC-3
+    title: Label placement, culling and readout clearance
+    objective: Draw labels only where they fit, with a host-testable placement rule.
+    implementation_steps:
+      - >-
+        Add starfield_label_anchor and starfield_label_place to src/render/starfield.h with the range comments the
+        header's style requires.
+      - >-
+        Precompute label anchors at startup - star anchors from the name table's RA/Dec through sky_precess,
+        constellation anchors likewise, body anchors from the stored body vectors.
+      - >-
+        Each frame, project anchors through the cached basis and drop any label whose anchor is behind the view, outside
+        [0, 319] x [0, 239], or inside the reserved readout rectangle.
+      - >-
+        Decision: the reserved rectangle is x < 120 and y < 42, covering the readout printed at (8, 12) and both fail()
+        lines at (8, 12) and (8, 28); a label whose anchor falls in it is skipped.
+    user_stories:
+      - id: US-5
+        title: Host-tested label placement and culling
+        acceptance_criteria:
+          - The harness prints placement and culling rows and exits nonzero on any mismatch, like tests/c/render_main.c
+          - An anchor behind the view, off-screen or in the reserved rectangle is reported visible 0 with x and y at 0
+          - The pytest oracle recomputes every expected row from the same committed data rather than restating pixels
+          - >-
+            Tolerance for printed anchor coordinates is stated next to the test (float32 projection, 1e-3 px band on
+            printed values)
+        implementation_steps:
+          - >-
+            Extend the existing render harness with the label checks and machine-readable rows, or add a sibling harness
+            whose sources join RENDER_HARNESS_SOURCES in the root Makefile.
+          - >-
+            Add the pytest side modelled on tests/test_render_harness_c.py, reading constants back out of
+            src/render/starfield.h.
+          - Prove the checks are load-bearing with the scratch-build perturbation technique those gates already use.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test-c
+      - id: US-6
+        title: Labels drawn with rdpq_text_printf, never over the readout
+        acceptance_criteria:
+          - >-
+            Sun, Moon, Mercury, Venus, Mars, Jupiter, Saturn, star and constellation labels are all drawn with
+            STARS_FONT_ID through rdpq_text_printf, no second font registration
+          - >-
+            Sun and Moon get text labels by the same mechanism as the planets, not markers only - a source gate asserts
+            a label printf for each of the seven body names
+          - No label is drawn when its anchor is off-screen
+          - The frame-time readout stays legible - no label text lands in the reserved rectangle
+          - Labels are drawn before the readout printf so the readout wins any residual collision
+        implementation_steps:
+          - Add draw_labels() between draw_bodies() and the readout printf, honouring the current tier.
+          - Skip a label whose projected anchor is not visible, and one whose anchor lies in the reserved rectangle.
+          - >-
+            Decision: label rectangles use a named glyph advance constant (pixels per character) and a named glyph
+            height constant in src/render/starfield.h; the collision check is character-count multiplication,
+            host-testable without libdragon.
+          - >-
+            Extend tests/test_rom_source.py to assert the new stage order, a label printf per body name, and that no
+            label printf targets the reserved rectangle.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_rom_source.py
+  - id: EPIC-4
+    title: C-up label tiers and gate integration
+    objective: Let the player cycle label density and keep every repository gate green.
+    implementation_steps:
+      - >-
+        Add a static g_label_tier in rom/main.c with a default of the all-labels tier and a pressed.c_up branch that
+        cycles all, bodies-only, none.
+      - >-
+        Treat the middle tier as the seven solar-system bodies with text labels only (Sun, Moon, Mercury, Venus, Mars,
+        Jupiter, Saturn), and the none tier as skipping the whole label stage.
+      - Leave the existing C-down line toggle and the LINES knob untouched; label tiers never change g_lines_on.
+      - >-
+        Keep the packed-asset gates, the spec-record gate and the README command table consistent with whatever the
+        change adds.
+    user_stories:
+      - id: US-7
+        title: C-up cycles all labels, bodies only, none
+        acceptance_criteria:
+          - One press advances exactly one tier and a held button advances once, matching the pressed-edge pattern
+          - >-
+            The tiers cycle all labels (bodies, stars, constellations), then the seven bodies with text labels only,
+            then none, then back to all; bodies keep their markers in every tier, so the middle tier is proven to add
+            text labels rather than markers alone
+          - Stars and constellation names appear only in the all-labels tier
+          - >-
+            Constellation name text in the all-labels tier follows g_label_tier only and is drawn regardless of
+            g_lines_on (stick figures off does not hide constellation names); the none tier hides label text but leaves
+            g_lines_on and draw_constellations() unchanged - the combined C-up/C-down state is asserted by a source gate
+        implementation_steps:
+          - Mirror the pressed.c_down branch with a three-state modulo on g_label_tier.
+          - Gate draw_labels() on the tier and skip its whole pass in the none tier.
+          - >-
+            Extend tests/test_rom_source.py with a token assertion that reads the tier constant and the c_up branch out
+            of rom/main.c and confirms draw_constellations() is gated on g_lines_on only, never on g_label_tier.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_rom_source.py
+      - id: US-8
+        title: Clean-checkout gates pass with planets and labels on screen
+        acceptance_criteria:
+          - make test passes from a clean checkout with every new gate included
+          - make rom stages stars.bin and constellations.bin unchanged and builds rom/rom.z64
+          - make smoke still passes, accepting a picture where the Sun or a planet is culled at the fixed instant
+          - No new make target and no new staged asset appears in the gate-pinned recipes
+        implementation_steps:
+          - Run make clean, then make test, make rom and make smoke in that order.
+          - >-
+            If the smoke picture moves enough to trip tools/check_screenshot.py thresholds, recalibrate only with a
+            recorded measurement, per the N64P-4 rule that only a proven cause changes gate constants.
+          - >-
+            Update README.md's Commands or measurement notes only if the new gates or knobs need documenting, in the
+            format tests/test_readme.py pins.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - rom
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+risks:
+  - >-
+    Unresolved wording: the ticket says the middle tier is 'planets only' while the interview answers define it as all
+    seven solar-system bodies. This PRD follows the interview (N64P-6 Q01) and records the ticket wording as superseded.
+  - >-
+    The fixed instant 2026-11-29 03:00 UTC may put the Sun, Mercury and Venus below the horizon, so make smoke verifies
+    at most part of the seven bodies and cannot prove all seven markers.
+  - >-
+    tests/test_rom_source.py pins the frame-loop token order and the number of debugf calls in main(); both assertions
+    must be extended in the same commit or they will fail for the right reason.
+  - >-
+    Adding labels and markers changes the lit-pixel picture make smoke measures; recalibration of
+    tools/check_screenshot.py thresholds is a risk that needs a recorded measurement rather than a quiet edit.
+  - >-
+    Constellation label density: 89 features against a 320x240 field can produce crowded or mutually overlapping labels;
+    this ticket only guarantees clearance against the readout, not against each other.
+  - >-
+    Label tables as committed C source rather than a packed asset keeps test_rom_dfs_assets.py untouched but puts
+    data-derived numbers in a hand-maintained file, which is why both tables are cross-checked against their committed
+    sources by host tests.
+  - >-
+    Label rectangles come from glyph advance constants, so a mismatch with the debug mono font's real advance could let
+    a label graze the readout; the constants are asserted against the harness.
+approval:
+  approved_by: user
+  approved_at: '2026-12-05T04:47:54.916Z'

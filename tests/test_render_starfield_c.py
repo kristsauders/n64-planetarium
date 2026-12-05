@@ -2195,10 +2195,16 @@ def test_a_skipped_segment_leaves_no_coordinate_for_the_rasteriser(starfield_run
 # gates against the same reference.
 
 RENDER_MAIN_C = ROOT / "tests" / "c" / "render_main.c"
+# The src/sky/ units the render_main.c link reaches, the same list the Makefile's
+# RENDER_HARNESS_SOURCES names: the projection's three plus the sun, moon and
+# planets units the body placement rows call.
 RENDER_LINK_SRCS = (
     ROOT / "src" / "sky" / "coords.c",
     ROOT / "src" / "sky" / "time.c",
     ROOT / "src" / "sky" / "observer.c",
+    ROOT / "src" / "sky" / "sun.c",
+    ROOT / "src" / "sky" / "moon.c",
+    ROOT / "src" / "sky" / "planets.c",
 )
 
 # The fixed case names tests/c/render_main.c prints as bvcase rows.
@@ -2269,7 +2275,8 @@ def bvcase_run(tmp_path_factory: pytest.TempPathFactory) -> str:
 
     build = tmp_path_factory.mktemp("render_bv_oracle")
     objects = [build / f"{name}.o"
-               for name in ("starfield", "coords", "time", "observer", "render_main")]
+               for name in ("starfield", "coords", "time", "observer",
+                            "sun", "moon", "planets", "render_main")]
     for source, object_file in zip((STARFIELD_C, *RENDER_LINK_SRCS, RENDER_MAIN_C), objects,
                                    strict=True):
         _compile(build, source, object_file)

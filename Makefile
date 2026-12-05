@@ -74,14 +74,16 @@ C_HARNESS_SOURCES := $(SKY_SRCS) tests/c/main.c
 C_BUILD_DIR := build/c
 C_HARNESS_OBJECTS := $(addprefix $(C_BUILD_DIR)/,$(addsuffix .o,$(notdir $(basename $(C_HARNESS_SOURCES)))))
 
-# The render harness gate: tests/c/render_main.c built against src/render/starfield.c
-# and the three src/sky/ units that link reaches from there -- coords.c for the trig
+# The render harness gate: tests/c/render_main.c built against src/render/starfield.c,
+# the three src/sky/ units that link reaches from there -- coords.c for the trig
 # wrappers the projection uses, time.c for the angle normalization the look control
-# wraps through, observer.c for the horizon basis -- with the same host flags and the
-# same $(C_BUILD_DIR).  The sun, moon, planets and twilight units are not part of it:
-# the projection is pure geometry and calls none of them, so they stay out of the link.
+# wraps through, observer.c for the horizon basis -- and the three src/sky/ units the
+# body placement rows call, sun.c, moon.c and planets.c -- with the same host flags and
+# the same $(C_BUILD_DIR).  The twilight unit is not part of it: neither the projection
+# nor the body rows call it, so it stays out of the link.
 SRC_RENDER_SRCS := src/render/starfield.c
 RENDER_HARNESS_SOURCES := src/sky/coords.c src/sky/time.c src/sky/observer.c \
+src/sky/sun.c src/sky/moon.c src/sky/planets.c \
 $(SRC_RENDER_SRCS) tests/c/render_main.c
 RENDER_HARNESS_OBJECTS := $(addprefix $(C_BUILD_DIR)/,$(addsuffix .o,$(notdir $(basename $(RENDER_HARNESS_SOURCES)))))
 
@@ -265,12 +267,14 @@ test: lint vectors-check
 # publishes, prints its worst-error table on success and on failure alike, and exits
 # nonzero on any band violation.
 #
-# Then the render harness: compile the src/sky/ units src/render/starfield.c reaches,
-# that unit itself and tests/c/render_main.c, link them into build/c/render_harness and
-# run it.  It holds the gnomonic projection, the field of view, the off-screen rule and
-# the magnitude map to what src/render/starfield.h documents, and exits nonzero on any
-# failed check.  Its objects share $(C_BUILD_DIR) with the sky harness and are built
-# with the identical flags, so the two harnesses see the same compiled sky units.
+# Then the render harness: compile the src/sky/ units the render harness's link reaches
+# -- the projection's three plus the sun, moon and planets the body placement rows call
+# -- that unit itself and tests/c/render_main.c, link them into build/c/render_harness
+# and run it.  It holds the gnomonic projection, the field of view, the off-screen rule,
+# the magnitude map and the seven body places to what src/render/starfield.h and
+# src/sky/sky.h document, and exits nonzero on any failed check.  Its objects share
+# $(C_BUILD_DIR) with the sky harness and are built with the identical flags, so the two
+# harnesses see the same compiled sky units.
 test-c:
 	@set -e; \
 	$(CC_PROBE); \
