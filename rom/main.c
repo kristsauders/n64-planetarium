@@ -227,6 +227,31 @@ static struct constellation_endpoint g_segment_endpoints[2 * CONSTELLATIONS_MAX_
 
 static int g_lines_on = LINES_DEFAULT;
 
+/* Which labels this frame prints, as the three states of the C-up cycle
+ * docs/specs/N64P-6-prd.yaml EPIC-4 names: every label of the fixed night (the
+ * seven body names, the 25 star proper names and the constellation full names),
+ * the seven solar-system bodies with their text labels only -- the middle tier
+ * the interview's Q01 answer defines, Sun, Moon, Mercury, Venus, Mars, Jupiter
+ * and Saturn -- and no label text at all.  C-up advances one state per press
+ * and wraps, so the advance is a three-state modulo over LABEL_TIER_COUNT, and
+ * the default is the all-labels tier: the picture the label stage was drawn for
+ * opens before any button is pressed, exactly like the line-drawn field above.
+ *
+ * Frame-to-frame state like the toggle above, so a file-scope static rather
+ * than a local of the frame loop, which would be back to its initialiser every
+ * frame.  The tier carries no build-time knob of its own -- the C-down toggle
+ * and its LINES knob stay untouched -- and the two controls stay independent
+ * (docs/specs/N64P-6-prd.yaml's Decision): this flag is read by the label stage
+ * alone, so the none tier hides label text only and never changes g_lines_on or
+ * the stick figures, the body markers draw in every tier, and a constellation
+ * name follows this flag only, drawn whether or not the lines are on. */
+#define LABEL_TIER_ALL 0
+#define LABEL_TIER_BODIES 1
+#define LABEL_TIER_NONE 2
+#define LABEL_TIER_COUNT 3
+
+static int g_label_tier = LABEL_TIER_ALL;
+
 /* The fixed night: 2026-11-29T03:00:00Z, the instant
  * docs/specs/N64P-3-prd.yaml fixes for part 1, over Beacon, NY. */
 #define SKY_YEAR 2026
@@ -375,17 +400,24 @@ static int g_view_cache_valid;
  * ------------------------------------------------------------------------- */
 
 /* The stage names the log lines carry, so a reader can grep ares' output for
- * them and see which of the startup stages is missing.  The tint line is the fourth:
+ * them and see which of the startup stages is missing.  The bodies line is the
+ * third: it reports how many of the seven solar-system bodies
+ * bodies_precompute placed at the fixed instant, and how many of those stood
+ * above the horizon.  The tint line is the fourth:
  * it reports the draw table's own pairing check (draw_tint_pairing_violations), which
  * is the only place the ROM states that the colour a star is drawn in is the colour
  * computed from that star's own colour index and its own grey.  The disc line is the
  * fifth: it reports the round-disc geometry of draw_stars (draw_disc_geometry_check),
  * i.e. how many stars of the night are discs at all and whether the strip table the
- * discs are stacked from is one the RDP cannot drop a row of. */
+ * discs are stacked from is one the RDP cannot drop a row of.  The label line is the
+ * sixth: it reports the three startup anchor tables label_precompute filled -- the
+ * 25 name-table stars, the committed constellation rows and the seven bodies. */
 #define STAGE_LOG_CATALOG "stage: catalog loaded"
 #define STAGE_LOG_SKY "stage: sky precomputed"
+#define STAGE_LOG_BODIES "stage: bodies placed"
 #define STAGE_LOG_TINT "stage: draw table tinted"
 #define STAGE_LOG_DISC "stage: disc geometry"
+#define STAGE_LOG_LABELS "stage: labels anchored"
 #define STAGE_LOG_FIRST_FRAME "stage: first frame presented"
 
 /* ---------------------------------------------------------------------------
@@ -402,9 +434,10 @@ static int g_view_cache_valid;
  *
  * The stages are the two costs the frame has, plus the whole of it:
  *
- *   cpu  -- starfield_apply_view, the fill-mode setup and draw_stars' drawing loop:
- *           everything the R4300 itself executes before handing the frame over,
- *           bounded by a TICKS_READ taken as soon as draw_stars returns.
+ *   cpu  -- starfield_apply_view, the fill-mode setup and the draw_stars and
+ *           draw_bodies drawing loops: everything the R4300 itself executes before
+ *           handing the frame over, bounded by a TICKS_READ taken as soon as the
+ *           last draw stage returns.
  *   proj -- the projection stage on its own, the sub-stage of cpu that docs/specs/
  *           N64P-9-prd.yaml's stage list names "projection": starfield_apply_view and
  *           the view-cache decision of view_cache_refresh, i.e. re-projecting the
@@ -412,14 +445,15 @@ static int g_view_cache_valid;
  *           stick sat in its deadzone and the cache was reused.  It is bounded by the
  *           frame's own start tick and a TICKS_READ taken before the frame is drawn,
  *           so it holds no part of the fill-mode setup or of the rectangle queueing.
- *   rdp  -- the time the RDP is still busy with the display list draw_stars queued,
- *           measured by rspq_wait (rspq.h:713: it blocks until the RSP has executed
+ *   rdp  -- the time the RDP is still busy with the display list the draw stages
+ *           queued, measured by rspq_wait (rspq.h:713: it blocks until the RSP has executed
  *           every queued command, including the RDP drawing) followed by a second
  *           TICKS_READ.  rspq_wait serialises CPU and RDP, so this is a synchronised
  *           cost, not the overlapped one the frame really pays -- which is why it is
  *           asked for only on the once-per-second measurement frame and never in the
  *           steady-state path.
- *   text -- rdpq_text_printf's own cost: building that display list on the CPU.
+ *   text -- rdpq_text_printf's own cost: building that display list on the CPU --
+ *           the label stage's printfs and the frame-time readout alike.
  *   total-- the frame from the TICKS_READ before starfield_apply_view to the one
  *           after rdpq_detach_show.  On a measurement frame this total includes the
  *           rspq_wait the rdp stage needed; the cpu/rdp/text stages alone do not.
@@ -865,6 +899,213 @@ static void constellation_precompute(void)
                             &g_segment_endpoints[2 * i]);
         endpoint_precompute(g_segments[i].ra2_degrees, g_segments[i].dec2_degrees,
                             &g_segment_endpoints[2 * i + 1]);
+    }
+}
+
+/* ---------------------------------------------------------------------------
+ * The seven bodies, placed once.
+ * ------------------------------------------------------------------------- */
+
+/* The number of solar-system bodies this ROM places: the Sun, the Moon and the
+ * five visible planets -- no Uranus, Neptune or Pluto
+ * (docs/specs/N64P-6-prd.yaml US-1's out-of-scope list). */
+#define BODY_COUNT 7
+
+/* One body of the fixed night, in the shape the catalog tables gave the stars:
+ * the committed half -- the name the body is known by in src/sky/sky.h ("sun"
+ * and "moon" for the two entry points that take no name, and the planet list
+ * for sky_planet_altaz), the label text a later stage will draw, the marker
+ * size in pixels and the RGBA colour draw_bodies fills -- and the startup
+ * half, filled once by bodies_precompute and read-only from then on: the unit
+ * vector the frame loop projects through the cached basis, and the flag that
+ * says whether the body stood above the horizon at the instant.  The marker
+ * follows docs/specs/N64P-6-prd.yaml's draw order -- the Sun the largest and
+ * yellow, the Moon next and pale grey, Jupiter and Saturn medium in orange and
+ * pale gold, Mercury, Venus and Mars the smaller three in grey, cream and
+ * red-orange -- seven distinct sizes and seven distinct colours, every marker
+ * at least 1 x 1 pixel. */
+struct body_start {
+    const char *catalog_name;
+    const char *label_text;
+    float marker_size_px;
+    uint8_t color_rgba[4];
+    struct star_unit_vector vector;
+    int above_horizon;
+};
+
+/* The marker size and colour each body is drawn with, named as the float and int
+ * constants docs/specs/N64P-6-prd.yaml US-2's criteria ask for -- "marker sizes and
+ * colours are named as float/int constants readable by the source-level gate" -- and
+ * read out of this file by that gate rather than restated in it: the Sun the largest
+ * and yellow, the Moon second and pale grey, Jupiter and Saturn medium in orange and
+ * pale gold, Mercury, Venus and Mars the smaller three in grey, cream and
+ * red-orange -- seven distinct sizes and seven distinct colours, every size at least
+ * the one pixel rdpq_fill_rectangle draws at all.  The table below draws its rows
+ * from these macros, so what the gate reads and what the frame draws are one and the
+ * same numbers. */
+#define BODY_SUN_MARKER_SIZE 7.0f
+#define BODY_SUN_MARKER_COLOR { 255, 255, 0, 255 }
+#define BODY_MOON_MARKER_SIZE 6.0f
+#define BODY_MOON_MARKER_COLOR { 221, 221, 221, 255 }
+#define BODY_MERCURY_MARKER_SIZE 1.0f
+#define BODY_MERCURY_MARKER_COLOR { 150, 150, 150, 255 }
+#define BODY_VENUS_MARKER_SIZE 3.0f
+#define BODY_VENUS_MARKER_COLOR { 255, 236, 205, 255 }
+#define BODY_MARS_MARKER_SIZE 2.0f
+#define BODY_MARS_MARKER_COLOR { 235, 105, 60, 255 }
+#define BODY_JUPITER_MARKER_SIZE 5.0f
+#define BODY_JUPITER_MARKER_COLOR { 255, 160, 70, 255 }
+#define BODY_SATURN_MARKER_SIZE 4.0f
+#define BODY_SATURN_MARKER_COLOR { 240, 220, 120, 255 }
+
+/* The seven bodies in draw order.  Static and aligned like the tables above;
+ * the vector and the flag of every row are written once, by
+ * bodies_precompute, and read-only from then on. */
+static struct body_start g_bodies[BODY_COUNT] __attribute__((aligned(8))) = {
+    { "sun",     "Sun",     BODY_SUN_MARKER_SIZE,     BODY_SUN_MARKER_COLOR },
+    { "moon",    "Moon",    BODY_MOON_MARKER_SIZE,    BODY_MOON_MARKER_COLOR },
+    { "mercury", "Mercury", BODY_MERCURY_MARKER_SIZE, BODY_MERCURY_MARKER_COLOR },
+    { "venus",   "Venus",   BODY_VENUS_MARKER_SIZE,   BODY_VENUS_MARKER_COLOR },
+    { "mars",    "Mars",    BODY_MARS_MARKER_SIZE,    BODY_MARS_MARKER_COLOR },
+    { "jupiter", "Jupiter", BODY_JUPITER_MARKER_SIZE, BODY_JUPITER_MARKER_COLOR },
+    { "saturn",  "Saturn",  BODY_SATURN_MARKER_SIZE,  BODY_SATURN_MARKER_COLOR },
+};
+
+/* The bodies' half of the idle-view redraw cache the star and segment tables above
+ * share: where body i of g_bodies lands on the screen for the look direction in
+ * g_view_stamp, i.e. one struct star_screen per body, in the body table's own order,
+ * sized BODY_COUNT so the seven bodies always have a slot each.  A body is neither a
+ * star nor a segment -- its marker is the table's own size and colour rather than a
+ * magnitude-scaled dot or a thin quad -- but its screen place depends on nothing but
+ * the look direction it was seen through, so it is cached for exactly the same
+ * reason, rebuilt by the same single cache decision and with no second stamp and no
+ * second validity flag.  The visible flag the cached star_screen carries is what
+ * draw_bodies skips a culled or off-screen body on, the same flag the star stage
+ * reads, and x and y are the coordinates its marker is drawn at. */
+static struct star_screen g_body_screen[BODY_COUNT] __attribute__((aligned(8)));
+
+/* The startup counts the bodies stage line reports: how many rows
+ * bodies_precompute placed, and how many of those stood above the horizon at
+ * the fixed instant. */
+static int g_body_placed;
+static int g_body_above_horizon;
+
+/* The seven bodies, placed once, at the one instant the stars were placed at:
+ * the Sun through sky_sun_apparent_position and the one
+ * sky_altaz_from_equatorial every horizon place goes through, the Moon through
+ * sky_moon_altaz -- the geocentric place; the parallax a Beacon observer sees
+ * is up to a degree away and no body of this table applies it -- and the five
+ * planets through sky_planet_altaz by the names sky.h accepts.  Each place
+ * becomes the unit vector the frame loop projects through the cached basis,
+ * with starfield_unit_vector, the same star render path endpoint_precompute
+ * builds a segment endpoint with, so a body and a star land in one and the
+ * same frame.
+ *
+ * No body is dropped for standing below the horizon the way sky_precompute
+ * drops a below-horizon star: the table keeps all seven in draw order and the
+ * above_horizon flag says which of them the night had up -- the count the
+ * stage line reports -- and the same flag is what culls the body from the frame:
+ * the cached projection folds it into the body's screen record, so a body the
+ * night had down is culled from the picture however the view is panned
+ * (docs/specs/N64P-6-prd.yaml's reliability constraint: below the horizon or
+ * more than 90 degrees from the look direction, culled, never clamped onto the
+ * screen), while a body the night had up is what the frame loop's projection,
+ * made per frame through the cached basis, decides. */
+static void bodies_precompute(void)
+{
+    for (int i = 0; i < BODY_COUNT; i++) {
+        struct sky_altaz horizon;
+
+        if (strcmp(g_bodies[i].catalog_name, "sun") == 0) {
+            struct sky_radec apparent = sky_sun_apparent_position(&g_time);
+
+            horizon = sky_altaz_from_equatorial(apparent.ra_hours,
+                                                apparent.dec_degrees, &g_time,
+                                                &SKY_OBSERVER_BEACON);
+        } else if (strcmp(g_bodies[i].catalog_name, "moon") == 0) {
+            horizon = sky_moon_altaz(&g_time, &SKY_OBSERVER_BEACON);
+        } else {
+            horizon = sky_planet_altaz(g_bodies[i].catalog_name, &g_time,
+                                       &SKY_OBSERVER_BEACON);
+        }
+
+        starfield_unit_vector(horizon.altitude_degrees, horizon.azimuth_degrees,
+                              &g_bodies[i].vector);
+        g_bodies[i].above_horizon = horizon.altitude_degrees > 0.0f;
+        g_body_placed++;
+        g_body_above_horizon += g_bodies[i].above_horizon;
+    }
+}
+
+/* ---------------------------------------------------------------------------
+ * The label anchors: the startup directions the text labels hang off.
+ * ------------------------------------------------------------------------- */
+
+/* The three startup anchor tables docs/specs/N64P-6-prd.yaml EPIC-3 names, one
+ * per label table, each a struct star_unit_vector the same way the star and
+ * segment tables hold one: the site-frame direction of the label's anchor at
+ * the fixed instant, so a label is anchored in one and the same frame as the
+ * star or figure it names.  They are filled once by label_precompute and read
+ * unchanged by every frame, and static and aligned like every other table here
+ * because the frame loop allocates nothing.
+ *
+ * The star and constellation anchors come from the committed name tables --
+ * starfield_star_names and starfield_constellation_names, each row's J2000
+ * RA/Dec precessed to the instant through starfield_label_anchor -- and the
+ * body anchors are the unit vectors bodies_precompute already stored in
+ * g_bodies, copied so the label pass reads one table of anchors rather than
+ * reaching into the body table for them.  The tables are compile-time statics
+ * and every row is anchored unconditionally, so a missing name has no runtime
+ * path (the host gates catch a bad row instead). */
+static struct star_unit_vector g_star_label_anchor[STARFIELD_STAR_NAME_COUNT]
+    __attribute__((aligned(8)));
+static struct star_unit_vector g_constellation_label_anchor[STARFIELD_CONSTELLATION_NAME_COUNT]
+    __attribute__((aligned(8)));
+static struct star_unit_vector g_body_label_anchor[BODY_COUNT]
+    __attribute__((aligned(8)));
+
+/* The per-frame projected placements of those anchors: one struct star_screen
+ * per anchor, in the same order as the anchor table it projects, so the label
+ * draw stage reads the cached position and visible flag of an anchor the way
+ * draw_stars reads g_star_screen and draw_bodies reads g_body_screen.  They are
+ * rebuilt by the same single cached-view decision as the stars, the bodies and
+ * the segments -- view_cache_refresh, behind its early exit -- so a frame whose
+ * look direction did not move projects no anchor either, and a stale view is
+ * the only frame that does the maths. */
+static struct star_screen g_star_label_screen[STARFIELD_STAR_NAME_COUNT]
+    __attribute__((aligned(8)));
+static struct star_screen g_constellation_label_screen[STARFIELD_CONSTELLATION_NAME_COUNT]
+    __attribute__((aligned(8)));
+static struct star_screen g_body_label_screen[BODY_COUNT]
+    __attribute__((aligned(8)));
+
+/* The startup half of the label pass, run once after sky_precompute built the
+ * instant and after bodies_precompute stored the body vectors it copies: every
+ * star-name row and every constellation row turned into its anchor direction
+ * through starfield_label_anchor -- the same precess, horizon-convert and
+ * unit-vector chain rom/main.c's endpoint_precompute runs for a segment
+ * endpoint, one call per row -- and the seven body anchors taken from the
+ * vectors bodies_precompute stored.  No frame runs any of it: the frame loop
+ * projects these anchors through the cached basis with starfield_label_place,
+ * and does no precession, no horizon conversion and no trig of its own for a
+ * label (docs/specs/N64P-6-prd.yaml's performance constraint: no trig in the
+ * frame loop for labels). */
+static void label_precompute(void)
+{
+    for (int i = 0; i < STARFIELD_STAR_NAME_COUNT; i++) {
+        starfield_label_anchor(starfield_star_names[i].ra_hours,
+                               starfield_star_names[i].dec_degrees, &g_time,
+                               &g_star_label_anchor[i]);
+    }
+
+    for (int i = 0; i < STARFIELD_CONSTELLATION_NAME_COUNT; i++) {
+        starfield_label_anchor(starfield_constellation_names[i].ra_hours,
+                               starfield_constellation_names[i].dec_degrees, &g_time,
+                               &g_constellation_label_anchor[i]);
+    }
+
+    for (int i = 0; i < BODY_COUNT; i++) {
+        g_body_label_anchor[i] = g_bodies[i].vector;
     }
 }
 
@@ -1320,18 +1561,19 @@ static void draw_precompute(void)
  * them, which is the whole point of the cache and the reason a frame with the stick
  * at rest projects nothing at all.
  *
- * The rebuild is both tables at once: after the stars, one
+ * The rebuild is every table at once: after the stars and the seven bodies, one
  * starfield_project_segment_vector per loaded segment through the same g_basis, from
  * the two precessed endpoint vectors constellation_precompute built at startup, into
  * the slot of the same index in g_segment_screen.  One basis for the frame is what
- * makes that free -- the segments need no trig of their own, no second basis and no
- * second look direction, and the whole-segment rule the render layer applies there
- * (src/render/starfield.h) is decided from the endpoint vectors, not from anything
- * this function recomputes.  It is inside the same early exit for the same reason: a
- * frame whose look direction did not move re-projects no segments either, so the
- * steady-state cost of the stick figures is the drawing of cached coordinates and
- * nothing else (docs/specs/N64P-5-prd.yaml: "the segment screen table is rebuilt only
- * when the cached view is stale, never per frame while idle"). */
+ * makes that free -- the bodies and the segments need no trig of their own, no second
+ * basis and no second look direction, and the whole-segment rule the render layer
+ * applies there (src/render/starfield.h) is decided from the endpoint vectors, not
+ * from anything this function recomputes.  It is inside the same early exit for the
+ * same reason: a frame whose look direction did not move re-projects no segments or
+ * bodies either, so the steady-state cost of the stick figures is the drawing of
+ * cached coordinates and nothing else (docs/specs/N64P-5-prd.yaml: "the segment
+ * screen table is rebuilt only when the cached view is stale, never per frame while
+ * idle"). */
 static void view_cache_refresh(void)
 {
     if (g_view_cache_valid && g_view.azimuth_degrees == g_view_stamp.azimuth_degrees &&
@@ -1345,6 +1587,32 @@ static void view_cache_refresh(void)
         starfield_project_vector(&g_star_draw[i].vector, &g_basis, &g_star_screen[i]);
     }
 
+    /* The bodies join the same rebuild: each body's startup unit vector -- the
+     * direction bodies_precompute stored beside its marker size and colour --
+     * through this frame's basis into the cache slot of the same index.  Like the
+     * stars and the segments they need no basis, no trig and no precession of their
+     * own, and like them they are re-projected only while the cached view is stale,
+     * so an idle frame projects no body either and draw_bodies reads the cached
+     * position and visible flag the same way it reads the stars'.
+     *
+     * The horizon rule docs/specs/N64P-6-prd.yaml's reliability constraint puts on
+     * bodies -- below the horizon or more than 90 degrees from the look direction,
+     * culled, never clamped onto the screen -- is folded into the record here.  The
+     * projection alone culls only the behind-view and off-screen cases, and the
+     * horizon is a property of the body's startup place, not of the vector the
+     * basis projects, so the flag bodies_precompute stored is what says it: a body
+     * below the horizon at the fixed instant keeps the not-visible, x-and-y-at-0
+     * record every other cull leaves, however the view is panned toward its
+     * azimuth, and draw_bodies' visible-flag skip culls it like any other. */
+    for (int i = 0; i < BODY_COUNT; i++) {
+        starfield_project_vector(&g_bodies[i].vector, &g_basis, &g_body_screen[i]);
+        if (!g_bodies[i].above_horizon) {
+            g_body_screen[i].x = 0.0f;
+            g_body_screen[i].y = 0.0f;
+            g_body_screen[i].visible = 0;
+        }
+    }
+
     /* The segments are projected only while the stick figures are on: with the lines
      * hidden -- by C-down or by the LINES=0 build the measurements are taken with --
      * nothing reads g_segment_screen this frame, so projecting it would make the
@@ -1356,6 +1624,29 @@ static void view_cache_refresh(void)
                                              &g_segment_endpoints[2 * i + 1].vector,
                                              &g_basis, &g_segment_screen[i]);
         }
+    }
+
+    /* The label anchors join the same rebuild: each anchor's startup direction
+     * through this frame's basis into the screen slot of the same index, with
+     * starfield_label_place -- the projection plus the one rule the labels add,
+     * the reserved readout rectangle, folded to visible 0 with x and y at 0 --
+     * so a label is never drawn over the frame-time readout.  Like the stars,
+     * the bodies and the segments they need no basis, no trig and no
+     * precession of their own, and like them they are re-projected only while
+     * the cached view is stale, so an idle frame projects no anchor either and
+     * the label draw stage reads the cached position and visible flag the same
+     * way the star and body stages read theirs. */
+    for (int i = 0; i < STARFIELD_STAR_NAME_COUNT; i++) {
+        starfield_label_place(&g_star_label_anchor[i], &g_basis, &g_star_label_screen[i]);
+    }
+
+    for (int i = 0; i < STARFIELD_CONSTELLATION_NAME_COUNT; i++) {
+        starfield_label_place(&g_constellation_label_anchor[i], &g_basis,
+                              &g_constellation_label_screen[i]);
+    }
+
+    for (int i = 0; i < BODY_COUNT; i++) {
+        starfield_label_place(&g_body_label_anchor[i], &g_basis, &g_body_label_screen[i]);
     }
 
     g_view_stamp = g_view;
@@ -1548,6 +1839,169 @@ static void draw_stars(void)
     }
 }
 
+/* Every visible body of the fixed night, as its marker: one filled rectangle at the
+ * body's table size, in the body's table colour.
+ *
+ * The positions are read from g_body_screen, the cache view_cache_refresh keeps for
+ * the look direction of g_view -- the same table and the same rule the star stage
+ * reads g_star_screen from: this loop projects nothing, does no trig and calls no
+ * starfield entry point.  A body the projection reported visible 0 -- culled behind
+ * the view or off the 320x240 screen, the two cases the star_screen's visible flag
+ * covers -- is skipped and queues no primitive at all, and a body is never clamped
+ * onto the screen the way a star's bounding box is: a marker pushed back on-screen
+ * would mark a place the body is not in, so a body near an edge runs off it and the
+ * RDP scissor clips what is outside.
+ *
+ * The size and the colour are the body table's own row -- the marker size and the
+ * RGBA colour g_bodies carries beside the vector bodies_precompute projected -- and
+ * the fill colour is set once per body, from that body's own row and before its
+ * primitive is queued, exactly as the star stage sets one per star, so the body next
+ * to a yellow Sun keeps its own colour.  Every row's size is at least one pixel,
+ * and rdpq_fill_rectangle scales its coordinates by four into subpixels and drops a
+ * rectangle under four subpixels (one pixel) wide or tall, so no visible marker is
+ * dropped for being thin; the far edges are x + size and y + size, the shape the
+ * small-star path draws.
+ *
+ * The stage sits between draw_stars and the text of docs/specs/N64P-6-prd.yaml
+ * US-2's decision: its rectangles are queued before the frame-time readout, so the
+ * text is written over the markers rather than the markers over the readout. */
+static void draw_bodies(void)
+{
+    for (int i = 0; i < BODY_COUNT; i++) {
+        const struct star_screen screen = g_body_screen[i];
+
+        if (!screen.visible) {
+            continue;
+        }
+
+        rdpq_set_fill_color(RGBA32(g_bodies[i].color_rgba[0], g_bodies[i].color_rgba[1],
+                                   g_bodies[i].color_rgba[2], g_bodies[i].color_rgba[3]));
+        rdpq_fill_rectangle(screen.x, screen.y,
+                            screen.x + g_bodies[i].marker_size_px,
+                            screen.y + g_bodies[i].marker_size_px);
+    }
+}
+
+/* The label-rectangle collision rule of the text stage: does the rectangle a
+ * label of ``chars`` characters printed at baseline (x, y) covers reach into the
+ * reserved readout rectangle?  rdpq_text_printf takes (x, y) as the text's
+ * baseline and the built-in font's glyphs carry negative yoff, so the glyph
+ * rectangle is the band the named glyph height tall *above* the baseline --
+ * y - STARFIELD_GLYPH_HEIGHT_PX to y -- and ``chars`` times the named glyph
+ * advance wide: the two constants src/render/starfield.h declares for exactly
+ * this check, so the arithmetic is the character-count multiplication
+ * docs/specs/N64P-6-prd.yaml US-6's decision names and a host test can
+ * reproduce it without libdragon.  The overlap test is the general rectangle
+ * one -- each rectangle's near and far edges -- not the anchor rule
+ * starfield_label_place folds into its visible flag: a label whose text would
+ * reach into the readout is skipped here even where its anchor is allowed to
+ * draw -- an anchor just past the reserved rectangle's bottom bound prints its
+ * glyph tops into the readout's band -- so the frame-time readout keeps its
+ * corner however the text is placed relative to its anchor. */
+static int label_rectangle_over_readout(float x, float y, int chars)
+{
+    float width = (float)chars * STARFIELD_GLYPH_ADVANCE_PX;
+    float top = y - STARFIELD_GLYPH_HEIGHT_PX;
+
+    return x < STARFIELD_LABEL_RESERVED_MAX_X
+           && x + width > 0.0f
+           && top < STARFIELD_LABEL_RESERVED_MAX_Y
+           && y > 0.0f;
+}
+
+/* The text labels of the fixed night, one line of text per visible anchor: the
+ * 25 star proper names, the 88 constellation full names and the seven body
+ * names, each drawn with the font STARS_FONT_ID main() registered -- no second
+ * font registration -- at the placement view_cache_refresh put its anchor
+ * through, and each table walked only as far as the C-up label tier above
+ * allows: the none tier returns before any of them and skips the whole pass,
+ * the all-labels tier walks all three, and the bodies-only tier walks the body
+ * table alone, so the seven body names are printed in that tier and no star or
+ * constellation name is (docs/specs/N64P-6-prd.yaml EPIC-4; the tier is the
+ * label stage's own state and the only state it reads -- g_lines_on is not one
+ * of them, so a constellation name drawn in the all-labels tier is drawn
+ * whether or not the stick figures are toggled on).
+ *
+ * The positions and the visible flags are read from the three cached screen
+ * tables, the same way draw_stars reads g_star_screen and draw_bodies reads
+ * g_body_screen: this stage projects nothing, does no trig and calls no
+ * starfield entry point.  A label whose anchor the placement reported not
+ * visible -- behind the view, off the 320x240 screen or inside the reserved
+ * readout rectangle, the three cases starfield_label_place folds into the flag
+ * -- is skipped and prints nothing, and over that the label's own rectangle is
+ * checked against the reserved readout rectangle
+ * (label_rectangle_over_readout) and skipped when it reaches into it, so no
+ * label text is ever drawn over the frame-time readout.
+ *
+ * The stage sits between draw_bodies() and the frame-time readout printf
+ * (docs/specs/N64P-6-prd.yaml US-6's decision), inside the text stage's tick
+ * window: its rdpq_text_printf calls are the frame's other text work, and the
+ * readout is printed after them so the readout wins any residual collision. */
+static void draw_labels(void)
+{
+    /* The none tier hides label text only: the whole label pass is skipped and
+     * the frame is the pre-ticket one as far as text goes -- the markers, the
+     * stick figures, the stars and the readout are drawn whatever the tier, and
+     * nothing here changes g_lines_on or draw_constellations(). */
+    if (g_label_tier == LABEL_TIER_NONE) {
+        return;
+    }
+
+    /* The star and constellation names belong to the all-labels tier alone: the
+     * bodies-only tier prints the seven body names and nothing else, which is
+     * what makes that tier add text labels to the markers rather than being a
+     * second markers-only view. */
+    if (g_label_tier == LABEL_TIER_ALL) {
+        for (int i = 0; i < STARFIELD_STAR_NAME_COUNT; i++) {
+            const struct star_screen screen = g_star_label_screen[i];
+
+            if (!screen.visible) {
+                continue;
+            }
+            if (label_rectangle_over_readout(screen.x, screen.y,
+                                             (int)strlen(starfield_star_names[i].name))) {
+                continue;
+            }
+
+            rdpq_text_printf(NULL, STARS_FONT_ID, screen.x, screen.y, "%s",
+                             starfield_star_names[i].name);
+        }
+
+        for (int i = 0; i < STARFIELD_CONSTELLATION_NAME_COUNT; i++) {
+            const struct star_screen screen = g_constellation_label_screen[i];
+
+            if (!screen.visible) {
+                continue;
+            }
+            if (label_rectangle_over_readout(screen.x, screen.y,
+                                             (int)strlen(starfield_constellation_names[i].name))) {
+                continue;
+            }
+
+            rdpq_text_printf(NULL, STARS_FONT_ID, screen.x, screen.y, "%s",
+                             starfield_constellation_names[i].name);
+        }
+    }
+
+    /* The body labels print in both label tiers that print any text -- all and
+     * bodies-only -- at the body anchors' own cached placements, the same pass
+     * the all-labels tier walks them with. */
+    for (int i = 0; i < BODY_COUNT; i++) {
+        const struct star_screen screen = g_body_label_screen[i];
+
+        if (!screen.visible) {
+            continue;
+        }
+        if (label_rectangle_over_readout(screen.x, screen.y,
+                                         (int)strlen(g_bodies[i].label_text))) {
+            continue;
+        }
+
+        rdpq_text_printf(NULL, STARS_FONT_ID, screen.x, screen.y, "%s",
+                         g_bodies[i].label_text);
+    }
+}
+
 int main(void)
 {
     /* Both debug channels: debug_init_usblog needs a USB cable on a dev cart,
@@ -1584,6 +2038,22 @@ int main(void)
      * instant sky_precompute built is the one their endpoints are precessed to,
      * so this runs after it and before any frame is drawn. */
     constellation_precompute();
+
+    /* The seven bodies get the same treatment again: their places at the one
+     * fixed instant are computed here, once, into the table above, and the
+     * frame loop below only projects the unit vectors this stage stored. */
+    bodies_precompute();
+    debugf("%s: placed=%d above_horizon=%d\n", STAGE_LOG_BODIES,
+           g_body_placed, g_body_above_horizon);
+
+    /* The label anchors get the same startup treatment: the instant and the
+     * body vectors are both in place above, so every name-table star, every
+     * constellation row and every body has its anchor direction here, and the
+     * frame loop below only projects the anchors this stage stored. */
+    label_precompute();
+    debugf("%s: stars=%d constellations=%d bodies=%d\n", STAGE_LOG_LABELS,
+           STARFIELD_STAR_NAME_COUNT, STARFIELD_CONSTELLATION_NAME_COUNT,
+           BODY_COUNT);
 
     /* The night's fixed half of the draw maths, once the night itself is known:
      * every kept star gets its direction, its point size and its grey here, so
@@ -1642,6 +2112,20 @@ int main(void)
             g_view_cache_valid = 0;
         }
 
+        /* C-up cycles the label tier: all labels, the seven bodies with text
+         * labels, none, then back to all.  The same pressed-edge reading as the
+         * C-down branch above -- the same joypad_get_buttons_pressed snapshot,
+         * so one press advances exactly one tier and a button held through
+         * several frames advances once, because the later frames report the
+         * button as held rather than as pressed -- and the three-state modulo
+         * is what wraps the none tier back to all.  The branch writes this flag
+         * alone: the tier never touches g_lines_on, the view cache or the stick
+         * pan, which is what keeps the two toggles independent
+         * (docs/specs/N64P-6-prd.yaml's Decision). */
+        if (pressed.c_up) {
+            g_label_tier = (g_label_tier + 1) % LABEL_TIER_COUNT;
+        }
+
         /* The frame's own time, for both the pan and the readout.  This is a
          * libdragon preview API: rom/Makefile gets it because n64.mk:8 defaults
          * LIBDRAGON_PREVIEW to 2, which is the value that declares it usable
@@ -1682,14 +2166,19 @@ int main(void)
 
         /* The pattern savedoodle.c draws: attach and clear (which fills the
          * surface with opaque black), the stick figures as thin quads in the standard
-         * mode with the flat combiner, fill-mode rectangles for the stars, then hand the
-         * surface to the VI.  The lines come first so the stars overwrite the crossings
-         * (docs/specs/N64P-5-prd.yaml's US-4 ordering), and fill mode is re-entered
-         * before them rather than left over from the previous frame's text pass.  The
-         * line stage is the one the C-down toggle switches: with g_lines_on 0 the frame
-         * queues no triangle at all and is the pre-ticket frame, so standard mode is
-         * still entered -- it is the mode the frame is written for, and skipping it for
-         * one stage would make the draw order depend on the toggle. */
+         * mode with the flat combiner, fill-mode rectangles for the stars and the
+         * bodies, the label text, then hand the surface to the VI.  The lines come
+         * first so the stars overwrite the crossings (docs/specs/N64P-5-prd.yaml's
+         * US-4 ordering), and fill mode is re-entered before them rather than left
+         * over from the previous frame's text pass.  The bodies are marked after the
+         * stars and before the readout (docs/specs/N64P-6-prd.yaml US-2's decision),
+         * so the text is never covered by a marker, and the labels are printed after
+         * the bodies and before the readout (the same spec's US-6 decision), so the
+         * readout is never covered by a label.  The line stage is the one the C-down
+         * toggle switches: with g_lines_on 0 the frame queues no triangle at all and
+         * is the pre-ticket frame, so standard mode is still entered -- it is the mode
+         * the frame is written for, and skipping it for one stage would make the draw
+         * order depend on the toggle. */
         rdpq_attach_clear(surface, NULL);
         rdpq_set_mode_standard();
         if (g_lines_on) {
@@ -1697,9 +2186,10 @@ int main(void)
         }
         rdpq_set_mode_fill(RGBA32(0, 0, 0, 255));
         draw_stars();
+        draw_bodies();
 
         /* The CPU stage ends right here: what precedes this read is what the R4300
-         * executed for this frame, while the display list draw_stars queued is
+         * executed for this frame, while the display list the draw stages queued is
          * still running on the RSP and RDP behind it. */
         cpu_end_tick = TICKS_READ();
         g_ticks_cpu = TICKS_DISTANCE(frame_tick, cpu_end_tick);
@@ -1712,7 +2202,11 @@ int main(void)
             g_ticks_rdp = TICKS_SINCE(cpu_end_tick);
         }
 
+        /* The text stage: the label printfs and the frame-time readout, in that
+         * order, so the readout is the last text written and wins any residual
+         * collision with a label (docs/specs/N64P-6-prd.yaml US-6's decision). */
         text_tick = TICKS_READ();
+        draw_labels();
         rdpq_text_printf(NULL, STARS_FONT_ID, 8, 12, "%.1f ms",
                          delta_time * 1000.0f);
         g_ticks_text = TICKS_SINCE(text_tick);

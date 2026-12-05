@@ -312,22 +312,25 @@ def test_the_rom_opens_the_emulator_debug_channel_the_header_declares() -> None:
 
 
 @pytest.mark.skipif(not DEBUG_HEADER.is_file(), reason=f"{DEBUG_HEADER} is not installed")
-def test_the_stage_debugf_lines_report_the_three_startup_counts() -> None:
-    """The three counters the N64P-4 spec keeps in the ROM permanently: how many
-    records the catalog held, how many of them were above the horizon, and what the
-    first presented frame was worth.  Each debugf must sit directly on the stage it
-    reports, so a stage that bails out leaves its line unprinted.
+def test_the_stage_debugf_lines_report_the_startup_counts() -> None:
+    """The five startup counts the ROM keeps in its stage log: how many records the
+    catalog held, how many of them were above the horizon, how many of the seven
+    solar-system bodies bodies_precompute placed and how many of those stood above
+    the horizon, how many label anchors label_precompute filled in each of its
+    three tables, and what the first presented frame was worth.  Each debugf must sit
+    directly on the stage it reports, so a stage that bails out leaves its line
+    unprinted.
 
-    The fourth line allowed here is the N64P-9 per-stage tick timing, which is
+    The sixth line allowed here is the N64P-9 per-stage tick timing, which is
     rate-limited to once per second by the gate the tests below pin; every other
-    frame stays quiet so the three startup counts are not buried in per-frame spam.
+    frame stays quiet so the startup counts are not buried in per-frame spam.
     """
     body = _strip_c_comments(_main_body())
     flat = " ".join(body.split())
     calls = _debugf_calls(flat)
-    assert len(calls) == 4, (
+    assert len(calls) == 6, (
         f"rom/main.c logs {len(calls)} stage lines in main(); the only ones allowed are "
-        "the three startup counts and the rate-limited per-second stage timing line"
+        "the five startup counts and the rate-limited per-second stage timing line"
     )
     timing = [call for _, call in calls if "STAGE_LOG_TIMING" in call]
     assert len(timing) == 1, (
@@ -335,30 +338,375 @@ def test_the_stage_debugf_lines_report_the_three_startup_counts() -> None:
         "measurement gate reads out of the ROM is allowed"
     )
 
-    def stage_call(stage: str, macro: str, counter: str, before: str) -> None:
+    def stage_call(stage: str, macro: str, counters: tuple[str, ...], before: str) -> None:
         found = [(offset, call) for offset, call in calls if macro in call]
         assert len(found) == 1, (
             f"rom/main.c has {len(found)} debugf lines naming {macro} for the {stage} stage"
         )
         offset, call = found[0]
-        assert counter in call, f"rom/main.c's {stage} log line does not report {counter}"
+        for counter in counters:
+            assert counter in call, f"rom/main.c's {stage} log line does not report {counter}"
         assert flat[:offset].rstrip().endswith(before), (
             f"rom/main.c's {stage} log line does not directly follow {before}, so it "
             "does not report that stage's outcome"
         )
 
-    stage_call("catalog_load", "STAGE_LOG_CATALOG", "g_star_count", "catalog_load();")
-    stage_call("sky_precompute", "STAGE_LOG_SKY", "g_sky_star_count", "sky_precompute();")
+    stage_call("catalog_load", "STAGE_LOG_CATALOG", ("g_star_count",), "catalog_load();")
+    stage_call("sky_precompute", "STAGE_LOG_SKY", ("g_sky_star_count",), "sky_precompute();")
+    stage_call(
+        "bodies_precompute",
+        "STAGE_LOG_BODIES",
+        ("g_body_placed", "g_body_above_horizon"),
+        "bodies_precompute();",
+    )
+    stage_call(
+        "label_precompute",
+        "STAGE_LOG_LABELS",
+        ("STARFIELD_STAR_NAME_COUNT", "STARFIELD_CONSTELLATION_NAME_COUNT", "BODY_COUNT"),
+        "label_precompute();",
+    )
     stage_call(
         "first frame",
         "STAGE_LOG_FIRST_FRAME",
-        "delta_time",
+        ("delta_time",),
         "if (first_frame) { first_frame = 0;",
     )
 
-    for name in ("STAGE_LOG_CATALOG", "STAGE_LOG_SKY", "STAGE_LOG_FIRST_FRAME"):
+    for name in ("STAGE_LOG_CATALOG", "STAGE_LOG_SKY", "STAGE_LOG_BODIES",
+                 "STAGE_LOG_LABELS", "STAGE_LOG_FIRST_FRAME"):
         assert re.search(rf"#define\s+{name}\s+\"", _MAIN_C), (
             f"rom/main.c uses {name} without defining it as a stage name"
+        )
+
+
+def test_no_body_sky_entry_point_runs_in_the_frame_loop() -> None:
+    """The seven bodies are placed once at startup, in bodies_precompute, at the
+    same fixed instant as the stars, and a frame only projects the unit vectors
+    that stage stored through the cached basis (docs/specs/N64P-6-prd.yaml US-1's
+    no-trig-in-the-frame-loop constraint): none of the three body entry points may
+    appear anywhere in main()'s frame loop, and the placement call must sit ahead
+    of the loop, exactly once, so the first frame never projects an unfilled
+    table and no frame ever re-fills it.
+    """
+    main = _strip_c_comments(_main_body())
+    loop = _frame_loop()
+    for name in ("sky_sun_apparent_position", "sky_moon_altaz", "sky_planet_altaz"):
+        assert name not in loop, (
+            f"rom/main.c's frame loop calls {name}: body placement belongs to "
+            "bodies_precompute at startup, and a frame may only project the "
+            "vectors that stage stored"
+        )
+    assert main.count("bodies_precompute();") == 1, (
+        f"rom/main.c calls bodies_precompute() {main.count('bodies_precompute();')} times "
+        "in main(): the body table is filled once at startup, and a second call -- "
+        "inside the frame loop or after it -- would put the body entry points' trig "
+        "where the sky_* name check above cannot see it"
+    )
+    assert main.index("bodies_precompute();") < main.index("while (1) {"), (
+        "rom/main.c calls bodies_precompute() only after the frame loop starts, "
+        "so the first frames would project the never-filled body table"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The body marker stage (docs/specs/N64P-6-prd.yaml US-2 "Distinct marker for each
+# body"): one filled rectangle per visible body at the body table's own size and
+# colour, drawn between the star stage and the text so the markers never cover the
+# readout, with the culled bodies of the frame skipped and never clamped onto the
+# screen.
+#
+# What the source can be held to here, because no emulator runs in the host gates:
+# * the seven marker rows are named as float/int constants -- BODY_<NAME>_MARKER_SIZE
+#   and BODY_<NAME>_MARKER_COLOR -- that are seven distinct sizes and seven distinct
+#   RGBA colours, every size at least the one pixel rdpq_fill_rectangle draws at all,
+#   and the drawn g_bodies table is held to those constants rather than to a second
+#   copy of them restated here;
+# * the markers are drawn from the same view cache the stars and the segments use:
+#   one aligned file-scope slot per body, projected inside the cached refresh behind
+#   its early exit, and no projection of its own in the frame loop or the draw stage;
+# * a body the cache reports not visible queues no primitive, and the draw stage
+#   clamps nothing onto the screen.
+# ---------------------------------------------------------------------------
+
+
+#: The named marker constants rom/main.c declares per body, on the #define shape the
+#: repo's other gate-read constants use: BODY_<NAME>_MARKER_SIZE as a float literal
+#: and BODY_<NAME>_MARKER_COLOR as the four RGBA channels of the row's colour.
+_BODY_SIZE_DEFINE = re.compile(
+    r"^#\s*define\s+BODY_([A-Z]+)_MARKER_SIZE\s+([0-9]+(?:\.[0-9]+)?)f\b", re.M)
+_BODY_COLOR_DEFINE = re.compile(
+    r"^#\s*define\s+BODY_([A-Z]+)_MARKER_COLOR\s+\{\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+)\s*\}",
+    re.M)
+
+
+def _body_marker_constants() -> dict[str, tuple[float, tuple[int, int, int, int]]]:
+    """The named marker constants of rom/main.c: each body's marker size and RGBA
+    colour as the #defines name them, read out of the source rather than restated
+    here, keyed by the upper-case body name the constant carries."""
+    code = _strip_c_comments(_MAIN_C)
+    sizes = {name: float(value) for name, value in _BODY_SIZE_DEFINE.findall(code)}
+    colours = {
+        name: (int(r), int(g), int(b), int(a))
+        for name, r, g, b, a in _BODY_COLOR_DEFINE.findall(code)
+    }
+    assert set(sizes) == set(colours), (
+        f"rom/main.c names marker sizes for {sorted(sizes)} but colours for "
+        f"{sorted(colours)}: a body whose size or colour constant is missing or "
+        "mis-shaped is a body the gate cannot read"
+    )
+    return {name: (sizes[name], colours[name]) for name in sizes}
+
+
+def _body_marker_table_block() -> str:
+    """The g_bodies initialiser of rom/main.c, braces matched: the table the frame
+    draws from, held to the named constants above."""
+    code = _strip_c_comments(_MAIN_C)
+    start = code.index("static struct body_start g_bodies[BODY_COUNT]")
+    return _brace_block(code, code.index("{", start))
+
+
+#: One row of rom/main.c's g_bodies initialiser as it draws from the named constants:
+#: the catalog name, the label text the label stage prints for it, and the two
+#: BODY_<NAME>_MARKER_* macros the row's size and colour are.  Parsing the row instead
+#: of searching the block for each macro is what binds a named constant to the body
+#: that draws it: a row handed another body's macros carries the right numbers on the
+#: wrong body, and only the row's own name against its own macros catches that.
+_BODY_TABLE_ROW = re.compile(
+    r'\{\s*"([a-z]+)",\s*"([^"]+)",\s*(BODY_[A-Z]+_MARKER_SIZE),\s*'
+    r'(BODY_[A-Z]+_MARKER_COLOR)\s*\}'
+)
+
+
+def test_the_seven_body_markers_are_seven_distinct_sizes_and_colours() -> None:
+    """docs/specs/N64P-6-prd.yaml US-2's criteria over the named constants: the Sun
+    the largest and yellow, the Moon second and pale grey, Jupiter and Saturn medium
+    in orange and pale gold, Mercury, Venus and Mars the smaller three in grey, cream
+    and red-orange -- seven distinct marker sizes and seven distinct RGBA colours,
+    every marker at least one pixel wide and tall so rdpq_fill_rectangle does not
+    drop it, and the sizes and colours named as float/int constants readable by the
+    source-level gate.  The numbers are read out of rom/main.c's own #defines and the
+    drawn g_bodies table is held to them row by row -- each row's macros are the ones
+    named for that row's body -- so the gate holds the constants the ROM draws with,
+    on the bodies it draws them for, rather than a second copy of them that can drift
+    apart from it."""
+    count = int(_define_number(_MAIN_C, "BODY_COUNT", ROM_MAIN))
+    constants = _body_marker_constants()
+    assert len(constants) == count, (
+        f"rom/main.c names {len(constants)} bodies' marker constants for the {count} "
+        "bodies BODY_COUNT names, so a body would be marked with a value the gate "
+        "never reads or go unmarked"
+    )
+
+    sizes = [marker[0] for marker in constants.values()]
+    colours = [marker[1] for marker in constants.values()]
+    assert len(set(sizes)) == count, (
+        f"the {count} body markers do not use {count} distinct sizes: {sizes} -- two "
+        "bodies would share a marker size, which is the one thing US-2 rules out"
+    )
+    assert len(set(colours)) == count, (
+        f"the {count} body markers do not use {count} distinct RGBA colours: {colours} "
+        "-- two bodies would share a marker colour, which is the one thing US-2 rules "
+        "out"
+    )
+    for name, (size, colour) in constants.items():
+        assert size >= 1.0, (
+            f"rom/main.c marks {name} at {size} px, under the one pixel "
+            "rdpq_fill_rectangle scales to four subpixels and draws at all, so the "
+            "marker would be dropped without a word"
+        )
+        assert all(0 <= channel <= 255 for channel in colour), (
+            f"rom/main.c marks {name} in RGBA{colour}, a channel outside the byte range "
+            "the fill colour is set from"
+        )
+
+    block = _body_marker_table_block()
+    rows = _BODY_TABLE_ROW.findall(block)
+    assert len(rows) == count, (
+        f"rom/main.c's g_bodies table carries {len(rows)} well-formed rows for the "
+        f"{count} bodies BODY_COUNT names, so the draw stage would walk rows the "
+        "table does not have or leave bodies unmarked"
+    )
+    for name, _label, size_macro, colour_macro in rows:
+        assert name.upper() in constants, (
+            f"rom/main.c's g_bodies table carries a row for {name}, which has no "
+            "named BODY_*_MARKER_SIZE/COLOR constants for the gate to read"
+        )
+        assert size_macro == f"BODY_{name.upper()}_MARKER_SIZE", (
+            f"rom/main.c's g_bodies row for {name} draws {size_macro}, not the "
+            "BODY_*_MARKER_SIZE constant named for that body, so the drawn marker "
+            "size is not the constant the gate read"
+        )
+        assert colour_macro == f"BODY_{name.upper()}_MARKER_COLOR", (
+            f"rom/main.c's g_bodies row for {name} draws {colour_macro}, not the "
+            "BODY_*_MARKER_COLOR constant named for that body, so the drawn marker "
+            "colour is not the constant the gate read"
+        )
+
+
+def test_the_body_screen_cache_is_projected_only_in_the_cached_refresh() -> None:
+    """The bodies join the stars and the segments in the one cache rebuild: one aligned
+    file-scope star_screen slot per body, the projection inside view_cache_refresh
+    behind its early exit and before the stamp moves, and neither the frame loop nor a
+    drawing stage reaching a projection of its own -- so an idle frame projects no body
+    and a moved view projects the table exactly once."""
+    main_at = _MAIN_C.index("int main(void)")
+    table = re.search(
+        r"^static\s+struct\s+star_screen\s+g_body_screen\s*\[\s*BODY_COUNT\s*\]"
+        r"\s*__attribute__\(\(aligned\(8\)\)\);",
+        _MAIN_C,
+        re.M,
+    )
+    assert table is not None, (
+        "rom/main.c keeps no aligned file-scope star_screen table sized BODY_COUNT, so "
+        "it has no room for a cached position and visible flag per body"
+    )
+    assert table.start() < main_at, "the body screen cache is a local of main()"
+
+    body = _view_cache_body()
+    projection = re.search(
+        r"starfield_project_vector\s*\(\s*&g_bodies\[i\]\.vector,\s*&g_basis,\s*"
+        r"&g_body_screen\[i\]\s*\)\s*;",
+        body,
+    )
+    assert projection is not None, (
+        "the cached refresh does not project each body's startup unit vector through "
+        "the frame's basis into the cache slot of the same index"
+    )
+    assert body.index("return;") < projection.start(), (
+        "the body projection is not behind the cache's early exit, so a frame whose look "
+        "direction did not move still re-projects the bodies"
+    )
+    assert body.index("starfield_build_basis") < projection.start(), (
+        "the bodies are projected before the frame's basis exists"
+    )
+    assert projection.end() < body.index("g_view_stamp = g_view;"), (
+        "the stamp is moved before the bodies are re-projected, so a frame can reuse a "
+        "body cache of a view it did not project"
+    )
+
+    loop = _frame_loop()
+    assert re.search(r"\bstarfield_project_vector\s*\(", loop) is None, (
+        "the frame loop reaches starfield_project_vector directly, so the body projection "
+        "no longer goes through the view cache"
+    )
+    draw_body = _function_body("draw_bodies")
+    for call in ("starfield_project", "starfield_project_vector", "starfield_build_basis",
+                 "starfield_project_segment_vector", "view_cache_refresh"):
+        assert re.search(rf"\b{call}\s*\(", draw_body) is None, (
+            f"draw_bodies reaches {call}, so a frame that reused the cache still projects "
+            "the bodies"
+        )
+
+
+def test_the_body_cache_culls_the_bodies_below_the_horizon() -> None:
+    """docs/specs/N64P-6-prd.yaml's reliability constraint "Bodies below the horizon
+    or more than 90 degrees from the look direction are culled, not clamped onto the
+    screen", over the body half of the cached refresh.  The projection alone culls
+    only what is behind the view or off the 320x240 screen: a body that stood below
+    the horizon at the fixed instant -- Mars and Jupiter at the ticket's instant --
+    is inside the field as soon as the view pans toward its azimuth, so the refresh
+    folds the above_horizon flag bodies_precompute stored into the body's screen
+    record: the not-visible, x-and-y-at-0 record every other cull leaves.  That is
+    what makes draw_bodies' visible-flag skip cull the body too -- a below-horizon
+    body queues no marker however the view is panned -- without the draw stage
+    reaching the flag itself."""
+    body = _view_cache_body()
+
+    loop = re.search(r"for\s*\(\s*int i = 0;\s*i < BODY_COUNT;\s*i\+\+\s*\)\s*\{", body)
+    assert loop is not None, (
+        "view_cache_refresh does not walk the body table, so the horizon rule has no "
+        "place to fold the flag the bodies were placed with"
+    )
+    loop_body = _brace_block(body, body.index("{", loop.start()))
+
+    projection = re.search(
+        r"starfield_project_vector\s*\(\s*&g_bodies\[i\]\.vector,\s*&g_basis,\s*"
+        r"&g_body_screen\[i\]\s*\)\s*;",
+        loop_body,
+    )
+    assert projection is not None, (
+        "the body loop does not project the body's startup vector into its cache slot, "
+        "so there is no record for the horizon rule to cull"
+    )
+
+    cull = re.search(r"if\s*\(\s*!\s*g_bodies\[i\]\.above_horizon\s*\)\s*\{", loop_body)
+    assert cull is not None, (
+        "the body loop does not consult the above_horizon flag bodies_precompute "
+        "stored, so a body below the horizon stays visible to the cached projection "
+        "and draw_bodies marks it as soon as the view pans toward its azimuth"
+    )
+    assert loop_body.index("starfield_project_vector") < cull.start(), (
+        "the horizon fold is not applied after the projection, so it culls a record "
+        "the projection has not written yet"
+    )
+
+    fold = _brace_block(loop_body, loop_body.index("{", cull.start()))
+    for statement in ("g_body_screen[i].visible = 0;",
+                      "g_body_screen[i].x = 0.0f;",
+                      "g_body_screen[i].y = 0.0f;"):
+        assert statement in fold, (
+            f"the horizon fold does not leave {statement}, so a below-horizon body "
+            "keeps a coordinate or a visible flag the draw stage reads as drawable"
+        )
+
+
+def test_draw_bodies_marks_each_visible_body_once_in_its_own_colour() -> None:
+    """docs/specs/N64P-6-prd.yaml US-2's draw rules over the stage's source: one filled
+    rectangle per visible body at the body table's own size and colour, the fill colour
+    set once per body from that body's own row before its primitive is queued -- exactly
+    the rule the star stage follows per star -- the bodies the cache reports not visible
+    skipped before any primitive, and nothing clamped onto the screen: a marker pushed
+    back on-screen would mark a place the body is not in."""
+    body = _function_body("draw_bodies")
+
+    assert re.search(r"for\s*\(\s*int i = 0;\s*i < BODY_COUNT;\s*i\+\+\s*\)", body), (
+        "draw_bodies does not walk the whole body table, so a body would go unmarked"
+    )
+    assert re.search(r"const\s+struct\s+star_screen\s+screen\s*=\s*g_body_screen\[i\];", body), (
+        "draw_bodies no longer reads the screen position and visible flag out of the "
+        "body cache"
+    )
+    assert re.search(r"if\s*\(\s*!screen\.visible\s*\)\s*\{\s*continue;", body), (
+        "draw_bodies draws bodies the projection reported not visible, so a culled or "
+        "off-screen body queues a primitive"
+    )
+
+    skip = body.index("!screen.visible")
+    colour = body.index("rdpq_set_fill_color")
+    primitive = body.index("rdpq_fill_rectangle")
+    assert skip < colour < primitive, (
+        "draw_bodies sets the fill colour before the visibility skip or after the marker "
+        "primitive, so every body is filled with the colour the previous one asked for"
+    )
+    assert len(re.findall(r"rdpq_set_fill_color\s*\(", body)) == 1, (
+        "draw_bodies sets the fill colour more than once per body, so the colour is not "
+        "the one per body this contract has"
+    )
+    assert len(re.findall(r"rdpq_fill_rectangle\s*\(", body)) == 1, (
+        "draw_bodies queues other than one rectangle per body"
+    )
+    assert re.search(
+        r"rdpq_set_fill_color\s*\(\s*RGBA32\(\s*g_bodies\[i\]\.color_rgba\[0\],\s*"
+        r"g_bodies\[i\]\.color_rgba\[1\],\s*g_bodies\[i\]\.color_rgba\[2\],\s*"
+        r"g_bodies\[i\]\.color_rgba\[3\]\s*\)\s*\)\s*;",
+        body,
+    ), (
+        "draw_bodies does not fill from the body table's own RGBA colour, so a marker "
+        "would carry another body's colour or a hardcoded one"
+    )
+    assert re.search(
+        r"rdpq_fill_rectangle\(\s*screen\.x,\s*screen\.y,\s*"
+        r"screen\.x \+ g_bodies\[i\]\.marker_size_px,\s*"
+        r"screen\.y \+ g_bodies\[i\]\.marker_size_px\s*\)\s*;",
+        body,
+    ), (
+        "draw_bodies does not queue the marker at the cached position with the table's "
+        "own size as its far edges, i.e. the marker is not the body's table size"
+    )
+    for screen in ("STARS_SCREEN_WIDTH", "STARS_SCREEN_HEIGHT"):
+        assert screen not in body, (
+            f"draw_bodies clamps the marker onto {screen}; a body is skipped when the "
+            "cache reports it not visible, never moved back onto the screen"
         )
 
 
@@ -434,9 +782,15 @@ def _display_init_arguments() -> tuple[str, str, int, str, str]:
 
 
 def _draw_stars_body() -> str:
-    """The body of draw_stars(), comments stripped: the geometry of one star dot."""
+    """The body of draw_stars(), comments stripped: the geometry of one star dot.
+
+    Stopped at the body-marker stage as well as at main(): draw_bodies() now sits
+    between the two, and the rules below are about the star stage alone."""
     start = _MAIN_C.index("static void draw_stars(void)")
     stop = _MAIN_C.index("int main(void)")
+    bodies_at = _MAIN_C.find("static void draw_bodies(void)", start)
+    if bodies_at != -1 and bodies_at < stop:
+        stop = bodies_at
     return _strip_c_comments(_MAIN_C[start:stop])
 
 
@@ -645,22 +999,27 @@ def test_each_frame_reestablishes_fill_mode_before_the_star_primitives() -> None
     """rdpq_text_printf draws through its own render pass, so the frame that ran it
     does not leave fill mode and a star colour set up for the next one: the settled
     frame re-attaches, enters standard mode for the constellation lines, re-enters fill
-    mode, draws the stars, then writes the frame time and hands the surface over -- in
-    that order, every frame, with each star's fill colour set once, inside the per-star
-    loop and before any primitive of that star is queued, so a disc's rows all carry its
-    own tint and its neighbour keeps its own.  The lines come before the stars so the
-    stars overwrite the crossings (docs/specs/N64P-5-prd.yaml's US-4 ordering)."""
+    mode, draws the stars, marks the bodies, prints the labels, then writes the frame
+    time and hands the surface over -- in that order, every frame, with each star's fill
+    colour set once, inside the per-star loop and before any primitive of that star is
+    queued, so a disc's rows all carry its own tint and its neighbour keeps its own.
+    The lines come before the stars so the stars overwrite the crossings
+    (docs/specs/N64P-5-prd.yaml's US-4 ordering), the body markers come after the stars
+    and before the readout so the text is never covered by a marker
+    (docs/specs/N64P-6-prd.yaml's US-2 decision), and the labels come after the bodies
+    and before the readout so the readout wins any residual collision with a label
+    (the same spec's US-6 decision)."""
     loop = _frame_loop()
     positions = []
     for token in ("rdpq_attach_clear", "rdpq_set_mode_standard", "draw_constellations()",
-                  "rdpq_set_mode_fill", "draw_stars()", "rdpq_text_printf",
-                  "rdpq_detach_show"):
+                  "rdpq_set_mode_fill", "draw_stars()", "draw_bodies()", "draw_labels()",
+                  "rdpq_text_printf", "rdpq_detach_show"):
         assert token in loop, f"the frame loop never calls {token}"
         positions.append(loop.index(token))
     assert positions == sorted(positions), (
         "the frame loop does not attach, enter standard mode, draw the constellation "
-        f"lines, enter fill mode, draw the stars, write the text and show the surface in "
-        f"that order: {positions}"
+        "lines, enter fill mode, draw the stars, mark the bodies, print the labels, "
+        f"write the text and show the surface in that order: {positions}"
     )
 
     body = _draw_stars_body()
@@ -1412,8 +1771,8 @@ def test_the_frame_loop_projects_through_the_cache_before_it_draws() -> None:
         "it includes the drawing it is meant to be timed against"
     )
     for order in ("rdpq_attach_clear", "rdpq_set_mode_standard", "draw_constellations()",
-                  "rdpq_set_mode_fill", "draw_stars();", "rdpq_text_printf",
-                  "rdpq_detach_show"):
+                  "rdpq_set_mode_fill", "draw_stars();", "draw_bodies();",
+                  "rdpq_text_printf", "rdpq_detach_show"):
         assert order in loop, f"the frame loop no longer reaches {order}"
     for call in ("starfield_project_vector", "starfield_build_basis", "starfield_project",
                  "starfield_project_segment_vector"):
@@ -1716,6 +2075,629 @@ def test_the_rom_precesses_each_constellation_endpoint_once_at_startup() -> None
     assert code.count("sky_precess(") == 2, (
         f"rom/main.c calls sky_precess {code.count('sky_precess(')} times in the whole "
         "program: the stars and the constellation endpoints, one call each, are all of it"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The label anchors (docs/specs/N64P-6-prd.yaml EPIC-3 / US-6): the three startup
+# anchor tables -- the 25 name-table stars, the committed constellation rows and
+# the seven bodies -- filled once at the fixed instant, and projected per frame
+# through the same cached view basis the stars use, so a stale view is the only
+# frame that does the maths and no frame pays trig per anchor.
+#
+# What the source can be held to here, because no emulator runs in the host gates:
+# * the anchors are static aligned arrays sized to the tables they anchor, so a
+#   missing name has no runtime path (the tables are compile-time statics) and no
+#   allocation fills them;
+# * label_precompute is one startup stage that runs exactly once, after the
+#   instant and the body vectors it reads exist, and never inside the frame loop;
+# * the per-frame projection is starfield_label_place inside view_cache_refresh,
+#   behind the early exit and before the stamp moves -- the one cached-view
+#   decision the stars, bodies and segments already share -- and neither the
+#   frame loop nor a draw stage reaches the anchor or placement entry points.
+# ---------------------------------------------------------------------------
+
+#: The three (anchor array, screen array, table count) triples the label stage
+#: owns, in the order label_precompute fills them: the star anchors of the
+#: committed 25-row name table, the constellation anchors of the committed
+#: full-name table, and the seven body anchors copied from the stored body
+#: unit vectors.
+_LABEL_ANCHOR_TABLES = (
+    ("g_star_label_anchor", "g_star_label_screen", "STARFIELD_STAR_NAME_COUNT"),
+    ("g_constellation_label_anchor", "g_constellation_label_screen",
+     "STARFIELD_CONSTELLATION_NAME_COUNT"),
+    ("g_body_label_anchor", "g_body_label_screen", "BODY_COUNT"),
+)
+
+
+def _label_table_declarations(name: str, screen: bool) -> re.Match[str] | None:
+    """The file-scope declaration of one label table: the anchor arrays are
+    star_unit_vector tables and the screen arrays are star_screen tables, both
+    aligned, both sized by the table count they anchor."""
+    kind = "star_screen" if screen else "star_unit_vector"
+    return re.search(
+        rf"^static\s+struct\s+{kind}\s+{name}\s*\[\s*([A-Z0-9_]+)\s*\]"
+        rf"\s*__attribute__\(\(aligned\(8\)\)\);",
+        _MAIN_C,
+        re.M,
+    )
+
+
+def test_the_label_anchors_are_precomputed_once_at_startup() -> None:
+    """The three anchor tables exist as static startup arrays sized to the tables
+    they anchor, filled once by label_precompute at the fixed instant: the
+    star and constellation rows precessed through starfield_label_anchor (the
+    same chain endpoint_precompute runs for a segment endpoint), the body anchors
+    copied from the unit vectors bodies_precompute stored.  The stage runs exactly
+    once in main(), after sky_precompute built the instant and after
+    bodies_precompute stored the vectors it copies, and before the frame loop --
+    a frame that re-precessed them would pay the same precession and horizon
+    conversion 60 times a second for coordinates the night never moves."""
+    main_at = _MAIN_C.index("int main(void)")
+    main = _strip_c_comments(_main_body())
+
+    for anchor, screen, count in _LABEL_ANCHOR_TABLES:
+        for table, is_screen in ((anchor, False), (screen, True)):
+            declaration = _label_table_declarations(table, is_screen)
+            assert declaration is not None, (
+                f"rom/main.c keeps no aligned file-scope {table} table sized to "
+                f"{count}, so a label has no room for its anchor or placement"
+            )
+            assert declaration.group(1) == count, (
+                f"rom/main.c sizes {table} by {declaration.group(1)}, not the {count} "
+                "the table it anchors holds"
+            )
+            assert declaration.start() < main_at, f"{table} is a local of main()"
+
+    assert re.search(r"static void label_precompute\(void\)", _MAIN_C), (
+        "rom/main.c has no void label_precompute() to fill the anchor tables in"
+    )
+    precompute = _function_body("label_precompute")
+    for anchor, _, count in _LABEL_ANCHOR_TABLES:
+        assert re.search(rf"for\s*\(\s*int i = 0;\s*i < {count};\s*i\+\+\s*\)", precompute), (
+            f"label_precompute does not walk the {count} rows of {anchor}'s table"
+        )
+
+    assert precompute.count("starfield_label_anchor(") == 2, (
+        f"label_precompute anchors {precompute.count('starfield_label_anchor(')} rows "
+        "through starfield_label_anchor: the 25 star-name rows and the 88 "
+        "constellation rows are both precessed, the body rows are not"
+    )
+    for table, anchor in (("starfield_star_names", "g_star_label_anchor"),
+                          ("starfield_constellation_names",
+                           "g_constellation_label_anchor")):
+        assert re.search(
+            rf"starfield_label_anchor\(\s*{table}\[i\]\.ra_hours,\s*"
+            rf"{table}\[i\]\.dec_degrees,\s*&g_time,\s*&{anchor}\[i\]\s*\)",
+            precompute,
+        ), (
+            f"label_precompute does not precess every row of {table} into the anchor "
+            "array of the same index at the fixed instant"
+        )
+    assert re.search(r"g_body_label_anchor\[i\]\s*=\s*g_bodies\[i\]\.vector;", precompute), (
+        "label_precompute does not take the body anchors from the unit vectors "
+        "bodies_precompute stored"
+    )
+    assert re.search(r"\b(sky_precess|sky_altaz_from_equatorial)\s*\(", precompute) is None, (
+        "label_precompute precesses or converts to the horizon itself instead of "
+        "going through starfield_label_anchor, the one helper the label anchors "
+        "are built by"
+    )
+
+    assert main.count("label_precompute();") == 1, (
+        "main() does not run label_precompute() exactly once"
+    )
+    assert main.index("sky_precompute();") < main.index("label_precompute();"), (
+        "the anchors are precomputed before sky_precompute built the instant they "
+        "precess to"
+    )
+    assert main.index("bodies_precompute();") < main.index("label_precompute();"), (
+        "the body anchors are copied before bodies_precompute stored the vectors "
+        "they copy"
+    )
+    assert main.index("label_precompute();") < main.index("while (1) {"), (
+        "label_precompute runs inside the frame loop rather than at startup"
+    )
+
+
+def test_the_label_anchors_are_projected_only_in_the_cached_refresh() -> None:
+    """The per-frame projection of the anchors is the one cached-view decision
+    they share with the stars, the bodies and the segments: each anchor table is
+    walked in order, starfield_label_place puts it through the frame's basis into
+    the screen slot of the same index, and the whole pass sits behind view_cache_
+    refresh's early exit and before the stamp moves -- so a frame whose look
+    direction did not move projects no anchor, and a stale view re-projects every
+    anchor exactly once.  The frame loop and the draw stages reach neither the
+    anchor entry point nor the placement entry point, so no frame pays trig per
+    anchor (docs/specs/N64P-6-prd.yaml's performance constraint)."""
+    body = _view_cache_body()
+
+    for anchor, screen, count in _LABEL_ANCHOR_TABLES:
+        projection = re.search(
+            rf"for\s*\(\s*int i = 0;\s*i < {count};\s*i\+\+\s*\)\s*\{{\s*"
+            rf"starfield_label_place\(\s*&{anchor}\[i\],\s*&g_basis,\s*"
+            rf"&{screen}\[i\]\s*\)\s*;\s*\}}",
+            body,
+        )
+        assert projection is not None, (
+            f"view_cache_refresh does not project every {anchor} row through the "
+            f"frame's basis into {screen}[i], i.e. the label pass is not the one "
+            "cached-view rebuild the stars and the bodies already join"
+        )
+
+    assert body.index("return;") < body.index("starfield_label_place"), (
+        "the anchor projection is not behind the cache's early exit, so a frame "
+        "whose look direction did not move still re-projects the anchors"
+    )
+    assert body.index("starfield_label_place") < body.index("g_view_stamp = g_view;"), (
+        "the stamp is moved before the anchors are re-projected, so a frame can "
+        "reuse an anchor cache of a view it did not project"
+    )
+    assert re.search(r"starfield_build_basis\s*\(\s*&g_view,\s*&g_basis\s*\)\s*;", body), (
+        "the anchors are projected before the frame's basis exists"
+    )
+
+    for trig in ("sinf", "cosf", "tanf", "atanf", "atan2f"):
+        assert re.search(rf"\b{trig}\s*\(", body) is None, (
+            f"view_cache_refresh reaches {trig} for the anchors: the per-frame trig "
+            "belongs in starfield_build_basis, not in the cached refresh"
+        )
+
+    loop = _frame_loop()
+    for call in ("starfield_label_anchor", "starfield_label_place", "label_precompute"):
+        assert re.search(rf"\b{call}\s*\(", loop) is None, (
+            f"the frame loop reaches {call} directly, so the anchors are precessed "
+            "or re-projected every frame instead of through the view cache"
+        )
+
+    code = _strip_c_comments(_MAIN_C)
+    places = len(re.findall(r"\bstarfield_label_place\s*\(", code))
+    assert places == 3, (
+        f"rom/main.c places anchors at {places} places; the three label loops of "
+        "view_cache_refresh are all of them"
+    )
+    for stage in ("draw_stars", "draw_bodies", "draw_constellations"):
+        assert re.search(r"\bstarfield_label_place\s*\(", _function_body(stage)) is None, (
+            f"{stage} projects anchors itself, so the projection is inside a draw "
+            "stage instead of the cached refresh"
+        )
+
+
+# ---------------------------------------------------------------------------
+# The label draw stage (docs/specs/N64P-6-prd.yaml US-6 "Labels drawn with
+# rdpq_text_printf, never over the readout"): one rdpq_text_printf per visible
+# anchor of the three label tables -- the 25 star proper names, the 88
+# constellation full names and the seven body names -- drawn with the font
+# STARS_FONT_ID main() registered, at the cached placement of its anchor, and
+# skipped wherever the placement or the label's own rectangle says the text
+# would land on the frame-time readout.
+#
+# What the source can be held to here, because no emulator runs in the host
+# gates:
+# * the stage walks all three tables in order and prints each row's own name
+#   through rdpq_text_printf with STARS_FONT_ID -- no second font registration
+#   anywhere in the file, and the g_bodies label column is exactly the seven
+#   body names, so a label printf exists for each of them;
+# * every printf is reached only after the cached placement's visible-flag skip
+#   and the label-rectangle skip, the rectangle computed from the character
+#   count times the named glyph advance and height constants of
+#   src/render/starfield.h against the reserved readout rectangle, so no label
+#   text targets the readout.
+# ---------------------------------------------------------------------------
+
+#: The three (table count, cached screen table, printed name) triples the label
+#: stage walks, in the order label_precompute fills the anchors: the 25 name-table
+#: stars, the committed constellation rows and the seven bodies.
+_LABEL_DRAW_TABLES = (
+    ("STARFIELD_STAR_NAME_COUNT", "g_star_label_screen", "starfield_star_names[i].name"),
+    ("STARFIELD_CONSTELLATION_NAME_COUNT", "g_constellation_label_screen",
+     "starfield_constellation_names[i].name"),
+    ("BODY_COUNT", "g_body_label_screen", "g_bodies[i].label_text"),
+)
+
+
+def _label_loop_bodies(body: str) -> list[str]:
+    """The three per-table loops of draw_labels(), comments stripped: the star,
+    constellation and body passes, in the order the stage walks them."""
+    loops = []
+    for count, _screen, _names in _LABEL_DRAW_TABLES:
+        match = re.search(rf"for\s*\(\s*int i = 0;\s*i < {count};\s*i\+\+\s*\)\s*\{{", body)
+        assert match is not None, (
+            f"draw_labels does not walk the {count} rows its {count} names, so those "
+            "labels are never drawn"
+        )
+        loops.append(_brace_block(body, body.index("{", match.start())))
+    return loops
+
+
+def test_draw_labels_walks_every_label_table_through_the_registered_font() -> None:
+    """docs/specs/N64P-6-prd.yaml US-6's criteria over the label stage: every label
+    of the fixed night -- the 25 star proper names, the 88 constellation full names
+    and the seven body names -- is drawn with the font STARS_FONT_ID main()
+    registered, through rdpq_text_printf, at the cached placement of its anchor,
+    and no second font registration exists anywhere in the file.  The three tables
+    are walked in order and each row's own name is the text printed, and the
+    g_bodies label column is held to exactly the seven body names, so a label
+    printf exists for each of Sun, Moon, Mercury, Venus, Mars, Jupiter and Saturn
+    as well as for every star and constellation row."""
+    body = _function_body("draw_labels")
+    loops = _label_loop_bodies(body)
+
+    for (_count, screen, names), loop_body in zip(_LABEL_DRAW_TABLES, loops, strict=True):
+        assert re.search(rf"const struct star_screen screen = {screen}\[i\];", loop_body), (
+            f"draw_labels does not read the cached placement of {screen}[i], so the "
+            "label is not drawn where view_cache_refresh put its anchor"
+        )
+        assert re.search(
+            rf'rdpq_text_printf\(\s*NULL,\s*STARS_FONT_ID,\s*screen\.x,\s*screen\.y,\s*'
+            rf'"%s",\s*{re.escape(names)}\s*\)\s*;',
+            loop_body,
+        ), (
+            f"draw_labels does not print {names} through rdpq_text_printf with "
+            "STARS_FONT_ID at the cached placement, so the label is not drawn with "
+            "the one registered font"
+        )
+
+    code = _strip_c_comments(_MAIN_C)
+    assert len(re.findall(r"rdpq_text_register_font\s*\(", code)) == 1, (
+        "rom/main.c registers more than one font, so the labels are not drawn with "
+        "the one STARS_FONT_ID registration the readout uses"
+    )
+
+    rows = _BODY_TABLE_ROW.findall(_body_marker_table_block())
+    labels = [label for _name, label, _size, _colour in rows]
+    assert labels == ["Sun", "Moon", "Mercury", "Venus", "Mars", "Jupiter", "Saturn"], (
+        f"rom/main.c's g_bodies label column is {labels}, not the seven body names "
+        "the label stage prints, so a body would go unlabelled or be labelled with "
+        "another body's name"
+    )
+
+
+def test_no_label_printf_targets_the_reserved_rectangle() -> None:
+    """docs/specs/N64P-6-prd.yaml US-6's readout clearance, pinned at source
+    level: every rdpq_text_printf of the label stage is reached only after two
+    skips -- the cached placement's visible flag (which folds behind the view,
+    off-screen and the anchor inside the reserved readout rectangle) and the
+    label's own rectangle, computed from the character count times the named
+    glyph advance and the named glyph height of src/render/starfield.h and
+    checked against the reserved rectangle -- so no label text is ever drawn
+    over the frame-time readout."""
+    body = _function_body("draw_labels")
+    loops = _label_loop_bodies(body)
+
+    for (_count, _screen, _names), loop_body in zip(_LABEL_DRAW_TABLES, loops, strict=True):
+        assert re.search(r"if\s*\(\s*!\s*screen\.visible\s*\)\s*\{\s*continue;\s*\}",
+                         loop_body), (
+            "draw_labels does not skip a label whose cached placement is not "
+            "visible, so an off-screen or reserved-rectangle anchor is printed"
+        )
+        visible_at = loop_body.index("if (!screen.visible)")
+        rectangle_at = loop_body.index("label_rectangle_over_readout")
+        printf_at = loop_body.index("rdpq_text_printf")
+        assert visible_at < rectangle_at < printf_at, (
+            "draw_labels prints a label before the visible-flag skip or before the "
+            "label-rectangle skip, so a label can be drawn over the frame-time "
+            "readout"
+        )
+        assert loop_body.index("continue;", rectangle_at) < printf_at, (
+            "draw_labels does not skip the label when its rectangle reaches into "
+            "the reserved readout rectangle"
+        )
+
+    code = _strip_c_comments(_MAIN_C)
+    helper_at = code.index("static int label_rectangle_over_readout")
+    helper = _brace_block(code, code.index("{", helper_at))
+    for constant in ("STARFIELD_GLYPH_ADVANCE_PX", "STARFIELD_GLYPH_HEIGHT_PX",
+                     "STARFIELD_LABEL_RESERVED_MAX_X", "STARFIELD_LABEL_RESERVED_MAX_Y"):
+        assert constant in helper, (
+            f"label_rectangle_over_readout does not use {constant}, so the label "
+            "rectangle is not the character-count multiplication against the named "
+            "reserved-rectangle bounds docs/specs/N64P-6-prd.yaml US-6 names"
+        )
+
+
+def test_label_rectangle_sits_above_the_baseline_it_is_printed_at() -> None:
+    """docs/specs/N64P-6-prd.yaml US-6's "no label text lands in the reserved
+    rectangle" over the collision helper's geometry: rdpq_text_printf takes
+    (x, y) as the text baseline and the built-in font's glyphs carry negative
+    yoff, so a label's glyph rectangle is the band STARFIELD_GLYPH_HEIGHT_PX
+    *above* the anchor, y - STARFIELD_GLYPH_HEIGHT_PX .. y -- not the band below
+    it.  A label anchored just past the reserved rectangle's bottom bound (y in
+    [42, 50) at x < 120) therefore reaches into the readout's band with its glyph
+    tops even though its anchor is outside the rectangle the placement rule
+    skips; the helper has to test that top edge against
+    STARFIELD_LABEL_RESERVED_MAX_Y for the skip to catch it."""
+    code = _strip_c_comments(_MAIN_C)
+    helper_at = code.index("static int label_rectangle_over_readout")
+    helper = _brace_block(code, code.index("{", helper_at))
+
+    top = re.search(r"y\s*-\s*STARFIELD_GLYPH_HEIGHT_PX", helper)
+    assert top is not None, (
+        "label_rectangle_over_readout does not take the glyph rectangle's top off "
+        "the baseline y rdpq_text_printf prints at, so the rectangle it tests "
+        "sits below the anchor instead of above it"
+    )
+    assert re.search(r"\btop\s*<\s*STARFIELD_LABEL_RESERVED_MAX_Y\b", helper), (
+        "label_rectangle_over_readout does not compare the glyph rectangle's top "
+        "edge against the reserved rectangle's bottom bound, so a label whose "
+        "glyphs reach into the readout's band is not skipped"
+    )
+    assert re.search(r"(?<![\w.])y\s*<\s*STARFIELD_LABEL_RESERVED_MAX_Y\b", helper) is None, (
+        "label_rectangle_over_readout still compares the baseline y itself against "
+        "the reserved rectangle's bottom bound -- the below-the-anchor model that "
+        "lets a label anchored at y 42..49 print glyphs over the readout"
+    )
+    assert re.search(r"\by\s*>\s*0\.0f\b", helper), (
+        "label_rectangle_over_readout does not keep the rectangle's far edge clear "
+        "of the screen's top bound, so the overlap test is not the general "
+        "rectangle one the stage's comment names"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The C-up label tiers (docs/specs/N64P-6-prd.yaml EPIC-4 / US-7 "C-up cycles
+# all labels, bodies only, none"): a three-state cycle -- every label of the
+# night, the seven solar-system bodies with text labels only (the middle tier
+# the interview's Q01 answer defines), and none -- advanced by C-up on the same
+# pressed edge as the C-down line toggle and read by the label stage alone.
+#
+# What the source can be held to here, because no emulator runs in the host
+# gates:
+# * the tier is a file-scope static opening on the all-labels tier, its states
+#   named as constants in cycle order with the count the advance wraps at, and
+#   no build-time knob initialises it -- the LINES knob belongs to g_lines_on
+#   alone;
+# * C-up advances exactly one tier per press: the same joypad_get_buttons_
+#   pressed snapshot C-down reads (so a held button advances once), a
+#   three-state modulo, and the frame loop writes the tier nowhere else;
+# * draw_labels() skips its whole pass in the none tier, walks the star and
+#   constellation tables in the all-labels tier alone and the body table in
+#   both text-printing tiers, and reads no other state -- g_lines_on is not
+#   one of them;
+# * the two toggles stay independent: draw_constellations() is gated on
+#   g_lines_on only, never on the tier, the C-up branch never writes
+#   g_lines_on or the view cache, and the markers draw in every tier.
+# ---------------------------------------------------------------------------
+
+
+def _c_up_branch() -> str:
+    """The whole ``if (pressed.c_up) { ... }`` branch of the frame loop, comments
+    stripped: everything one C-up press does."""
+    loop = _frame_loop()
+    match = re.search(r"if\s*\(\s*pressed\.c_up\s*\)\s*\{", loop)
+    assert match is not None, "the frame loop has no if (pressed.c_up) branch at all"
+    return _brace_block(loop, loop.index("{", match.start()))
+
+
+def _label_tier_constants() -> dict[str, int]:
+    """The tier constants rom/main.c names, read out of its own #defines rather
+    than restated here: the three states of the C-up cycle and the count the
+    advance wraps at."""
+    code = _strip_c_comments(_MAIN_C)
+    constants: dict[str, int] = {}
+    for name in ("LABEL_TIER_ALL", "LABEL_TIER_BODIES", "LABEL_TIER_NONE",
+                 "LABEL_TIER_COUNT"):
+        match = re.search(rf"#define\s+{name}\s+([0-9]+)\b", code)
+        assert match is not None, (
+            f"rom/main.c does not define {name} as an integer, so the C-up cycle "
+            "has no constant for the gate to read"
+        )
+        constants[name] = int(match.group(1))
+    return constants
+
+
+def test_the_label_tier_is_a_file_scope_static_that_opens_on_all_labels() -> None:
+    """The tier is frame-to-frame state like the C-down flag: a file-scope static
+    initialised to the all-labels tier, so the opening view prints every label
+    before any button is pressed, and not a local of the frame loop, which would
+    be back to its initialiser every frame and make C-up a button that does
+    nothing.  Its states are named constants in cycle order -- one press from
+    all lands on bodies, one from bodies on none, and none wraps back to all at
+    LABEL_TIER_COUNT -- distinct from each other, and no build-time knob
+    initialises it: the LINES knob is g_lines_on's alone, and the tier opens the
+    same in every build (docs/specs/N64P-6-prd.yaml's "adds no build-time
+    knob")."""
+    constants = _label_tier_constants()
+    states = {constants["LABEL_TIER_ALL"], constants["LABEL_TIER_BODIES"],
+              constants["LABEL_TIER_NONE"]}
+    assert len(states) == 3, (
+        f"the tier constants name {sorted(states)}, not three distinct states, so "
+        "the cycle would revisit a tier or skip one"
+    )
+    assert constants["LABEL_TIER_COUNT"] == len(states), (
+        f"LABEL_TIER_COUNT is {constants['LABEL_TIER_COUNT']} over {len(states)} "
+        "named states, so the modulo the C-up advance wraps at is not the cycle"
+    )
+    assert constants["LABEL_TIER_ALL"] + 1 == constants["LABEL_TIER_BODIES"], (
+        "one C-up press from the all-labels tier does not land on the bodies-only "
+        "tier: the cycle order lives in the constant values the +1 modulo walks"
+    )
+    assert constants["LABEL_TIER_BODIES"] + 1 == constants["LABEL_TIER_NONE"], (
+        "one C-up press from the bodies-only tier does not land on the none tier"
+    )
+    assert (constants["LABEL_TIER_NONE"] + 1) % constants["LABEL_TIER_COUNT"] == (
+        constants["LABEL_TIER_ALL"]
+    ), "the none tier does not wrap back to the all-labels tier at LABEL_TIER_COUNT"
+
+    main_at = _MAIN_C.index("int main(void)")
+    declaration = re.search(
+        r"^static\s+int\s+g_label_tier\s*=\s*LABEL_TIER_ALL\s*;", _MAIN_C, re.M
+    )
+    assert declaration is not None, (
+        "rom/main.c declares no file-scope int g_label_tier initialised to "
+        "LABEL_TIER_ALL, so the opening view is not the all-labels one"
+    )
+    assert declaration.start() < main_at, "g_label_tier is declared inside main()"
+    assert re.search(r"\bint\s+g_label_tier\b", _MAIN_C[main_at:]) is None, (
+        "g_label_tier is also a local of main(), which resets the tier every frame"
+    )
+    assert re.search(r"#\s*ifndef\s+LABEL_TIER", _MAIN_C) is None, (
+        "rom/main.c carries a #ifndef fallback for a tier constant, i.e. a "
+        "build-time knob shapes the tier's opening state"
+    )
+    makefile = _strip_make_comments(ROM_MAKEFILE.read_text(encoding="utf-8"))
+    assert not re.search(r"\bLABEL", makefile), (
+        "rom/Makefile defines a label-tier knob; the C-up tier has no build-time "
+        "knob and its opening state is the all-labels constant in every build"
+    )
+
+
+def test_c_up_advances_one_tier_per_press_through_the_transition_api() -> None:
+    """One press is one tier advance because C-up reads the same transition
+    snapshot C-down does: joypad.h's joypad_get_buttons_pressed reports the
+    buttons that went from released to pressed since joypad_poll, so a held
+    button reports pressed on one frame only -- the edge the C-down toggle is
+    built on is the edge this advance shares, with no second read, no held or
+    absolute variant and no hand-rolled previous state of its own.  The branch
+    is the three-state modulo over the named count and nothing else, and the
+    frame loop writes g_label_tier exactly once, so one press cannot advance
+    two tiers and a held button cannot walk the cycle."""
+    loop = _frame_loop()
+
+    assert re.search(
+        r"pressed\s*=\s*joypad_get_buttons_pressed\s*\(\s*JOYPAD_PORT_1\s*\)\s*;", loop
+    ), (
+        "the frame loop does not read the transition buttons of JOYPAD_PORT_1, so "
+        "the C-up advance has no per-frame edge to step on"
+    )
+    assert loop.index("joypad_get_buttons_pressed") < loop.index("if (pressed.c_up)"), (
+        "the C-up branch reads the pressed snapshot before the frame loop took it"
+    )
+    assert len(re.findall(r"joypad_get_buttons_pressed\s*\(", loop)) == 1, (
+        "the frame loop reads the transition buttons more than once per frame: the "
+        "C-up advance shares the C-down snapshot instead of taking a read of its own"
+    )
+
+    branch = _c_up_branch()
+    assert re.fullmatch(
+        r"\{\s*g_label_tier\s*=\s*\(\s*g_label_tier\s*\+\s*1\s*\)\s*%\s*"
+        r"LABEL_TIER_COUNT\s*;\s*\}",
+        branch,
+        re.S,
+    ), (
+        f"the C-up branch is {branch!r} rather than the three-state modulo of "
+        "g_label_tier over LABEL_TIER_COUNT, so one press does more or less than "
+        "advance exactly one tier"
+    )
+    assert len(re.findall(r"g_label_tier\s*=[^=]", loop)) == 1, (
+        "the frame loop writes g_label_tier more than once per frame, so one press "
+        "is more than one tier advance"
+    )
+
+    code = _strip_c_comments(_MAIN_C)
+    assert re.search(r"\bjoypad_get_buttons_held\s*\(", code) is None, (
+        "rom/main.c cycles the tier on the held buttons, which a button held "
+        "across frames reports every frame -- the repeated advance the acceptance "
+        "criteria rule out"
+    )
+    assert re.search(r"\bjoypad_get_buttons_released\s*\(", code) is None, (
+        "rom/main.c cycles the tier on the released buttons instead of the "
+        "pressed transition"
+    )
+
+
+def test_draw_labels_walks_each_table_only_as_far_as_the_tier_allows() -> None:
+    """docs/specs/N64P-6-prd.yaml EPIC-4's gating over the label stage: the none
+    tier returns before any table and skips the whole pass -- the frame is the
+    pre-ticket one as far as text goes -- the all-labels tier walks the star and
+    constellation tables inside its own gate, and the body table sits outside
+    that gate so the bodies-only tier prints the seven body names alone, which
+    is what makes that tier add text labels to the markers rather than being a
+    second view of the markers.  The stage reads the tier and nothing else:
+    g_lines_on is not one of its states, so a constellation name in the
+    all-labels tier is drawn whether or not the stick figures are toggled on."""
+    body = _function_body("draw_labels")
+
+    none_gate = re.search(
+        r"if\s*\(\s*g_label_tier\s*==\s*LABEL_TIER_NONE\s*\)\s*\{\s*return;\s*\}", body
+    )
+    assert none_gate is not None, (
+        "draw_labels does not return before its tables in the none tier, so the "
+        "none tier does not skip the whole label pass"
+    )
+    first_loop = body.index("for (int i = 0;")
+    assert body.index("return;") < first_loop, (
+        "the none tier's return is not ahead of every label table, so a table is "
+        "walked in the tier that hides all label text"
+    )
+
+    all_gate = re.search(r"if\s*\(\s*g_label_tier\s*==\s*LABEL_TIER_ALL\s*\)\s*\{", body)
+    assert all_gate is not None, (
+        "draw_labels has no all-labels gate, so the star and constellation names "
+        "are not held to the one tier that prints them"
+    )
+    all_block = _brace_block(body, body.index("{", all_gate.start()))
+    for count in ("STARFIELD_STAR_NAME_COUNT", "STARFIELD_CONSTELLATION_NAME_COUNT"):
+        assert re.search(rf"for\s*\(\s*int i = 0;\s*i < {count};\s*i\+\+\s*\)", all_block), (
+            f"the {count} table is not inside the all-labels gate, so a star or "
+            "constellation name is printed outside the tier that alone prints it"
+        )
+
+    body_loop = re.search(r"for\s*\(\s*int i = 0;\s*i < BODY_COUNT;\s*i\+\+\s*\)", body)
+    assert body_loop is not None, "draw_labels does not walk the body table at all"
+    assert body_loop.start() > all_gate.start() + len(all_block), (
+        "the body label table is inside the all-labels gate, so the bodies-only "
+        "tier prints no body names and is not the tier that adds them"
+    )
+
+    assert "g_lines_on" not in body, (
+        "draw_labels reads g_lines_on, so the stick-figure toggle hides the "
+        "constellation names with the lines instead of the names following "
+        "g_label_tier only"
+    )
+
+
+def test_the_tier_never_reaches_the_line_stage_and_the_two_toggles_stay_independent() -> None:
+    """docs/specs/N64P-6-prd.yaml's Decision from both sides.  The line stage
+    stays gated on g_lines_on alone: the gate is the draw_constellations() call
+    and nothing about it reads the tier, and draw_constellations() itself never
+    does either.  The C-up branch writes the tier and nothing else -- no
+    g_lines_on, no view-cache invalidation, no stick -- while the C-down branch
+    stays the flip plus the invalidation with no tier in it, and the frame loop
+    names the tier only in the advance's two sides, so no drawing decision
+    outside the label stage follows the C-up cycle.  The combined state is the
+    point: C-down off with C-up anywhere still draws no lines, C-up at none
+    still leaves the stick figures and the markers as they were, and neither
+    button reaches the other's state."""
+    loop = _frame_loop()
+
+    gate = _lines_gate()
+    assert re.fullmatch(r"\{\s*draw_constellations\s*\(\s*\)\s*;\s*\}", gate, re.S), (
+        f"the g_lines_on branch is {gate!r} rather than the line stage alone, so "
+        "the toggle decides something other than the lines"
+    )
+    assert "g_label_tier" not in gate, (
+        "the line-stage gate reads the label tier, so the two toggles are coupled "
+        "through the gate docs/specs/N64P-6-prd.yaml keeps independent"
+    )
+    assert "g_label_tier" not in _function_body("draw_constellations"), (
+        "draw_constellations reads the label tier, so the stick figures follow the "
+        "C-up cycle instead of the C-down toggle alone"
+    )
+
+    c_up = _c_up_branch()
+    assert "g_lines_on" not in c_up, (
+        f"the C-up branch writes g_lines_on: {c_up!r} -- the tier advance is not "
+        "the line toggle"
+    )
+    assert "g_view_cache_valid" not in c_up, (
+        f"the C-up branch invalidates the view cache: {c_up!r} -- only the C-down "
+        "toggle's guarded segment projection needs that"
+    )
+    assert "stick" not in c_up, f"the C-up branch touches the stick pan: {c_up!r}"
+    assert "g_label_tier" not in _c_down_branch(), (
+        "the C-down branch touches the label tier, so the line toggle is part of "
+        "the tier cycle"
+    )
+
+    assert "g_label_tier" not in _function_body("draw_bodies"), (
+        "draw_bodies reads the label tier, so a tier hides the markers instead of "
+        "the label text -- the markers draw in every tier"
+    )
+    assert len(re.findall(r"\bg_label_tier\b", loop)) == 2, (
+        "the frame loop names g_label_tier anywhere but the C-up advance's two "
+        "sides, so a frame's drawing or projection reads the tier outside the "
+        "label stage"
     )
 
 

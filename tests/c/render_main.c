@@ -2,11 +2,12 @@
  *
  * Built and run standalone with the library's own host flags, compiling each unit
  * with `-std=c99 -Wall -Wextra -Werror -O2 -I .` and linking against src/render/
- * starfield.c and the src/sky/ units it reaches (coords.c for the trig wrappers,
+ * starfield.c, the src/sky/ units it reaches (coords.c for the trig wrappers,
  * time.c for the skytime_normalize_deg that starfield_apply_view wraps azimuth
- * through, and observer.c to resolve the link), then `-lm`.  It uses no test
- * framework, allocates nothing, and holds the projection to the geometry it is
- * documented to produce, printing a pass/fail line per assertion and exiting 0
+ * through, and observer.c to resolve the link) and the three src/sky/ units the
+ * body placement rows call (sun.c, moon.c and planets.c), then `-lm`.  It uses no
+ * test framework, allocates nothing, and holds the projection to the geometry it
+ * is documented to produce, printing a pass/fail line per assertion and exiting 0
  * only when every one holds (exit 1 on any failure).
  *
  * What it checks, matching the build-order step 3 part 1 spec:
@@ -81,8 +82,31 @@
  *      luma_before=... luma_after=...` data row, which the render gate compares against
  *      the same pass implemented in double.
  *
- * The comparison is pure geometry: nothing here calls sky_time_build or any
- * time-dependent function.
+ *  11. the seven body places at the fixed instant: the Sun, the Moon and the
+ *      five visible planets are computed at 2026-11-29 03:00:00 UTC over
+ *      Beacon -- the one instant rom/main.c fixes -- through the same three
+ *      src/sky/sky.h entry points bodies_precompute uses, each place held to
+ *      the [-90, 90] altitude and [0, 360) azimuth bands and printed as a
+ *      `body name=... alt=... az=...` data row the render gate compares
+ *      against its own Skyfield reference within the tolerance it states next
+ *      to that test.
+ *  12. label placement and culling (starfield_label_anchor and
+ *      starfield_label_place): seven hand-picked anchor places -- at the look
+ *      direction, 180 degrees behind it, past a screen edge, inside the
+ *      reserved readout rectangle, clear of each of its two bounds, and below
+ *      the horizon but in front of the view -- are placed through the opening
+ *      view's basis at the fixed instant, each held to its rule and printed as
+ *      a `label case=... alt=... az=... x=... y=... visible=...` data row; the
+ *      anchors of all 25 committed name-table stars are held to be the unit
+ *      vector of their precessed alt/az -- the frame rom/main.c's
+ *      endpoint_precompute builds -- and are placed and printed as
+ *      `labelstar index=... hr=... alt=... az=... x=... y=... visible=...`
+ *      data rows the label oracle (tests/test_label_harness_c.py) recomputes
+ *      from the committed table.
+ *
+ * Everything but the body and labelstar rows is pure geometry; the body and
+ * labelstar rows are the places that call sky_time_build, and they build the
+ * one instant rom/main.c fixes rather than advancing a clock.
  */
 
 #include <math.h>
@@ -1216,6 +1240,255 @@ static void test_apply_view(void)
           detail);
 }
 
+/* ---- the seven bodies at the fixed instant --------------------------------- */
+
+/* The seven bodies in the draw order rom/main.c's g_bodies table holds them:
+ * the Sun and the Moon, which have entry points of their own, then the five
+ * visible planets by the names src/sky/sky.h accepts.  The instant is the one
+ * rom/main.c fixes -- 2026-11-29 03:00:00 UTC over Beacon -- and the rows this
+ * prints are the places the render gate compares against its Skyfield
+ * reference. */
+static const char *const BODY_NAMES[7] = {
+    "sun", "moon", "mercury", "venus", "mars", "jupiter", "saturn",
+};
+
+static void test_body_placement(void)
+{
+    struct sky_time time;
+
+    sky_time_build(2026, 11, 29, 3, 0, 0, &SKY_OBSERVER_BEACON, &time);
+
+    for (int i = 0; i < 7; i++) {
+        struct sky_altaz horizon;
+        char name[64];
+        char detail[128];
+
+        if (i == 0) {
+            /* The Sun: the apparent place through the one horizon conversion
+             * every other body of the table goes through, exactly as
+             * rom/main.c's bodies_precompute does it. */
+            struct sky_radec apparent = sky_sun_apparent_position(&time);
+
+            horizon = sky_altaz_from_equatorial(apparent.ra_hours,
+                                                apparent.dec_degrees, &time,
+                                                &SKY_OBSERVER_BEACON);
+        } else if (i == 1) {
+            /* The Moon: the geocentric place; the parallax a Beacon observer
+             * sees is up to a degree away and no row here applies it. */
+            horizon = sky_moon_altaz(&time, &SKY_OBSERVER_BEACON);
+        } else {
+            horizon = sky_planet_altaz(BODY_NAMES[i], &time,
+                                       &SKY_OBSERVER_BEACON);
+        }
+
+        snprintf(name, sizeof(name), "bodies: %s alt/az in range", BODY_NAMES[i]);
+        snprintf(detail, sizeof(detail), "got alt=%.6f az=%.6f",
+                 (double)horizon.altitude_degrees,
+                 (double)horizon.azimuth_degrees);
+        check(name,
+              float_band(horizon.altitude_degrees, -90.0f, 90.0f)
+                  && float_band(horizon.azimuth_degrees, 0.0f, 360.0f),
+              detail);
+
+        printf("body name=%s alt=%.6f az=%.6f\n", BODY_NAMES[i],
+               (double)horizon.altitude_degrees, (double)horizon.azimuth_degrees);
+    }
+}
+
+/* ---- label placement and culling ------------------------------------------ */
+
+/* The view the label rows are placed through: the opening view rom/main.c
+ * fixes (azimuth 180, altitude 30), the same view the projection rows project
+ * through and the one the label pass of a frame builds its basis from. */
+#define LABEL_VIEW_AZIMUTH_DEGREES 180.0f
+#define LABEL_VIEW_ALTITUDE_DEGREES 30.0f
+
+/* The band the committed-star anchor frame check compares in: both sides of
+ * the comparison run the same three calls in the same order, so the vectors
+ * are bit for bit equal on the committed source, and the band is the float32
+ * rounding of one component -- far below any wrong frame, a skipped
+ * precession or a swapped axis. */
+#define LABEL_FRAME_EPS 1e-6f
+
+/* One hand-picked placement case: the anchor's alt/az place, turned into the
+ * site-frame direction the label pass projects.  The seven cases are the
+ * rules' witnesses -- at the look direction, 180 degrees from it (behind the
+ * view), past a screen edge, inside the reserved readout rectangle, clear of
+ * each of its two bounds, and below the horizon but in front of the view. */
+struct label_case {
+    float altitude_degrees;
+    float azimuth_degrees;
+};
+
+static const struct label_case LABEL_CASES[7] = {
+    { 30.0f, 180.0f },   /* 0: at the look direction -- the screen centre */
+    { -30.0f, 0.0f },    /* 1: 180 degrees from it -- behind the view */
+    { 30.0f, 234.0f },   /* 2: in front, but past column 319 -- off-screen */
+    { 48.87f, 133.2f },  /* 3: upper left -- inside the reserved rectangle */
+    { 57.3f, 158.5f },   /* 4: x clear of the reserved rectangle */
+    { 40.1f, 138.2f },   /* 5: y clear of the reserved rectangle */
+    { -3.0f, 180.0f },   /* 6: below the horizon, in front of the view */
+};
+
+/* Turns one case's anchor into its site-frame direction, places it through the
+ * basis and prints its `label case=...` data row, returning the placement the
+ * checks read. */
+static struct star_screen place_label_case(int case_index,
+                                           const struct label_case *case_,
+                                           const struct star_basis *basis)
+{
+    struct star_unit_vector anchor;
+    struct star_screen screen;
+
+    starfield_unit_vector(case_->altitude_degrees, case_->azimuth_degrees,
+                          &anchor);
+    starfield_label_place(&anchor, basis, &screen);
+    printf("label case=%d alt=%.6f az=%.6f x=%.6f y=%.6f visible=%d\n",
+           case_index, (double)case_->altitude_degrees,
+           (double)case_->azimuth_degrees, (double)screen.x, (double)screen.y,
+           screen.visible);
+    return screen;
+}
+
+static void test_label_placement(void)
+{
+    struct sky_time time;
+    struct star_view view;
+    struct star_basis basis;
+    struct star_screen screens[7];
+    char detail[192];
+    char frame_detail[192];
+    int frame_ok;
+    int i;
+
+    /* The one instant rom/main.c fixes -- the same one the body rows build --
+     * and the opening view's basis: the label pass of a frame projects the
+     * anchors through exactly this. */
+    sky_time_build(2026, 11, 29, 3, 0, 0, &SKY_OBSERVER_BEACON, &time);
+    view.azimuth_degrees = LABEL_VIEW_AZIMUTH_DEGREES;
+    view.altitude_degrees = LABEL_VIEW_ALTITUDE_DEGREES;
+    starfield_build_basis(&view, &basis);
+
+    for (i = 0; i < 7; i++) {
+        screens[i] = place_label_case(i, &LABEL_CASES[i], &basis);
+    }
+
+    snprintf(detail, sizeof(detail), "got x=%.6f y=%.6f visible=%d",
+             (double)screens[0].x, (double)screens[0].y, screens[0].visible);
+    check("label: an anchor at the look direction is visible at the screen centre",
+          screens[0].visible == 1
+              && float_close(screens[0].x, 160.0f, CENTRE_EPS)
+              && float_close(screens[0].y, 120.0f, CENTRE_EPS),
+          detail);
+
+    snprintf(detail, sizeof(detail), "got x=%.6f y=%.6f visible=%d",
+             (double)screens[1].x, (double)screens[1].y, screens[1].visible);
+    check("label: an anchor behind the view is culled (visible 0, x and y at 0)",
+          screens[1].visible == 0 && screens[1].x == 0.0f
+              && screens[1].y == 0.0f,
+          detail);
+
+    snprintf(detail, sizeof(detail), "got x=%.6f y=%.6f visible=%d",
+             (double)screens[2].x, (double)screens[2].y, screens[2].visible);
+    check("label: an anchor off the 320x240 screen is culled (visible 0, x and y at 0)",
+          screens[2].visible == 0 && screens[2].x == 0.0f
+              && screens[2].y == 0.0f,
+          detail);
+
+    snprintf(detail, sizeof(detail), "got x=%.6f y=%.6f visible=%d",
+             (double)screens[3].x, (double)screens[3].y, screens[3].visible);
+    check("label: an anchor in the reserved readout rectangle is culled"
+          " (visible 0, x and y at 0)",
+          screens[3].visible == 0 && screens[3].x == 0.0f
+              && screens[3].y == 0.0f,
+          detail);
+
+    snprintf(detail, sizeof(detail), "got x=%.6f y=%.6f visible=%d",
+             (double)screens[4].x, (double)screens[4].y, screens[4].visible);
+    check("label: an anchor clear of the reserved rectangle in x is visible",
+          screens[4].visible == 1
+              && float_band(screens[4].x, 0.0f, 319.0f)
+              && float_band(screens[4].y, 0.0f, 239.0f),
+          detail);
+
+    snprintf(detail, sizeof(detail), "got x=%.6f y=%.6f visible=%d",
+             (double)screens[5].x, (double)screens[5].y, screens[5].visible);
+    check("label: an anchor clear of the reserved rectangle in y is visible",
+          screens[5].visible == 1
+              && float_band(screens[5].x, 0.0f, 319.0f)
+              && float_band(screens[5].y, 0.0f, 239.0f),
+          detail);
+
+    snprintf(detail, sizeof(detail), "got x=%.6f y=%.6f visible=%d",
+             (double)screens[6].x, (double)screens[6].y, screens[6].visible);
+    check("label: a below-horizon anchor in front of the view is visible",
+          screens[6].visible == 1
+              && float_band(screens[6].x, 0.0f, 319.0f)
+              && float_band(screens[6].y, 0.0f, 239.0f),
+          detail);
+
+    /* The committed name table's own anchors: the helper under check against
+     * the composition it must be -- the same three calls rom/main.c's
+     * endpoint_precompute runs, in the same order -- and every anchor placed
+     * and printed as a data row the label oracle recomputes from the committed
+     * table. */
+    frame_ok = 1;
+    snprintf(frame_detail, sizeof(frame_detail),
+             "all %d committed star anchors equal the precessed alt/az unit vector",
+             STARFIELD_STAR_NAME_COUNT);
+    for (i = 0; i < STARFIELD_STAR_NAME_COUNT; i++) {
+        struct star_unit_vector anchor;
+        struct star_unit_vector composition;
+        struct sky_radec of_date;
+        struct sky_altaz horizon;
+        struct star_screen screen;
+        float anchor_altitude;
+        float anchor_azimuth;
+
+        starfield_label_anchor(starfield_star_names[i].ra_hours,
+                               starfield_star_names[i].dec_degrees,
+                               &time, &anchor);
+        sky_precess(starfield_star_names[i].ra_hours,
+                    starfield_star_names[i].dec_degrees, &time, &of_date);
+        horizon = sky_altaz_from_equatorial(of_date.ra_hours,
+                                            of_date.dec_degrees, &time,
+                                            &SKY_OBSERVER_BEACON);
+        starfield_unit_vector(horizon.altitude_degrees,
+                              horizon.azimuth_degrees, &composition);
+
+        if (!float_close(anchor.north, composition.north, LABEL_FRAME_EPS)
+            || !float_close(anchor.east, composition.east, LABEL_FRAME_EPS)
+            || !float_close(anchor.up, composition.up, LABEL_FRAME_EPS)) {
+            frame_ok = 0;
+            snprintf(frame_detail, sizeof(frame_detail),
+                     "HR %d: anchor %.6f %.6f %.6f vs composition %.6f %.6f %.6f",
+                     starfield_star_names[i].hr, (double)anchor.north,
+                     (double)anchor.east, (double)anchor.up,
+                     (double)composition.north, (double)composition.east,
+                     (double)composition.up);
+        }
+
+        /* The anchor's own alt/az -- the site-frame vector's round trip back
+         * through the horizon convention the anchor was built in -- printed
+         * with the placement so the oracle can hold the anchor chain and the
+         * pixels apart. */
+        anchor_altitude = sky_rad_to_deg(sky_asinf(anchor.up));
+        anchor_azimuth = skytime_normalize_deg(
+            sky_rad_to_deg(sky_atan2f(anchor.east, anchor.north)));
+
+        starfield_label_place(&anchor, &basis, &screen);
+        printf("labelstar index=%d hr=%d alt=%.6f az=%.6f x=%.6f y=%.6f"
+               " visible=%d\n",
+               i, starfield_star_names[i].hr, (double)anchor_altitude,
+               (double)anchor_azimuth, (double)screen.x, (double)screen.y,
+               screen.visible);
+    }
+
+    check("label: every committed star anchor is the unit vector of its"
+          " precessed alt/az",
+          frame_ok, frame_detail);
+}
+
 int main(void)
 {
     test_centre();
@@ -1227,6 +1500,8 @@ int main(void)
     test_bv_oracle_rows();
     test_luma_order();
     test_apply_view();
+    test_body_placement();
+    test_label_placement();
 
     printf("render harness checks %d failures %d\n", checks, failures);
     printf("result %s\n", failures == 0 ? "PASS" : "FAIL");
