@@ -306,6 +306,54 @@ void starfield_project_vector(const struct star_unit_vector *vec,
                               struct star_screen *out);
 
 /* ---------------------------------------------------------------------------
+ * Sidereal rotation around an axis (src/render/starfield.c).
+ *
+ * The per-frame transform the time-flow ticket turns the precomputed star
+ * vectors with (docs/specs/N64P-8-prd.yaml EPIC-2): while the speed ladder
+ * runs, each kept star unit vector is rotated around the north celestial pole
+ * axis -- the direction the ROM builds once from the observer latitude, at
+ * altitude = observer latitude and azimuth north, the direction
+ * starfield_unit_vector(latitude, 0) writes -- by the sidereal angle accrued
+ * since the vectors were frozen, and the rotated vector is then projected
+ * through the cached basis above.  The frozen draw table is never rewritten:
+ * the helper writes into a caller-provided out.
+ * ------------------------------------------------------------------------- */
+
+/* Rotates the site-frame unit direction vec around the unit axis axis by
+ * angle_degrees and writes the result into out: the Rodrigues rotation
+ *     v' = v cos a + (k x v) sin a + k (k.v) (1 - cos a)
+ * in float32 throughout -- the angle goes through sky_deg_to_rad and the two
+ * trig values are sky_sinf and sky_cosf, so no double and no bare libc trig
+ * appears here.  A vector on the axis is unchanged by any angle (its cross
+ * product with the axis vanishes and its dot with it is 1), the rotation by 0
+ * is the identity, and a unit input rotates to a unit output: the formula
+ * keeps the component of v along the axis untouched and spins the component
+ * perpendicular to it by the angle in the plane normal to the axis.  out is
+ * caller-provided; nothing is allocated, and out may alias vec -- the three
+ * components are computed into locals before the record is written.
+ *
+ * The angle's sense is the one the sky turns, and the frame says why: struct
+ * star_unit_vector stores (north, east, up), which is a left-handed frame --
+ * north cross east is minus up -- so the componentwise cross product in
+ * storage order is the negative of the true physical cross product, and a
+ * positive angle_degrees is a right-handed rotation by minus angle_degrees
+ * about the axis.  For the north celestial pole axis that is exactly the
+ * direction the sky turns: a star's hour angle grows with time and it sweeps
+ * counterclockwise about the pole as seen facing north (checked against this
+ * project's own alt/az reference), so the per-frame sidereal rotation feeds
+ * the positive sidereal angle accrued since the freeze straight in and the
+ * frozen vectors advance the way the sky does.  A caller that wants the
+ * opposite sense negates the angle or the axis.
+ * RANGE finite angles: angle_degrees must be finite, and vec and axis must be
+ * unit-length site-frame directions -- the ranges struct star_unit_vector
+ * states.  An axis that is not unit length scales the rotation instead of
+ * spinning it, which no caller of the frozen-vector path does. */
+void starfield_rotate_around_axis(const struct star_unit_vector *vec,
+                                  const struct star_unit_vector *axis,
+                                  float angle_degrees,
+                                  struct star_unit_vector *out);
+
+/* ---------------------------------------------------------------------------
  * Segment (stick-figure line) projection and clipping (src/render/starfield.c).
  *
  * A constellation segment is a pair of site-frame directions -- the same struct
@@ -614,6 +662,160 @@ struct star_colour_record {
  * RANGE grey level: every records[i].grey and every channel of records[i].rgb is
  * within [0, 255]. */
 void starfield_luma_order_pass(size_t count, struct star_colour_record *records);
+
+/* ---------------------------------------------------------------------------
+ * Twilight background ramp (src/render/starfield.c).
+ *
+ * The background colour the frame loop clears the sky with
+ * (docs/specs/N64P-8-prd.yaml EPIC-3): the Sun's geometric altitude walked
+ * through the five twilight rung colours -- night, astronomical, nautical,
+ * civil and day -- at the four altitude limits src/sky/twilight.c's ladder
+ * decides its classes at, -18, -12, -6 and -0.8333 degrees.  The ramp
+ * interpolates piecewise-linearly between the rung colours across the bands
+ * their limits bound; the class decisions themselves live in
+ * src/sky/twilight.c and are untouched here -- this is the colour the
+ * renderer fills with, not a second ladder.
+ *
+ * The ramp clamps at both ends of the band: below -18 degrees the night
+ * colour -- pure black, so the fixed deep-night smoke frame's background is
+ * unchanged (docs/specs/N64P-8-interview.yaml Q03) -- and at or above
+ * -0.8333 degrees the day colour.  The entry point is total in its angle,
+ * the one exception to this header's finite-angle rule: the clamps are
+ * decided by comparisons a NaN altitude fails, written so the NaN lands on
+ * the night side instead of reaching the interpolation, so neither a NaN nor
+ * an out-of-range channel can escape into out (docs/specs/N64P-8-prd.yaml
+ * error_handling_rules: "no NaN can reach a fill colour").
+ * ------------------------------------------------------------------------- */
+
+/* Writes the twilight background colour of the Sun's geometric altitude
+ * sun_altitude_degrees into out[0], out[1] and out[2] -- red, green and
+ * blue, the same order starfield_bv_to_rgb writes -- each within [0, 255]:
+ * the night colour below -18 degrees (and for a NaN altitude, which takes
+ * the night side of the clamp), the rung colour the ramp interpolates to
+ * between the limits inside the band, and the day colour at or above
+ * -0.8333 degrees.  out is caller-provided; nothing is allocated. */
+void starfield_twilight_rgb(float sun_altitude_degrees, uint8_t out[3]);
+
+/* ---------------------------------------------------------------------------
+ * The per-star fade factor (src/render/starfield.c).
+ *
+ * The fade curve of docs/specs/N64P-8-prd.yaml EPIC-3: as the Sun climbs
+ * through the twilight band the stars vanish faint-first.  Each star's fade
+ * window is its own slice of the band, mapped linearly onto vmag along the
+ * same magnitude axis starfield_magnitude_scale walks -- the packed range
+ * [STARFIELD_MAG_DIM, STARFIELD_MAG_BRIGHT] (0.0 .. 6.5) clamped at both
+ * ends -- so the ordering the magnitude layer produces decides who fades
+ * first: the window's lower edge runs from -18 degrees at the faint end
+ * (vmag 6.5, the astronomical limit) to -6 degrees at the bright end (vmag
+ * 0, the nautical limit), and the upper edge from -12 degrees at the faint
+ * end to -0.8333 degrees at the bright end (the day limit).  The faintest
+ * packed star therefore fades over [-18, -12] and the brightest over
+ * [-6, -0.8333], the two windows the PRD's Decision names, and every
+ * intermediate magnitude fades over the window its own vmag lands on.
+ * ------------------------------------------------------------------------- */
+
+/* The draw factor of a star of visual magnitude vmag at a Sun altitude of
+ * sun_altitude_degrees: 1 when the Sun is at or below the star's window
+ * lower edge (the star is undimmed), 0 when the Sun is at or above the
+ * window upper edge (the star has vanished), and linear from 1 to 0 between
+ * them.  The result is clamped onto [0, 1] and is always within that band;
+ * the Sun altitude is clamped the same way the twilight ramp clamps it --
+ * below the whole band every star is undimmed, at or above -0.8333 degrees
+ * every star has vanished, and a NaN altitude takes the undimmed side
+ * through the negated lower-edge test, so no NaN can reach a drawn channel
+ * (docs/specs/N64P-8-prd.yaml error_handling_rules).  The draw stage
+ * multiplies this factor into the star's grey and tint channels and skips
+ * the star at factor 0; constellation lines do not fade.
+ * RANGE finite angles / RANGE magnitude: sun_altitude_degrees and vmag must
+ * be finite; a vmag outside the packed range takes the window of the end it
+ * is past, the same clamp starfield_magnitude_scale applies.  A NaN vmag --
+ * outside the caller-valid range -- is still deterministic: its clamp
+ * comparisons fail, its window edges come out NaN, and the negated
+ * lower-edge test returns 1, so a star of NaN magnitude can only ever be
+ * drawn undimmed, never with a NaN factor. */
+float starfield_star_fade(float sun_altitude_degrees, float vmag);
+
+/* ---------------------------------------------------------------------------
+ * The moon phase lit rows (src/render/starfield.c).
+ *
+ * The phase geometry of docs/specs/N64P-8-prd.yaml EPIC-4: the Moon is drawn
+ * as a dark disc plus the strips of its lit part, and the helper here turns
+ * the Moon's phase state -- the illuminated fraction
+ * sky_moon_illuminated_fraction reports and the bright-limb side the phase
+ * angle names -- into the screen-space integer spans the draw stage feeds
+ * straight into rdpq fill rectangles.  No astronomy happens here: the helper
+ * consumes those two phase outputs and nothing else, and the phase is never
+ * drawn with a sprite or a texture -- the lit part is computed strips.
+ *
+ * The model is the half-ellipse terminator: the lit region of the disc is
+ * bounded by the limb on the bright side and by the terminator, a
+ * half-ellipse whose semi-major axis is the disc's radius along the vertical
+ * and whose semi-minor axis is the radius times |2f - 1| horizontally -- a
+ * diameter at the quarters (f = 1/2), bulging away from the bright limb into
+ * the dark half as f grows to 1, and into the bright half as f shrinks to
+ * 0.  The lit area that model gives is pi * r^2 * f at every f, which is the
+ * number the host harness holds the summed spans against.
+ *
+ * The pixelisation samples each pixel at its centre: a pixel is a unit square
+ * of the screen grid, the disc's centre sits at a grid corner, and a pixel is
+ * lit when its centre lies inside the disc and strictly on the lit side of
+ * the terminator.  Two rules follow from the PRD's error handling and are
+ * held here rather than left to the caller: the illuminated fraction is
+ * clamped onto [0, 1] -- a fraction outside it takes the end it is past, and
+ * a NaN fraction takes 0 through the negated test, so no NaN can reach a
+ * span -- and every emitted span is at least 1 px wide, so no subpixel
+ * rectangle is dropped; a row whose lit interval holds no pixel centre emits
+ * no span at all, which is what makes f near 0 draw only the dark disc and f
+ * near 1 the full chord.
+ * ------------------------------------------------------------------------- */
+
+/* The largest disc radius the helper builds: a disc of radius r covers 2*r
+ * rows and 2*r columns of the pixel grid, so r = 120 is the largest radius
+ * whose disc still fits the 320x240 screen in either axis.  A radius_px
+ * above this is clamped to it. */
+#define STARFIELD_MOON_MAX_RADIUS_PX 120
+
+/* One row of the lit disc: the row offset row from the disc's centre (rows
+ * run over [-radius_px, radius_px - 1], the disc's centre sitting on the grid
+ * corner above it) and the lit x-extent of that row, x0 through x1 inclusive,
+ * as column offsets from the same centre.  x1 is never below x0: every span
+ * holds at least one pixel centre, so the draw stage can hand each one
+ * straight to a fill rectangle without a width test. */
+struct moon_row_span {
+    int row;
+    int x0;
+    int x1;
+};
+
+/* The lit rows of one disc, as starfield_moon_lit_rows writes them: the
+ * spans of the lit rows only, in row order, count of them, and the clamped
+ * radius they were built for.  count is within
+ * [0, 2 * STARFIELD_MOON_MAX_RADIUS_PX] -- zero for an illuminated fraction
+ * at or near 0, where the Moon is only the dark disc -- and the caller needs
+ * radius_px back to draw the dark disc at the radius the spans were cut for.
+ * out is caller-provided; nothing is allocated. */
+struct moon_lit_rows {
+    struct moon_row_span rows[2 * STARFIELD_MOON_MAX_RADIUS_PX];
+    int count;
+    int radius_px;
+};
+
+/* Writes the lit rows of a disc of radius radius_px whose illuminated
+ * fraction is illuminated_fraction and whose bright limb is the side
+ * bright_side names, into out.  bright_side is the side the position angle
+ * puts the lit limb on: 0 is the left limb (a waning Moon), anything else is
+ * the right limb (a waxing Moon); the left-lit rows are the exact mirror of
+ * the right-lit ones.  The illuminated fraction is clamped onto [0, 1] --
+ * below 0 it takes the dark end and emits no spans at all, above 1 the full
+ * chord -- and radius_px is clamped onto
+ * [1, STARFIELD_MOON_MAX_RADIUS_PX]; a NaN illuminated fraction takes 0
+ * through the negated clamp test, so no NaN can reach a span.  RANGE
+ * fraction is the output of sky_moon_illuminated_fraction, side is the side
+ * derived from sky_moon_phase_angle_degrees, and radius_px is the marker's
+ * own radius (the ROM's moon marker, 6 px, keeps the disc on screen); out
+ * must be a struct moon_lit_rows, never NULL. */
+void starfield_moon_lit_rows(float illuminated_fraction, int bright_side,
+                             int radius_px, struct moon_lit_rows *out);
 
 /* ---------------------------------------------------------------------------
  * The committed bright-star name table (src/render/starfield.c).

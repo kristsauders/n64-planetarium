@@ -120,10 +120,89 @@
  *      finds the highest body never below 24.09 degrees), so the empty-build
  *      reason rows are the defensive contract the PRD's "never a blank panel"
  *      rule asks for, held conditionally.
+ *  14. the sidereal rotation (starfield_rotate_around_axis): the north
+ *      celestial pole axis of the project's observer -- altitude = latitude,
+ *      azimuth north, the PRD's Decision -- built with starfield_unit_vector
+ *      at SKY_OBSERVER_BEACON's latitude and held to be a unit vector north
+ *      and up; the rotation by 0 reproduces its input vector; a vector on the
+ *      axis is unchanged by a 15 degree rotation; the 15 and 90 degree
+ *      rotations of the opening-view direction move it off its input and keep
+ *      its length at 1 within 1e-6, as do the identity and the axis rows.
+ *      Each case is also printed as a `rotate index=... kind=... vn=... ve=...
+ *      vu=... an=... ae=... au=... angle=... on=... oe=... ou=... norm=...`
+ *      data row, which the rotation oracle in tests/test_render_starfield_c.py
+ *      compares against the Rodrigues formula implemented independently in
+ *      double within 1e-5 per component.
+ *  15. the sidereal projection parity (docs/specs/N64P-8-prd.yaml EPIC-2 /
+ *      US-2): for three J2000 equatorial places near the opening view, the
+ *      vector frozen at 2026-11-29 03:00 UTC, rotated around the pole axis by
+ *      the sidereal angle accrued to 04:00 UTC and projected through the
+ *      opening view's basis lands on the same pixel as the place recomputed
+ *      directly at 04:00 UTC, within the 0.05 px pairing band; the delta also
+ *      moves each place tens of pixels off where the frozen vector projects,
+ *      so a missing or sign-flipped rotation cannot hide.  Each case is also
+ *      printed as a `siderealpar case=... ra=... dec=... dx=... dy=...
+ *      moved=... frozenvis=... rotvis=... dirvis=...` data row.
+ *  16. the twilight background ramp (starfield_twilight_rgb,
+ *      docs/specs/N64P-8-prd.yaml EPIC-3): ten fixed altitudes -- the two
+ *      clamp rows the PRD's error handling rule names (-30 below the rung
+ *      band, +20 above it) and the rung, band-centre and in-band rows (-20,
+ *      -18, -15, -12, -9, -6, -4, 0) -- are printed as `twilight index=...
+ *      alt=... r=... g=... b=...` data rows, and the harness holds what it
+ *      can without an oracle: -18 degrees and below exactly the night colour
+ *      (0, 0, 0), the day clamp flat above the day limit, every channel
+ *      non-decreasing as the altitude climbs, the ramp leaving the night
+ *      colour inside the band, and a NaN altitude taking the night branch so
+ *      no NaN can reach a fill colour.  The per-row colours are the twilight
+ *      oracle in tests/test_render_starfield_c.py to pin against its
+ *      independently written Python ramp, within one per channel.
+  *      17. the per-star fade factor (starfield_star_fade,
+ *      docs/specs/N64P-8-prd.yaml EPIC-3): four magnitudes -- the packed
+ *      range ends 0.0 and 6.5 and the intermediates 2.5 and 4.5 -- at nine
+ *      altitudes (-30 below the band, the -18/-14/-12/-9 window rows, the
+ *      -6 bright-star lower edge, -4 and -0.8333 inside the bright window
+ *      and 0 above the band) are printed as `fade index=... alt=...
+ *      vmag=... factor=...` data rows, and the harness holds what it can
+ *      without an oracle: every factor within [0, 1], the factor
+ *      non-increasing in vmag at every altitude, the faint-first -14 row
+ *      (the vmag 6.5 star more faded than the undimmed vmag 0 star), the
+ *      four window-endpoint rows exact (vmag 6.5: 1 at -18, 0 at -12; vmag
+ *      0: 1 at -6, 0 at -0.8333), the band clamps (below -18 every vmag
+ *      undimmed, at or above -0.8333 every vmag gone), vmags outside the
+ *      packed range taking the endpoint's window, and a NaN altitude taking
+ *      the undimmed side so no NaN can reach a drawn channel.  The per-row
+ *      factors are the fade oracle in tests/test_render_starfield_c.py to
+ *      pin against its independently written Python window walk, within
+ *      1e-4.
+ *  18. the moon phase lit rows (starfield_moon_lit_rows,
+ *      docs/specs/N64P-8-prd.yaml EPIC-4): the disc at the ROM's 6 px moon
+ *      marker radius is lit row by row at five illuminated fractions (0,
+ *      0.25, 0.5, 0.75, 1) -- printed as `moonarea index=... fraction=...
+ *      radius=... area=...` data rows -- and the summed lit area is held to
+ *      the analytic pi*r^2*f within 5 percent, the dark end emitting no span
+ *      at all.  Three out-of-band or near-dark fractions (-0.2, 1.2, 0.02)
+ *      are printed as `moonedge index=... fraction=... count=... area=...`
+ *      data rows and held to the clamp contract: below 0 the dark end, above
+ *      1 the full chord exactly, and a fraction near 0 still only the dark
+ *      disc.  A 0.05-step sweep holds every emitted span at least 1 px wide
+ *      and inside the disc's box, and the two bright sides as exact mirrors.
+ *      At the three committed phase instants -- the fixed instant, the
+ *      2026-11-17 11:47 UTC waxing quarter and the 2026-12-01 06:08 UTC
+ *      waning quarter -- the rows are built at the fraction
+ *      sky_moon_illuminated_fraction reports and the side
+ *      sky_moon_phase_angle_degrees names (waxing right, waning left),
+ *      printed as `moonphase inst=... fraction=... phase=... side=...
+ *      area=... radius=...` plus per-row `moonspan inst=... row=... x0=...
+ *      x1=...` data rows, and held to the analytic area within the same 5
+ *      percent and to the waxing-right / waning-left sides.  The phase state
+ *      at those instants is the phase oracle in tests/test_render_starfield_c.py
+ *      to pin against skymodel.moon, within the committed vector bands.
  *
- * Everything but the body, labelstar and tonight rows is pure geometry; the
- * body, labelstar and tonight rows are the places that call sky_time_build,
- * and they build committed instants rather than advancing a clock.
+ * Everything but the body, labelstar, tonight, siderealpar and moonphase
+ * rows is pure geometry; the body, labelstar, tonight, siderealpar and
+ * moonphase rows are the places that call sky_time_build (and sky_precess
+ * for the body and labelstar places), and they build committed instants
+ * rather than advancing a clock.
  */
 
 #include <math.h>
@@ -1825,6 +1904,934 @@ static void test_tonight_list(void)
     tonight_check_build("tonight day", "day", 1, 2026, 11, 29, 15, 0);
 }
 
+/* ---- the sidereal rotation (starfield_rotate_around_axis) ------------------ */
+
+/* The band on a component the identity and axis rows reproduce, in units of one
+ * vector.  The zero-degree rotation is exactly the input -- cos 0 is 1 and sin
+ * 0 is 0, so the cross and along-axis terms both vanish -- and the axis row's
+ * residual is the float32 rounding of the axis dotted with itself (enu_dot of a
+ * unit axis with itself is 1 to a few ulp, and the rotation carries that ulp
+ * into the output), so 1e-6 covers both and stays five orders below the 0.2475
+ * the 15 degree rotation actually moves the input vector. */
+#define ROTATION_IDENTITY_EPS 1e-6f
+
+/* The band on a rotated vector's length, in units of one vector: a Rodrigues
+ * rotation of a unit vector is a unit vector up to the float32 rounding of the
+ * three terms and of the square root, a few ulp at most, and 1e-6 covers that
+ * while staying two orders below the chord a wrong axis or a doubled angle
+ * would cost the length. */
+#define ROTATION_NORM_EPS 1e-6f
+
+/* The band that separates "the rotation moved the vector" from "it did not", in
+ * units of one vector.  The input vector stands 108.51 degrees from the pole
+ * axis, so the 15 degree rotation moves it 2 sin(7.5 deg) sin(108.51 deg) =
+ * 0.2475 and the 90 degree one 2 sin(45 deg) sin(108.51 deg) = 1.3411; a
+ * rotation that did nothing moves it 0, and 0.05 separates the two by four
+ * orders while staying well under both chords. */
+#define ROTATION_MOVED_EPS 0.05f
+
+static int rotation_row_index;
+
+/* Prints one rotation case as a `rotate` data row the rotation oracle in
+ * tests/test_render_starfield_c.py parses: the input vector, the axis and the
+ * angle the case was asked at, the vector starfield_rotate_around_axis wrote
+ * and the length of that output. */
+static void print_rotate_case(const char *kind,
+                              const struct star_unit_vector *vec,
+                              const struct star_unit_vector *axis,
+                              float angle_degrees,
+                              const struct star_unit_vector *out)
+{
+    const float norm = sky_sqrtf(out->north * out->north + out->east * out->east
+                                 + out->up * out->up);
+
+    printf("rotate index=%d kind=%s vn=%.6f ve=%.6f vu=%.6f an=%.6f ae=%.6f "
+           "au=%.6f angle=%.6f on=%.6f oe=%.6f ou=%.6f norm=%.6f\n",
+           rotation_row_index, kind,
+           (double)vec->north, (double)vec->east, (double)vec->up,
+           (double)axis->north, (double)axis->east, (double)axis->up,
+           (double)angle_degrees,
+           (double)out->north, (double)out->east, (double)out->up,
+           (double)norm);
+    ++rotation_row_index;
+}
+
+/* The length of a vector, through the same wrapper the render layer uses. */
+static float vector_norm(const struct star_unit_vector *vec)
+{
+    return sky_sqrtf(vec->north * vec->north + vec->east * vec->east
+                     + vec->up * vec->up);
+}
+
+/* How far two directions sit from each other, in units of one vector. */
+static float vector_chord(const struct star_unit_vector *a,
+                          const struct star_unit_vector *b)
+{
+    const float dn = a->north - b->north;
+    const float de = a->east - b->east;
+    const float du = a->up - b->up;
+
+    return sky_sqrtf(dn * dn + de * de + du * du);
+}
+
+static void test_rotation(void)
+{
+    /* The north celestial pole axis of the project's observer: the PRD's
+     * Decision (docs/specs/N64P-8-prd.yaml EPIC-2) fixes it at altitude =
+     * observer latitude, azimuth north, which in the site frame is (cos
+     * latitude, 0, sin latitude) -- the direction starfield_unit_vector
+     * writes, and the direction the ROM builds the axis with once at startup.
+     * The helper itself is axis-agnostic; this is the axis the frozen star
+     * vectors will be rotated around while the speed ladder runs. */
+    struct star_unit_vector axis;
+    struct star_unit_vector vec;
+    struct star_unit_vector identity;
+    struct star_unit_vector on_axis;
+    struct star_unit_vector pole15;
+    struct star_unit_vector pole90;
+    char detail[192];
+
+    starfield_unit_vector(SKY_OBSERVER_BEACON.latitude_degrees, 0.0f, &axis);
+    /* The rotated vector: the opening view's direction, alt 30 az 180 -- a
+     * direction 108.51 degrees from the pole axis, so both a 15 and a 90
+     * degree rotation move it clearly and neither lands it on the axis. */
+    starfield_unit_vector(30.0f, 180.0f, &vec);
+
+    /* The axis sanity row: unit length, no east component and north-and-up --
+     * the pole stands above the northern horizon at the site latitude.  The
+     * exact direction is the rotation oracle's to pin: it recomputes (cos
+     * latitude, 0, sin latitude) in double from the printed rows. */
+    snprintf(detail, sizeof(detail), "got north=%.6f east=%.6f up=%.6f",
+             (double)axis.north, (double)axis.east, (double)axis.up);
+    check("rotation: the pole axis is a unit vector north and up",
+          float_close(vector_norm(&axis), 1.0f, ROTATION_NORM_EPS)
+              && fabsf(axis.east) <= ROTATION_IDENTITY_EPS
+              && axis.north > 0.0f && axis.up > 0.0f,
+          detail);
+
+    /* The identity row: a zero-degree rotation reproduces the input vector,
+     * and keeps its length. */
+    starfield_rotate_around_axis(&vec, &axis, 0.0f, &identity);
+    print_rotate_case("identity", &vec, &axis, 0.0f, &identity);
+    snprintf(detail, sizeof(detail),
+             "got on=%.6f oe=%.6f ou=%.6f want vn=%.6f ve=%.6f vu=%.6f",
+             (double)identity.north, (double)identity.east, (double)identity.up,
+             (double)vec.north, (double)vec.east, (double)vec.up);
+    check("rotation: angle 0 reproduces the input vector",
+          float_close(identity.north, vec.north, ROTATION_IDENTITY_EPS)
+              && float_close(identity.east, vec.east, ROTATION_IDENTITY_EPS)
+              && float_close(identity.up, vec.up, ROTATION_IDENTITY_EPS),
+          detail);
+    snprintf(detail, sizeof(detail), "got norm=%.6f",
+             (double)vector_norm(&identity));
+    check("rotation: the identity rotation keeps unit length",
+          float_close(vector_norm(&identity), 1.0f, ROTATION_NORM_EPS),
+          detail);
+
+    /* The axis row: a vector on the axis is unchanged by the rotation -- its
+     * cross product with the axis vanishes and its dot with the axis is 1, so
+     * both spun terms drop out -- at the 15 degree angle the pole rows use. */
+    starfield_rotate_around_axis(&axis, &axis, 15.0f, &on_axis);
+    print_rotate_case("axis", &axis, &axis, 15.0f, &on_axis);
+    snprintf(detail, sizeof(detail),
+             "got on=%.6f oe=%.6f ou=%.6f want an=%.6f ae=%.6f au=%.6f",
+             (double)on_axis.north, (double)on_axis.east, (double)on_axis.up,
+             (double)axis.north, (double)axis.east, (double)axis.up);
+    check("rotation: a vector on the axis is unchanged",
+          float_close(on_axis.north, axis.north, ROTATION_IDENTITY_EPS)
+              && float_close(on_axis.east, axis.east, ROTATION_IDENTITY_EPS)
+              && float_close(on_axis.up, axis.up, ROTATION_IDENTITY_EPS),
+          detail);
+    snprintf(detail, sizeof(detail), "got norm=%.6f",
+             (double)vector_norm(&on_axis));
+    check("rotation: the axis rotation keeps unit length",
+          float_close(vector_norm(&on_axis), 1.0f, ROTATION_NORM_EPS),
+          detail);
+
+    /* The 15 degree pole row: the rotation moves the vector off its input by
+     * the chord the geometry names, and keeps its length.  The per-component
+     * comparison against the Rodrigues formula is the oracle's. */
+    starfield_rotate_around_axis(&vec, &axis, 15.0f, &pole15);
+    print_rotate_case("pole15", &vec, &axis, 15.0f, &pole15);
+    snprintf(detail, sizeof(detail), "got chord=%.6f",
+             (double)vector_chord(&pole15, &vec));
+    check("rotation: the 15 degree rotation moves the vector",
+          vector_chord(&pole15, &vec) >= ROTATION_MOVED_EPS,
+          detail);
+    /* The direction pin: the sky turns counterclockwise about the pole as seen
+     * facing north -- a star's hour angle grows with time, checked against this
+     * project's own alt/az reference -- and the (north, east, up) storage frame
+     * is left-handed, so the helper's positive angle carries the vector that
+     * way: the 15 degree rotation of the opening view's direction lands it with
+     * a negative east component.  The mirrored rotation would print +0.245
+     * where the correct one prints -0.245, and -0.2 separates the two senses;
+     * the exact components are the oracle's to pin. */
+    snprintf(detail, sizeof(detail), "got oe=%.6f",
+             (double)pole15.east);
+    check("rotation: the 15 degree pole rotation turns with the sky",
+          pole15.east < -0.2f,
+          detail);
+    snprintf(detail, sizeof(detail), "got norm=%.6f",
+             (double)vector_norm(&pole15));
+    check("rotation: the 15 degree rotation keeps unit length",
+          float_close(vector_norm(&pole15), 1.0f, ROTATION_NORM_EPS),
+          detail);
+
+    /* The 90 degree pole row: the same three rules at the quarter turn. */
+    starfield_rotate_around_axis(&vec, &axis, 90.0f, &pole90);
+    print_rotate_case("pole90", &vec, &axis, 90.0f, &pole90);
+    snprintf(detail, sizeof(detail), "got chord=%.6f",
+             (double)vector_chord(&pole90, &vec));
+    check("rotation: the 90 degree rotation moves the vector",
+          vector_chord(&pole90, &vec) >= ROTATION_MOVED_EPS,
+          detail);
+    /* The direction pin at the quarter turn: the correct sense prints east
+     * -0.948, the mirrored one +0.948, and -0.9 separates the two. */
+    snprintf(detail, sizeof(detail), "got oe=%.6f",
+             (double)pole90.east);
+    check("rotation: the 90 degree pole rotation turns with the sky",
+          pole90.east < -0.9f,
+          detail);
+    snprintf(detail, sizeof(detail), "got norm=%.6f",
+             (double)vector_norm(&pole90));
+    check("rotation: the 90 degree rotation keeps unit length",
+          float_close(vector_norm(&pole90), 1.0f, ROTATION_NORM_EPS),
+          detail);
+}
+
+/* ---- the sidereal projection parity (docs/specs/N64P-8-prd.yaml EPIC-2 / US-2) -- */
+
+/* The parity band, in pixels: the same 0.05 px pairing band the catalog parity
+ * rows are held to.  The float32 Rodrigues rotation and the two unit-vector
+ * builds each differ from the other by a few ulps per component, and the
+ * projection amplifies that by at most the screen scale (160 px per unit
+ * vector), which stays far below the band; the accrued 15.04 degree sidereal
+ * delta, meanwhile, moves each place by tens of pixels, so a wrong angle, a
+ * flipped sign or a missing rotation cannot hide inside the band. */
+#define SIDEREAL_PARITY_TOL_PX 0.05f
+
+/* The floor on how far the rotated place must sit from where the frozen vector
+ * projects, in pixels: the delta moves each case by tens of pixels, and the
+ * floor catches a zero or near-zero delta, which would make the parity true at
+ * the frozen place for the wrong reason. */
+#define SIDEREAL_PARITY_MOVED_PX 10.0f
+
+/* One J2000 equatorial place of the parity rows.  All three land inside the
+ * opening view's 90 x 67.5 degree field at both the freeze instant and the
+ * later instant, so the parity is measured on places that are actually drawn,
+ * not on culled ones. */
+struct sidereal_parity_case {
+    float ra_hours;
+    float dec_degrees;
+};
+
+static const struct sidereal_parity_case SIDEREAL_PARITY_CASES[3] = {
+    { 2.50f, -20.0f },
+    { 2.75f, -15.0f },
+    { 2.50f, -10.0f },
+};
+
+static void test_sidereal_projection_parity(void)
+{
+    struct sky_time time0;
+    struct sky_time time1;
+    struct star_view view;
+    struct star_basis basis;
+    struct star_unit_vector pole;
+    float delta_hours;
+    float delta_degrees;
+    float worst_dx;
+    float worst_dy;
+    float smallest_moved;
+    int all_visible;
+    char detail[256];
+    int i;
+
+    /* The two committed instants: the freeze -- 2026-11-29 03:00 UTC, the same
+     * instant the body and label rows are built at -- and one sidereal hour
+     * later, 04:00 UTC. */
+    sky_time_build(2026, 11, 29, 3, 0, 0, &SKY_OBSERVER_BEACON, &time0);
+    sky_time_build(2026, 11, 29, 4, 0, 0, &SKY_OBSERVER_BEACON, &time1);
+
+    /* The opening view's basis -- the same basis the projection pass caches and
+     * the label and body rows project through. */
+    view.azimuth_degrees = 180.0f;
+    view.altitude_degrees = 30.0f;
+    starfield_build_basis(&view, &basis);
+
+    /* The pole axis, built the way main() builds it: altitude = observer
+     * latitude, azimuth north -- the PRD's Decision. */
+    starfield_unit_vector(SKY_OBSERVER_BEACON.latitude_degrees, 0.0f, &pole);
+
+    /* The accrued sidereal angle, wrapped into the half-open sidereal day the
+     * way view_cache_refresh wraps it.  Over the one hour between the instants
+     * this is about 1.0027 hours, 15.04 degrees. */
+    delta_hours = time1.lst_hours - time0.lst_hours;
+    if (delta_hours >= 12.0f) {
+        delta_hours -= 24.0f;
+    } else if (delta_hours < -12.0f) {
+        delta_hours += 24.0f;
+    }
+    delta_degrees = delta_hours * 15.0f;
+
+    worst_dx = 0.0f;
+    worst_dy = 0.0f;
+    smallest_moved = 1000.0f;
+    all_visible = 1;
+
+    for (i = 0; i < 3; i++) {
+        struct sky_radec ofdate0;
+        struct sky_radec ofdate1;
+        struct sky_altaz horizon0;
+        struct sky_altaz horizon1;
+        struct star_unit_vector frozen;
+        struct star_unit_vector rotated;
+        struct star_unit_vector direct;
+        struct star_screen frozen_screen;
+        struct star_screen rot_screen;
+        struct star_screen dir_screen;
+        float dx;
+        float dy;
+        float moved_px;
+
+        /* Precess the J2000 place to each instant, the way sky_precompute
+         * freezes the table and the way a direct recomputation refreshes it. */
+        sky_precess(SIDEREAL_PARITY_CASES[i].ra_hours,
+                    SIDEREAL_PARITY_CASES[i].dec_degrees, &time0, &ofdate0);
+        sky_precess(SIDEREAL_PARITY_CASES[i].ra_hours,
+                    SIDEREAL_PARITY_CASES[i].dec_degrees, &time1, &ofdate1);
+
+        /* The frozen vector: the site-frame direction of the place at the
+         * freeze instant -- the vector the table holds -- and where it projects
+         * with no rotation at all. */
+        horizon0 = sky_altaz_from_equatorial(ofdate0.ra_hours, ofdate0.dec_degrees,
+                                             &time0, &SKY_OBSERVER_BEACON);
+        starfield_unit_vector(horizon0.altitude_degrees, horizon0.azimuth_degrees,
+                              &frozen);
+        starfield_project_vector(&frozen, &basis, &frozen_screen);
+
+        /* The rotated vector: the frozen vector turned around the pole by the
+         * accrued sidereal angle -- the per-frame path rom/main.c runs. */
+        starfield_rotate_around_axis(&frozen, &pole, delta_degrees, &rotated);
+        starfield_project_vector(&rotated, &basis, &rot_screen);
+
+        /* The direct vector: the site-frame direction of the place recomputed
+         * at the later instant -- the place the rotation has to reproduce. */
+        horizon1 = sky_altaz_from_equatorial(ofdate1.ra_hours, ofdate1.dec_degrees,
+                                             &time1, &SKY_OBSERVER_BEACON);
+        starfield_unit_vector(horizon1.altitude_degrees, horizon1.azimuth_degrees,
+                              &direct);
+        starfield_project_vector(&direct, &basis, &dir_screen);
+
+        dx = rot_screen.x - dir_screen.x;
+        dy = rot_screen.y - dir_screen.y;
+        moved_px = sky_sqrtf((rot_screen.x - frozen_screen.x)
+                                 * (rot_screen.x - frozen_screen.x)
+                             + (rot_screen.y - frozen_screen.y)
+                                 * (rot_screen.y - frozen_screen.y));
+
+        if (fabsf(dx) > worst_dx) {
+            worst_dx = fabsf(dx);
+        }
+        if (fabsf(dy) > worst_dy) {
+            worst_dy = fabsf(dy);
+        }
+        if (moved_px < smallest_moved) {
+            smallest_moved = moved_px;
+        }
+        if (frozen_screen.visible != 1 || rot_screen.visible != 1
+            || dir_screen.visible != 1) {
+            all_visible = 0;
+        }
+
+        printf("siderealpar case=%d ra=%.2f dec=%.1f dx=%.6f dy=%.6f moved=%.6f"
+               " frozenvis=%d rotvis=%d dirvis=%d\n",
+               i, (double)SIDEREAL_PARITY_CASES[i].ra_hours,
+               (double)SIDEREAL_PARITY_CASES[i].dec_degrees, (double)dx,
+               (double)dy, (double)moved_px, frozen_screen.visible,
+               rot_screen.visible, dir_screen.visible);
+    }
+
+    snprintf(detail, sizeof(detail), "got worst dx=%.6f dy=%.6f all visible=%d",
+             (double)worst_dx, (double)worst_dy, all_visible);
+    check("sidereal parity: the rotated vector projects onto the place the"
+          " later instant computes",
+          all_visible == 1 && worst_dx <= SIDEREAL_PARITY_TOL_PX
+              && worst_dy <= SIDEREAL_PARITY_TOL_PX,
+          detail);
+
+    snprintf(detail, sizeof(detail), "got smallest moved=%.6f px",
+             (double)smallest_moved);
+    check("sidereal parity: the accrued delta moves each place off the vector"
+          " the freeze holds",
+          smallest_moved >= SIDEREAL_PARITY_MOVED_PX,
+          detail);
+}
+
+/* ---- the twilight background ramp (starfield_twilight_rgb) ------------------ */
+
+/* The altitudes the ramp rows are printed at, ascending: the two clamp rows
+ * the PRD's error handling rule names (-30 below the rung band, +20 above
+ * it), then the rung and band rows the ticket's gate asks for -- -20 and -18
+ * on and below the night limit, -15 and -9 the centres of the first two
+ * bands, -12 and -6 the astronomical and nautical knots, -4 a point inside
+ * the last band, and 0 above the day limit.  The rows carry no expected
+ * colour of their own: the per-row colours are the twilight oracle in
+ * tests/test_render_starfield_c.py to pin against its independently written
+ * Python ramp, within one per channel. */
+#define TWILIGHT_ROW_COUNT 10
+
+static void test_twilight_ramp(void)
+{
+    static const float altitudes[TWILIGHT_ROW_COUNT] = {
+        -30.0f, -20.0f, -18.0f, -15.0f, -12.0f, -9.0f, -6.0f, -4.0f, 0.0f, 20.0f,
+    };
+    uint8_t rgb[3];
+    uint8_t previous[3];
+    uint8_t below_band[3];
+    uint8_t above_band[3];
+    int night_exact;
+    int day_flat;
+    int monotonic;
+    int leaves_night;
+    int have_previous;
+    int i;
+    int channel;
+    char detail[192];
+
+    night_exact = 1;
+    day_flat = 1;
+    monotonic = 1;
+    have_previous = 0;
+
+    for (i = 0; i < TWILIGHT_ROW_COUNT; i++) {
+        starfield_twilight_rgb(altitudes[i], rgb);
+        printf("twilight index=%d alt=%.4f r=%u g=%u b=%u\n",
+               i, (double)altitudes[i], (unsigned)rgb[0], (unsigned)rgb[1],
+               (unsigned)rgb[2]);
+
+        /* The night rows: -18 degrees and below are exactly (0, 0, 0), the
+         * pure-black rung the PRD's Decision fixes and the smoke frame's
+         * background depends on.  The clamp below the band and the limit
+         * itself are both in this set (-30, -20, -18). */
+        if (altitudes[i] <= -18.0f
+            && (rgb[0] != 0u || rgb[1] != 0u || rgb[2] != 0u)) {
+            night_exact = 0;
+        }
+
+        /* The ramp may never dim as the Sun climbs: every channel
+         * non-decreasing along the ascending rows. */
+        if (have_previous) {
+            for (channel = 0; channel < 3; channel++) {
+                if (rgb[channel] < previous[channel]) {
+                    monotonic = 0;
+                }
+            }
+        }
+        previous[0] = rgb[0];
+        previous[1] = rgb[1];
+        previous[2] = rgb[2];
+        have_previous = 1;
+
+        if (i == 0) {
+            below_band[0] = rgb[0];
+            below_band[1] = rgb[1];
+            below_band[2] = rgb[2];
+        }
+        if (i == TWILIGHT_ROW_COUNT - 1) {
+            above_band[0] = rgb[0];
+            above_band[1] = rgb[1];
+            above_band[2] = rgb[2];
+        }
+    }
+
+    snprintf(detail, sizeof(detail), "got below band (%u,%u,%u)",
+             (unsigned)below_band[0], (unsigned)below_band[1],
+             (unsigned)below_band[2]);
+    check("twilight: -18 degrees and below are exactly the night colour",
+          night_exact, detail);
+
+    /* The day clamp is flat: 0 and +20 sit above the day limit, so both take
+     * the day colour itself -- a ramp that kept interpolating past the limit
+     * would print two different triples here. */
+    starfield_twilight_rgb(0.0f, rgb);
+    day_flat = rgb[0] == above_band[0] && rgb[1] == above_band[1]
+               && rgb[2] == above_band[2];
+    snprintf(detail, sizeof(detail), "got (%u,%u,%u) at 0 and (%u,%u,%u) at +20",
+             (unsigned)rgb[0], (unsigned)rgb[1], (unsigned)rgb[2],
+             (unsigned)above_band[0], (unsigned)above_band[1],
+             (unsigned)above_band[2]);
+    check("twilight: the day clamp is flat above the day limit", day_flat, detail);
+
+    /* The degeneracy guard: the ramp must leave the night colour inside the
+     * band, or every row above could be black and the checks above would
+     * still pass.  The -12 row is the astronomical knot. */
+    starfield_twilight_rgb(-12.0f, rgb);
+    snprintf(detail, sizeof(detail), "got (%u,%u,%u) at -12",
+             (unsigned)rgb[0], (unsigned)rgb[1], (unsigned)rgb[2]);
+    leaves_night = rgb[0] != 0u || rgb[1] != 0u || rgb[2] != 0u;
+    check("twilight: the ramp leaves the night colour inside the band",
+          leaves_night, detail);
+
+    snprintf(detail, sizeof(detail), "got monotonic=%d", monotonic);
+    check("twilight: every channel is non-decreasing as the altitude climbs",
+          monotonic, detail);
+
+    /* The NaN rule: a NaN altitude -- comparisons false for it -- takes the
+     * night branch through the negated clamp test, so no NaN can reach a
+     * fill colour (docs/specs/N64P-8-prd.yaml error_handling_rules). */
+    starfield_twilight_rgb(NAN, rgb);
+    snprintf(detail, sizeof(detail), "got (%u,%u,%u) at NaN",
+             (unsigned)rgb[0], (unsigned)rgb[1], (unsigned)rgb[2]);
+    check("twilight: a NaN altitude takes the night branch",
+          rgb[0] == 0u && rgb[1] == 0u && rgb[2] == 0u, detail);
+}
+
+/* ---- the per-star fade factor (starfield_star_fade) ------------------------- */
+
+/* The four magnitudes the fade rows are printed at, ascending: the two packed
+ * range ends (0.0 and 6.5, the windows the PRD's Decision names) and the two
+ * intermediate magnitudes whose windows sit between them.  The nine altitudes
+ * each magnitude is printed at, ascending: -30 below the whole fade band, the
+ * four window-relevant knots and band rows (-18, -14, -12, -9), the bright
+ * star's lower edge (-6), two rows inside the bright window (-4, -0.8333) and
+ * 0 above the band.  The rows carry no expected factor of their own: the
+ * per-row factors are the fade oracle in tests/test_render_starfield_c.py to
+ * pin against its independently written Python window walk, within 1e-4. */
+#define FADE_ROW_VMAG_COUNT 4
+#define FADE_ROW_ALT_COUNT 9
+
+static void test_star_fade(void)
+{
+    static const float vmags[FADE_ROW_VMAG_COUNT] = { 0.0f, 2.5f, 4.5f, 6.5f };
+    static const float altitudes[FADE_ROW_ALT_COUNT] = {
+        -30.0f, -18.0f, -14.0f, -12.0f, -9.0f, -6.0f, -4.0f, -0.8333f, 0.0f,
+    };
+    float factors[FADE_ROW_ALT_COUNT][FADE_ROW_VMAG_COUNT];
+    int in_band;
+    int faint_first;
+    int monotone_in_vmag;
+    int below_band_undimmed;
+    int above_band_gone;
+    int nan_undimmed;
+    int clamp_matches;
+    char detail[192];
+    int altitude_index;
+    int vmag_index;
+    int index;
+
+    index = 0;
+    in_band = 1;
+    for (altitude_index = 0; altitude_index < FADE_ROW_ALT_COUNT; altitude_index++) {
+        for (vmag_index = 0; vmag_index < FADE_ROW_VMAG_COUNT; vmag_index++) {
+            float factor = starfield_star_fade(altitudes[altitude_index],
+                                               vmags[vmag_index]);
+            factors[altitude_index][vmag_index] = factor;
+            printf("fade index=%d alt=%.4f vmag=%.4f factor=%.6f\n",
+                   index, (double)altitudes[altitude_index],
+                   (double)vmags[vmag_index], (double)factor);
+            if (!float_band(factor, 0.0f, 1.0f)) {
+                in_band = 0;
+            }
+            index++;
+        }
+    }
+
+    snprintf(detail, sizeof(detail), "in_band=%d over %d rows", in_band, index);
+    check("fade: every factor is within [0, 1]", in_band == 1, detail);
+
+    /* The faint-first ordering at a fixed altitude: along the ascending
+     * vmag columns the factor never grows -- a fainter star is never drawn
+     * brighter than the star above it in magnitude. */
+    monotone_in_vmag = 1;
+    for (altitude_index = 0; altitude_index < FADE_ROW_ALT_COUNT; altitude_index++) {
+        for (vmag_index = 1; vmag_index < FADE_ROW_VMAG_COUNT; vmag_index++) {
+            if (factors[altitude_index][vmag_index]
+                > factors[altitude_index][vmag_index - 1]) {
+                monotone_in_vmag = 0;
+            }
+        }
+    }
+    snprintf(detail, sizeof(detail), "monotone_in_vmag=%d", monotone_in_vmag);
+    check("fade: the factor is non-increasing in vmag at every altitude",
+          monotone_in_vmag == 1, detail);
+
+    /* The faint-first row the ticket names: at -14 degrees -- inside the
+     * faintest star's window and below the brightest star's -- the vmag 6.5
+     * star is the more faded of the two and the vmag 0 star is undimmed. */
+    faint_first = factors[2][FADE_ROW_VMAG_COUNT - 1] < factors[2][0]
+                  && factors[2][0] == 1.0f;
+    snprintf(detail, sizeof(detail),
+             "at -14: vmag 6.5 factor=%.6f, vmag 0 factor=%.6f",
+             (double)factors[2][FADE_ROW_VMAG_COUNT - 1],
+             (double)factors[2][0]);
+    check("fade: at -14 degrees the faint star is faded and the bright one is not",
+          faint_first == 1, detail);
+
+    /* The two window-endpoint rows the PRD's Decision fixes: the vmag 6.5
+     * star is undimmed at its lower edge -18 and gone at its upper edge -12;
+     * the vmag 0 star is undimmed at -6 and gone at -0.8333.  Exact: the
+     * edges are factor 1 and 0 by construction, the clamps writing the
+     * bounds straight. */
+    check("fade: vmag 6.5 is 1 at -18 and 0 at -12",
+          factors[1][FADE_ROW_VMAG_COUNT - 1] == 1.0f
+              && factors[3][FADE_ROW_VMAG_COUNT - 1] == 0.0f,
+          "the faintest star's window edges");
+    check("fade: vmag 0 is 1 at -6 and 0 at -0.8333",
+          factors[5][0] == 1.0f && factors[7][0] == 0.0f,
+          "the brightest star's window edges");
+
+    /* The band clamps: below -18 degrees -- below every star's window --
+     * every magnitude is undimmed, and at or above -0.8333 degrees -- above
+     * every window -- every magnitude has vanished. */
+    below_band_undimmed = 1;
+    above_band_gone = 1;
+    for (vmag_index = 0; vmag_index < FADE_ROW_VMAG_COUNT; vmag_index++) {
+        if (factors[0][vmag_index] != 1.0f) {
+            below_band_undimmed = 0;
+        }
+        if (factors[7][vmag_index] != 0.0f || factors[8][vmag_index] != 0.0f) {
+            above_band_gone = 0;
+        }
+    }
+    snprintf(detail, sizeof(detail), "undimmed=%d gone=%d",
+             below_band_undimmed, above_band_gone);
+    check("fade: below -18 every vmag is undimmed and at or above -0.8333 every "
+          "vmag is gone",
+          below_band_undimmed == 1 && above_band_gone == 1, detail);
+
+    /* The magnitude clamp: a vmag outside the packed range takes the window
+     * of the end it is past, the same axis starfield_magnitude_scale clamps
+     * on, so the factor equals the endpoint's factor at every row altitude. */
+    clamp_matches = 1;
+    for (altitude_index = 0; altitude_index < FADE_ROW_ALT_COUNT; altitude_index++) {
+        if (starfield_star_fade(altitudes[altitude_index], 9.9f)
+            != factors[altitude_index][FADE_ROW_VMAG_COUNT - 1]
+            || starfield_star_fade(altitudes[altitude_index], -1.46f)
+               != factors[altitude_index][0]) {
+            clamp_matches = 0;
+        }
+    }
+    snprintf(detail, sizeof(detail), "clamp_matches=%d", clamp_matches);
+    check("fade: vmags outside the packed range take the endpoint's window",
+          clamp_matches == 1, detail);
+
+    /* The NaN rule: a NaN altitude -- comparisons false for it -- takes the
+     * undimmed side through the negated lower-edge test, so no NaN can reach
+     * a drawn channel (docs/specs/N64P-8-prd.yaml error_handling_rules). */
+    nan_undimmed = 1;
+    for (vmag_index = 0; vmag_index < FADE_ROW_VMAG_COUNT; vmag_index++) {
+        if (starfield_star_fade(NAN, vmags[vmag_index]) != 1.0f) {
+            nan_undimmed = 0;
+        }
+    }
+    snprintf(detail, sizeof(detail), "nan_undimmed=%d", nan_undimmed);
+    check("fade: a NaN altitude takes the undimmed side", nan_undimmed == 1, detail);
+}
+
+/* ---- the moon phase lit rows (starfield_moon_lit_rows) --------------------- */
+
+/* The disc radius the moon rows are built at: the ROM's moon marker size,
+ * BODY_MOON_MARKER_SIZE in rom/main.c, which the draw stage keeps as the
+ * disc's radius (docs/specs/N64P-8-prd.yaml EPIC-4). */
+#define MOON_ROW_RADIUS_PX 6
+
+/* The band the summed lit area is held to against the analytic pi*r^2*f, as
+ * a fraction of the analytic area: the pixel-centre sampling of a 6 px disc
+ * misses the curved limb by around one percent at every fraction, so 5
+ * percent is slack for the sampling, not for a terminator that is off --
+ * moving the terminator a whole row changes the area by a sixth or more,
+ * far outside the band. */
+#define MOON_AREA_TOL_FRACTION 0.05f
+
+/* The five illuminated fractions the area rows run at: the dark end, the
+ * quarter crescent and gibbous rows either side of the halves, and the full
+ * chord. */
+#define MOON_AREA_FRACTION_COUNT 5
+static const float MOON_AREA_FRACTIONS[MOON_AREA_FRACTION_COUNT] = {
+    0.0f, 0.25f, 0.5f, 0.75f, 1.0f,
+};
+
+/* The three out-of-band and near-dark fractions the clamp rows run at: below
+ * the dark end, above the full end, and a crescent thin enough that no pixel
+ * centre falls on the lit side of the terminator. */
+#define MOON_EDGE_FRACTION_COUNT 3
+static const float MOON_EDGE_FRACTIONS[MOON_EDGE_FRACTION_COUNT] = {
+    -0.2f, 1.2f, 0.02f,
+};
+
+/* The screen placement the on-screen row holds: the moon marker sits at the
+ * view's centre, the same (160, 120) the projection puts the look direction
+ * on. */
+#define MOON_MARKER_X 160
+#define MOON_MARKER_Y 120
+
+/* One committed phase instant: the tag the data rows carry, the UTC calendar
+ * parts it is built from, and the bright-limb side the Sun-Moon position
+ * angle puts the lit limb on -- a Sun west of the Moon lights the right limb,
+ * a Sun east of it the left, which at a waxing quarter is the right and at a
+ * waning quarter the left.  The parts are held as data and fed to
+ * sky_time_build through variables, the way the tonight rows do, so the
+ * harness keeps its one parameterised sky_time_build call site. */
+struct moon_phase_instant {
+    const char *inst;
+    int year;
+    int month;
+    int day;
+    int hour;
+    int minute;
+    int expected_side;
+};
+
+/* The three instants the phase rows run at, in the order the rows print:
+ * the fixed instant rom/main.c builds every frame at -- a waning gibbous,
+ * lit on the left -- and the two committed principal-phase instants of
+ * tests/test_oracle_sun_moon.py, the 2026 waxing quarter (11-17 11:47 UTC,
+ * lit on the right) and the 2026 waning quarter (12-01 06:08 UTC, lit on the
+ * left).  The two quarters stand a half phase apart, so the right/left pair
+ * witnesses the side derivation against the position angle, not against
+ * itself. */
+#define MOON_PHASE_INSTANT_COUNT 3
+static const struct moon_phase_instant MOON_PHASE_INSTANTS[MOON_PHASE_INSTANT_COUNT] = {
+    { "fixed", 2026, 11, 29, 3, 0, 0 },
+    { "waxquarter", 2026, 11, 17, 11, 47, 1 },
+    { "wanquarter", 2026, 12, 1, 6, 8, 0 },
+};
+
+/* The summed lit area of a row set: the widths of its spans added up, the
+ * number the analytic pi*r^2*f comparison reads. */
+static int moon_lit_area(const struct moon_lit_rows *rows)
+{
+    int area = 0;
+    int i;
+    for (i = 0; i < rows->count; i++) {
+        area += rows->rows[i].x1 - rows->rows[i].x0 + 1;
+    }
+    return area;
+}
+
+/* Builds the sky_time of one committed phase instant over Beacon. */
+static void moon_phase_time_build(const struct moon_phase_instant *instant,
+                                  struct sky_time *time)
+{
+    const struct sky_observer *observer = &SKY_OBSERVER_BEACON;
+    sky_time_build(instant->year, instant->month, instant->day,
+                   instant->hour, instant->minute, 0, observer, time);
+}
+
+/* The bright-limb side from the Sun-Moon position angle, derived the way
+ * rom/main.c's recompute chain derives the side it stores: the east component
+ * of the unit Sun direction in the Moon's local north/east frame -- the Sun's
+ * and the Moon's equatorial places of date through sky_unit_vector, the
+ * Moon's components crossed with the Sun's, over the Moon's cosine of
+ * declination that turns the Moon's (x, y) into the frame's unit east --
+ * split at zero.  A Sun west of the Moon (east component negative) puts the
+ * bright limb on the west limb, the right one, 1; a Sun east of it the left,
+ * 0.  The bright limb is the limb facing the Sun (the PRD's Decision), so a
+ * waxing quarter lights the right and a waning quarter the left. */
+static int moon_phase_side(const struct sky_time *time)
+{
+    const struct sky_radec sun = sky_sun_apparent_position(time);
+    const struct sky_radec moon = sky_moon_geocentric_position(time);
+    struct sky_vector sun_vector;
+    struct sky_vector moon_vector;
+    float position_angle_east;
+
+    sky_unit_vector(sun.ra_hours, sun.dec_degrees, &sun_vector);
+    sky_unit_vector(moon.ra_hours, moon.dec_degrees, &moon_vector);
+    position_angle_east =
+        (moon_vector.x * sun_vector.y - moon_vector.y * sun_vector.x)
+        / sky_cosf(sky_deg_to_rad(moon.dec_degrees));
+    return position_angle_east < 0.0f ? 1 : 0;
+}
+
+static void test_moon_phase(void)
+{
+    struct moon_lit_rows rows;
+    struct moon_lit_rows mirror_rows;
+    struct moon_lit_rows full_rows;
+    struct sky_time time;
+    const struct moon_phase_instant *instant;
+    float fraction;
+    float phase;
+    float side_fraction;
+    float want_area;
+    int area;
+    int full_area;
+    int side;
+    int area_ok;
+    int box_ok;
+    int mirror_ok;
+    int clamp_ok;
+    int nan_ok;
+    int side_ok;
+    int instant_area_ok;
+    int screen_ok;
+    int edge_counts[MOON_EDGE_FRACTION_COUNT];
+    int edge_areas[MOON_EDGE_FRACTION_COUNT];
+    int i;
+    int j;
+    char detail[192];
+
+    /* The five area rows: the disc lit at the right limb at the five
+     * fractions, the summed area held to the analytic pi*r^2*f -- exactly 0
+     * at the dark end, where no pixel centre falls on the lit side at all. */
+    area_ok = 1;
+    for (i = 0; i < MOON_AREA_FRACTION_COUNT; i++) {
+        fraction = MOON_AREA_FRACTIONS[i];
+        starfield_moon_lit_rows(fraction, 1, MOON_ROW_RADIUS_PX, &rows);
+        area = moon_lit_area(&rows);
+        printf("moonarea index=%d fraction=%.6f radius=%d area=%d\n",
+               i, (double)fraction, MOON_ROW_RADIUS_PX, area);
+        want_area = 3.1415927f * (float)(MOON_ROW_RADIUS_PX * MOON_ROW_RADIUS_PX)
+                    * fraction;
+        if (!(fabsf((float)area - want_area)
+              <= MOON_AREA_TOL_FRACTION * want_area)) {
+            area_ok = 0;
+        }
+    }
+    snprintf(detail, sizeof(detail), "area_ok=%d over %d fractions", area_ok,
+             MOON_AREA_FRACTION_COUNT);
+    check("moon phase: the lit area matches pi r^2 f at the five area "
+          "fractions", area_ok == 1, detail);
+
+    /* The span invariants and the mirror, over a 0.05-step sweep of the
+     * fraction: every span at least 1 px wide (the rdpq subpixel rule drops
+     * none) and inside the disc's box -- rows and columns both within
+     * [-radius, radius - 1], the disc's centre on the grid corner above it
+     * -- and the left-lit rows the exact pixel mirror of the right-lit ones:
+     * the disc's centre sits on a grid corner, so the pixel mirroring pixel i
+     * is pixel -i - 1, and a left-lit span [x0, x1] must come back as the
+     * right-lit span [-x1 - 1, -x0 - 1]. */
+    box_ok = 1;
+    mirror_ok = 1;
+    for (i = 0; i <= 20; i++) {
+        fraction = (float)i * 0.05f;
+        starfield_moon_lit_rows(fraction, 1, MOON_ROW_RADIUS_PX, &rows);
+        starfield_moon_lit_rows(fraction, 0, MOON_ROW_RADIUS_PX, &mirror_rows);
+        if (rows.count != mirror_rows.count) {
+            mirror_ok = 0;
+            continue;
+        }
+        for (j = 0; j < rows.count; j++) {
+            if (rows.rows[j].row < -MOON_ROW_RADIUS_PX
+                || rows.rows[j].row > MOON_ROW_RADIUS_PX - 1
+                || rows.rows[j].x0 > rows.rows[j].x1
+                || rows.rows[j].x1 - rows.rows[j].x0 + 1 < 1
+                || rows.rows[j].x0 < -MOON_ROW_RADIUS_PX
+                || rows.rows[j].x1 > MOON_ROW_RADIUS_PX - 1) {
+                box_ok = 0;
+            }
+            if (mirror_rows.rows[j].row != rows.rows[j].row
+                || mirror_rows.rows[j].x0 != -rows.rows[j].x1 - 1
+                || mirror_rows.rows[j].x1 != -rows.rows[j].x0 - 1) {
+                mirror_ok = 0;
+            }
+        }
+    }
+    snprintf(detail, sizeof(detail), "box_ok=%d mirror_ok=%d over the sweep",
+             box_ok, mirror_ok);
+    check("moon phase: every span is at least 1 px wide and inside the disc "
+          "box", box_ok == 1, detail);
+    check("moon phase: the two bright sides mirror each other",
+          mirror_ok == 1, detail);
+
+    /* The clamp rows: below 0 the fraction takes the dark end and emits no
+     * span at all, above 1 it takes the full chord exactly -- the same rows
+     * f = 1 builds -- and a fraction near 0 is still only the dark disc, its
+     * crescent too thin for any pixel centre to fall on the lit side. */
+    for (i = 0; i < MOON_EDGE_FRACTION_COUNT; i++) {
+        fraction = MOON_EDGE_FRACTIONS[i];
+        starfield_moon_lit_rows(fraction, 1, MOON_ROW_RADIUS_PX, &rows);
+        edge_counts[i] = rows.count;
+        edge_areas[i] = moon_lit_area(&rows);
+        printf("moonedge index=%d fraction=%.6f count=%d area=%d\n",
+               i, (double)fraction, edge_counts[i], edge_areas[i]);
+    }
+    starfield_moon_lit_rows(1.0f, 1, MOON_ROW_RADIUS_PX, &full_rows);
+    full_area = moon_lit_area(&full_rows);
+    clamp_ok = edge_counts[0] == 0 && edge_areas[0] == 0
+               && edge_counts[1] == full_rows.count
+               && edge_areas[1] == full_area
+               && edge_counts[2] == 0 && edge_areas[2] == 0;
+    snprintf(detail, sizeof(detail),
+             "dark count=%d area=%d, full count=%d area=%d, near-dark "
+             "count=%d area=%d", edge_counts[0], edge_areas[0],
+             full_rows.count, full_area, edge_counts[2], edge_areas[2]);
+    check("moon phase: a fraction outside [0, 1] clamps to the end it is "
+          "past", clamp_ok == 1, detail);
+
+    /* The NaN rule: a NaN fraction fails the negated clamp test and takes the
+     * dark end, so no NaN can reach a span the draw stage fills. */
+    starfield_moon_lit_rows(NAN, 1, MOON_ROW_RADIUS_PX, &rows);
+    nan_ok = rows.count == 0;
+    snprintf(detail, sizeof(detail), "nan count=%d", rows.count);
+    check("moon phase: a NaN fraction takes the dark end", nan_ok == 1, detail);
+
+    /* The three committed phase instants: the fraction and the phase angle
+     * the two sky.h phase entry points report, the side moon_phase_side
+     * derives from the Sun-Moon position angle the way rom/main.c's recompute
+     * chain derives the side it stores, the rows built at them, and the
+     * summed area held to the analytic pi*r^2*f within the same band.  The
+     * waxing quarter lights the right limb and the waning quarter and the
+     * fixed waning gibbous the left -- the sides the position angle names,
+     * opposite across the two quarters. */
+    side_ok = 1;
+    instant_area_ok = 1;
+    for (i = 0; i < MOON_PHASE_INSTANT_COUNT; i++) {
+        instant = &MOON_PHASE_INSTANTS[i];
+        moon_phase_time_build(instant, &time);
+        phase = sky_moon_phase_angle_degrees(&time);
+        side_fraction = sky_moon_illuminated_fraction(&time);
+        side = moon_phase_side(&time);
+        starfield_moon_lit_rows(side_fraction, side, MOON_ROW_RADIUS_PX, &rows);
+        area = moon_lit_area(&rows);
+        printf("moonphase inst=%s fraction=%.6f phase=%.6f side=%d area=%d "
+               "radius=%d\n", instant->inst, (double)side_fraction,
+               (double)phase, side, area, MOON_ROW_RADIUS_PX);
+        for (j = 0; j < rows.count; j++) {
+            printf("moonspan inst=%s row=%d x0=%d x1=%d\n", instant->inst,
+                   rows.rows[j].row, rows.rows[j].x0, rows.rows[j].x1);
+        }
+        want_area = 3.1415927f * (float)(MOON_ROW_RADIUS_PX * MOON_ROW_RADIUS_PX)
+                    * side_fraction;
+        if (!(fabsf((float)area - want_area)
+              <= MOON_AREA_TOL_FRACTION * want_area)) {
+            instant_area_ok = 0;
+        }
+        if (side != instant->expected_side) {
+            side_ok = 0;
+        }
+    }
+    snprintf(detail, sizeof(detail), "side_ok=%d", side_ok);
+    check("moon phase: the waxing quarter lights the right limb, the waning "
+          "quarter and the fixed instant the left", side_ok == 1, detail);
+    snprintf(detail, sizeof(detail), "instant_area_ok=%d at %d instants",
+             instant_area_ok, MOON_PHASE_INSTANT_COUNT);
+    check("moon phase: the lit area at the three committed instants matches "
+          "pi r^2 f", instant_area_ok == 1, detail);
+
+    /* The on-screen row: the marker placement puts the disc's centre at
+     * (160, 120), and the full chord is the widest the rows ever get, so if
+     * it fits the screen every phase fits -- the dark disc the caller draws
+     * around the spans stays on screen with them. */
+    starfield_moon_lit_rows(1.0f, 1, MOON_ROW_RADIUS_PX, &rows);
+    screen_ok = 1;
+    for (j = 0; j < rows.count; j++) {
+        int screen_row = MOON_MARKER_Y + rows.rows[j].row;
+        int screen_x0 = MOON_MARKER_X + rows.rows[j].x0;
+        int screen_x1 = MOON_MARKER_X + rows.rows[j].x1;
+        if (screen_row < 0 || screen_row > 239
+            || screen_x0 < 0 || screen_x1 > 319) {
+            screen_ok = 0;
+        }
+    }
+    snprintf(detail, sizeof(detail), "screen_ok=%d at (%d, %d)", screen_ok,
+             MOON_MARKER_X, MOON_MARKER_Y);
+    check("moon phase: the disc stays on the 320x240 screen at the marker "
+          "placement", screen_ok == 1, detail);
+}
+
 int main(void)
 {
     test_centre();
@@ -1839,6 +2846,11 @@ int main(void)
     test_body_placement();
     test_label_placement();
     test_tonight_list();
+    test_rotation();
+    test_sidereal_projection_parity();
+    test_twilight_ramp();
+    test_star_fade();
+    test_moon_phase();
 
     printf("render harness checks %d failures %d\n", checks, failures);
     printf("result %s\n", failures == 0 ? "PASS" : "FAIL");

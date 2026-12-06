@@ -1246,3 +1246,306 @@ def test_readme_status_records_real_time_and_the_recompute_departure(readme):
     assert "sky stamp" in status and "dirty flag" in status, (
         "the departure Decision does not name the recompute gate"
     )
+
+
+# The N64P-8 README additions: the R/L speed ladder and the L+R live-time reset, the
+# twilight rung colours and the faint-first fade rule, the moon phase drawing rule, the
+# TIME_SPEED knob, the per-rung measured frame-time table with its 156,250-tick budget
+# result, and the two smoke pixel-shift Decisions.  The names and numbers are re-read
+# from the sources they come from — src/sky/time.c's rung table, src/render/starfield.c's
+# rung colours, rom/main.c's disc colours and ladder branches, rom/Makefile's knob — and
+# the tick table's rows are pinned to the fresh measurement runs' own logged numbers, so
+# the record cannot drift from the build and the measurement it describes.
+N64P8_SUBSECTION = "### Speed ladder, twilight sky and the moon (N64P-8)"
+N64P8_FRAME_SUBSECTION = "### Frame time per speed rung (N64P-8)"
+N64P8_TWILIGHT_SMOKE_SUBSECTION = "### Smoke picture with the twilight background (N64P-8)"
+N64P8_MOON_SMOKE_SUBSECTION = "### Smoke picture with the phase-shaded moon (N64P-8)"
+N64P8_TICKS_TABLE_HEADER = (
+    "| speed rung | lines measured | total_ticks min .. max | total median | "
+    "added_ticks min .. max | added median | worst added vs 156,250 |"
+)
+N64P8_RUNGS = ("1x", "60x", "600x", "3600x")
+N64P8_ADDED_BUDGET = 156250
+SKY_TIME_SOURCE = ROOT / "src" / "sky" / "time.c"
+TWILIGHT_RGB_RE = re.compile(
+    r"starfield_twilight_(night|astronomical|nautical|civil|day)_rgb\[3\] ="
+    r"\s*\{\s*(\d+)u,\s*(\d+)u,\s*(\d+)u\s*\}"
+)
+# The four per-rung rows the README table must carry, pinned as the numbers the four
+# fresh `make smoke` runs at HEAD abd99f0 logged in their `stage: frame timing:` lines
+# (lines measured, total_ticks min / median_low / max, added_ticks min / median_low /
+# max): the committed-evidence idiom tests/test_screenshot_checker.py's
+# SMOKE_BLUEWHITE_PIXELS uses.  The rows are pinned here rather than re-read from
+# build/ares_stdout.log because that log is overwritten by later runs and gates --
+# `make test` itself ends on the simulated-pan log the test_simulated_pan gate runs --
+# so a live-log comparison would fail on a log that moved, not on a README that did.
+N64P8_MEASURED_ROWS = (
+    {"lines": 15, "total": (767455, 768120, 788443), "added": (81573, 97281, 100393)},
+    {"lines": 20, "total": (949613, 1136217, 1144676), "added": (58669, 130497, 140947)},
+    {"lines": 20, "total": (952079, 1144084, 1160314), "added": (63658, 128208, 135517)},
+    {"lines": 20, "total": (965521, 1154227, 1163485), "added": (64819, 129132, 151527)},
+)
+
+
+def _n64p8_tick_rows(readme: str) -> list[dict[str, object]]:
+    """Each per-rung frame-time row as its rung label, line count, total and added tick
+    min/median/max with the medians' milliseconds, and the budget verdict."""
+    rows: list[dict[str, object]] = []
+    for table in _star_tables(_anchored_subsection(readme, N64P8_FRAME_SUBSECTION),
+                              N64P8_TICKS_TABLE_HEADER):
+        for row in table:
+            assert len(row) == 7, f"a per-rung row is not 7 cells: {row}"
+            total_median = re.search(r"([\d,]+) \((\d+) ms\)", row[3])
+            added_median = re.search(r"([\d,]+) \((\d+) ms\)", row[5])
+            assert total_median, f"a total median is not 'ticks (n ms)': {row[3]}"
+            assert added_median, f"an added median is not 'ticks (n ms)': {row[5]}"
+            total_low, total_high = row[2].split("..")
+            added_low, added_high = row[4].split("..")
+            rows.append({
+                "rung": row[0],
+                "lines": _int(row[1]),
+                "total_min": _int(total_low),
+                "total_max": _int(total_high),
+                "total_median": _int(total_median.group(1)),
+                "total_median_ms": int(total_median.group(2)),
+                "added_min": _int(added_low),
+                "added_max": _int(added_high),
+                "added_median": _int(added_median.group(1)),
+                "added_median_ms": int(added_median.group(2)),
+                "verdict": row[6],
+            })
+    assert rows, "README carries no per-rung frame-time row"
+    return rows
+
+
+def test_readme_documents_the_speed_ladder_and_the_live_time_reset(readme):
+    """The bead's first claim: the R/L ladder with its four rungs, the L+R reset to the
+    live source, the controls inert in set-time and tonight mode, and the clamp at the
+    DE421 1900/2050 bounds — each named phrase backed by the branch or table the code
+    really has."""
+    section = " ".join(_anchored_subsection(readme, N64P8_SUBSECTION).split())
+    for phrase in ("skytime_speed_steps", "1x", "60x", "600x", "3600x", "L+R",
+                   "live_time_reset", "live wall-clock", "inert", "set-time", "tonight",
+                   "joypad_get_buttons_pressed", "skytime_advance_jd", "1900-01-01",
+                   "2050-01-01", "2415020.5", "2469807.5", "sticks", "selectable"):
+        assert phrase in section, f"the speed-ladder subsection does not name {phrase!r}"
+    assert "never runs backward" in section, (
+        "the subsection does not state that time never runs backward (Q01a)"
+    )
+    time_c = _source(SKY_TIME_SOURCE)
+    assert "skytime_speed_steps[4] = {1.0f, 60.0f, 600.0f, 3600.0f}" in time_c, (
+        "src/sky/time.c carries no four-rung speed table the way README quotes it"
+    )
+    main_c = _source(ROM_MAIN_PATH)
+    assert "pressed.l || pressed.r" in main_c, "rom/main.c has no R/L pressed branch"
+    assert "live_time_reset()" in main_c, "rom/main.c never calls live_time_reset()"
+    assert "skytime_speed_index_step(g_time_speed_index, 1)" in main_c
+    assert "skytime_speed_index_step(g_time_speed_index, -1)" in main_c
+    assert "g_ui_mode == UI_MODE_SKY" in main_c, (
+        "rom/main.c gates no UI_MODE_SKY guard over the ladder"
+    )
+
+
+def test_readme_names_the_twilight_rung_colours_and_the_faint_first_fade(readme):
+    """The EPIC-3 claim: the five rung colours README lists are the constants
+    src/render/starfield.c draws with, at the four limits sky_twilight_class decides at,
+    and the fade rule states the faint-first windows the PRD's Decision names."""
+    section = " ".join(_anchored_subsection(readme, N64P8_SUBSECTION).split())
+    rungs = {
+        name: (int(red), int(green), int(blue))
+        for name, red, green, blue in TWILIGHT_RGB_RE.findall(_source(STARFIELD_SOURCE_PATH))
+    }
+    assert len(rungs) == 5, f"src/render/starfield.c declares {len(rungs)} rung colours"
+    for name, (red, green, blue) in rungs.items():
+        assert f"{name} ({red}, {green}, {blue})" in section, (
+            f"the subsection does not state the {name} rung colour ({red}, {green}, {blue})"
+        )
+    for phrase in ("-0.8333", "-6", "-12", "-18", "piecewise-linear", "clamped",
+                   "pure black", "starfield_star_fade", "starfield_twilight_rgb",
+                   "rdpq_clear", "faint-first"):
+        assert phrase in section, f"the twilight subsection does not name {phrase!r}"
+    assert "fully gone by -12 degrees" in section, (
+        "the subsection does not state the vmag 6.5 star is fully faded by -12 degrees"
+    )
+    assert "not touched before -6 degrees" in section, (
+        "the subsection does not state the vmag 0 star is not faded before -6 degrees"
+    )
+    assert "constellation lines do not fade" in section, (
+        "the subsection does not state the lines stay unfaded"
+    )
+
+
+def test_readme_names_the_moon_phase_drawing_rule(readme):
+    """The EPIC-4 claim: the dark disc plus lit strips, the phase state's two inputs,
+    the Sun-facing bright limb from the position angle, and the 1 px strip floor — with
+    the disc colour and marker size the README quotes read out of rom/main.c."""
+    section = " ".join(_anchored_subsection(readme, N64P8_SUBSECTION).split())
+    for phrase in ("starfield_moon_lit_rows", "illuminated fraction", "bright limb",
+                   "position angle", "48, 48, 48", "6 px", "1 px", "pi r^2 f",
+                   "draw_bodies", "half-ellipse"):
+        assert phrase in section, f"the moon subsection does not name {phrase!r}"
+    main_c = _source(ROM_MAIN_PATH)
+    assert "#define BODY_MOON_DISC_COLOR_R 48" in main_c
+    assert "#define BODY_MOON_DISC_COLOR_G 48" in main_c
+    assert "#define BODY_MOON_DISC_COLOR_B 48" in main_c
+    assert "#define BODY_MOON_MARKER_SIZE 6.0f" in main_c
+    assert "starfield_moon_lit_rows(" in main_c
+
+
+def test_readme_names_the_time_speed_knob_the_makefile_has(readme):
+    """The knob README documents is rom/Makefile's real one: the 0 default, the CFLAGS
+    define, the rebuild stamp and the gate that pins them."""
+    section = " ".join(_anchored_subsection(readme, N64P8_SUBSECTION).split())
+    makefile = _source(ROM_MAKEFILE_PATH)
+    assert "TIME_SPEED ?= 0" in makefile, "rom/Makefile carries no 0 TIME_SPEED default"
+    assert "-DSKY_TIME_SPEED_DEFAULT=$(TIME_SPEED)" in makefile, (
+        "rom/Makefile does not feed the knob into CFLAGS"
+    )
+    assert "time_speed.flags" in makefile, "rom/Makefile has no time-speed rebuild stamp"
+    for phrase in ("TIME_SPEED", "make smoke TIME_SPEED=3", "SKY_TIME_SPEED_DEFAULT",
+                   "time_speed.flags", "tests/test_time_speed_knob.py"):
+        assert phrase in section, f"the subsection states no {phrase!r} for the knob"
+    assert (ROOT / "tests" / "test_time_speed_knob.py").is_file()
+
+
+def test_readme_reports_the_per_rung_frame_times(readme):
+    """The bead's table: one row per rung 1x/60x/600x/3600x in ladder order, each with
+    its measured line count, total_ticks and added_ticks min .. max and medians, the
+    medians' milliseconds re-derived through TICKS_TO_MS, and every rung's worst added
+    line inside the 156,250-tick budget the row is judged against."""
+    section = _anchored_subsection(readme, N64P8_FRAME_SUBSECTION)
+    rows = _n64p8_tick_rows(readme)
+    assert len(rows) == 4, f"README reports {len(rows)} rungs, expected four"
+    for row, rung in zip(rows, N64P8_RUNGS, strict=True):
+        assert rung in str(row["rung"]), f"a row is not the {rung} rung: {row['rung']}"
+        assert row["lines"] > 0, f"a rung measured no timing lines: {row}"
+        assert row["total_min"] <= row["total_median"] <= row["total_max"], (
+            f"the total ticks do not order: {row}"
+        )
+        assert row["added_min"] <= row["added_median"] <= row["added_max"], (
+            f"the added ticks do not order: {row}"
+        )
+        assert row["total_median_ms"] == int(row["total_median"]) // TICKS_PER_MS, (
+            f"{row['rung']}: {row['total_median_ms']} ms is not {row['total_median']} "
+            f"ticks through TICKS_TO_MS"
+        )
+        assert row["added_median_ms"] == int(row["added_median"]) // TICKS_PER_MS, (
+            f"{row['rung']}: {row['added_median_ms']} ms is not {row['added_median']} "
+            f"ticks through TICKS_TO_MS"
+        )
+        assert row["verdict"] == "under", f"a rung's worst added line is over: {row}"
+        assert int(row["added_max"]) <= N64P8_ADDED_BUDGET, (
+            f"the {rung} rung's worst added line passes the 156250-tick budget: {row}"
+        )
+    for phrase in ("make smoke", "TIME_SPEED=1", "TIME_SPEED=2", "TIME_SPEED=3",
+                   "stage: frame timing:", "added_ticks", "TICKS_TO_MS"):
+        assert phrase in section, f"the frame-time section does not name {phrase!r}"
+
+
+def test_readme_states_the_156250_tick_budget_result(readme):
+    """The budget result, stated and not implied: the section names the 156,250-tick
+    bound, every rung's worst added_ticks line and its headroom under that bound in
+    words, and the pre-existing totals overruns it reports rather than hides — the 1x
+    run's worst line past 781,250 with its overrun size, and the running rungs marked
+    over."""
+    section = _anchored_subsection(readme, N64P8_FRAME_SUBSECTION)
+    flat = section.replace(",", "")
+    assert "156,250" in section, "the section states no 156,250-tick budget"
+    assert str(N64P8_ADDED_BUDGET) in flat
+    rows = _n64p8_tick_rows(readme)
+    for row in rows:
+        worst = str(int(row["added_max"]))
+        assert worst in flat, f"the section never states the {worst}-tick worst added line"
+        headroom = str(N64P8_ADDED_BUDGET - int(row["added_max"]))
+        assert headroom in flat, (
+            f"the section never states the {headroom}-tick headroom the "
+            f"{worst}-tick worst line implies"
+        )
+    over = [row for row in rows if int(row["total_max"]) > BUDGET_60FPS]
+    assert over, "no rung's worst total line is over the 781250 budget, so the claim is stale"
+    for row in over:
+        overrun = str(int(row["total_max"]) - BUDGET_60FPS)
+        assert overrun in flat, (
+            f"the section never states the {row['rung']} run's {overrun}-tick overrun "
+            f"of the 781250-tick budget"
+        )
+    assert "**over**" in section, "the section hides the running rungs' overrun"
+
+
+def test_readme_per_rung_numbers_are_the_measured_stage_timing_rows(readme):
+    """The bead's required check: the per-rung table's numbers are the four fresh
+    `make smoke` runs' own `stage: frame timing:` rows — every rung's line count, the
+    total_ticks and added_ticks min / median_low / max the runs logged, and the
+    medians' milliseconds through TICKS_TO_MS — pinned in N64P8_MEASURED_ROWS, so a
+    README edited away from the measured run fails here instead of drifting."""
+    rows = _n64p8_tick_rows(readme)
+    assert len(rows) == len(N64P8_MEASURED_ROWS), (
+        f"README reports {len(rows)} rung rows, the measurement pass logged "
+        f"{len(N64P8_MEASURED_ROWS)}"
+    )
+    for row, measured, rung in zip(rows, N64P8_MEASURED_ROWS, N64P8_RUNGS, strict=True):
+        assert rung in str(row["rung"]), f"a row is not the {rung} rung: {row['rung']}"
+        assert int(row["lines"]) == measured["lines"], (
+            f"the {rung} row measures {row['lines']} lines, the run logged "
+            f"{measured['lines']}"
+        )
+        stated_total = (int(row["total_min"]), int(row["total_median"]), int(row["total_max"]))
+        assert stated_total == measured["total"], (
+            f"the {rung} row's total {stated_total} is not the run's {measured['total']}"
+        )
+        stated_added = (int(row["added_min"]), int(row["added_median"]), int(row["added_max"]))
+        assert stated_added == measured["added"], (
+            f"the {rung} row's added {stated_added} is not the run's {measured['added']}"
+        )
+        assert int(row["total_median_ms"]) == measured["total"][1] // TICKS_PER_MS, (
+            f"the {rung} row's total median ms is not its ticks through TICKS_TO_MS"
+        )
+        assert int(row["added_median_ms"]) == measured["added"][1] // TICKS_PER_MS, (
+            f"the {rung} row's added median ms is not its ticks through TICKS_TO_MS"
+        )
+        for low, median, high in (measured["total"], measured["added"]):
+            assert low <= median <= high, f"the pinned {rung} row does not order: {row}"
+
+
+def test_readme_records_the_n64p8_smoke_pixel_shift_decisions(readme):
+    """The smoke Decision the bead asks the README to carry: the twilight clear and the
+    phase-shaded moon each have their measured two-build picture table and a Decision
+    line — the zero shift at the fixed deep-night instant, the moon's cull and the
+    readout-band-only difference, and no recalibrated threshold — and the frame-time
+    section points at both instead of leaving them to be found."""
+    twilight_raw = _anchored_subsection(readme, N64P8_TWILIGHT_SMOKE_SUBSECTION)
+    moon_raw = _anchored_subsection(readme, N64P8_MOON_SMOKE_SUBSECTION)
+    twilight = " ".join(twilight_raw.split())
+    moon = " ".join(moon_raw.split())
+    n64p8_picture_header = (
+        "| build | lit pixels outside the text box | lit inside the box | blue-white | "
+        "orange-red | non-black fraction | max luma |"
+    )
+    for name, raw, section in ((N64P8_TWILIGHT_SMOKE_SUBSECTION, twilight_raw, twilight),
+                               (N64P8_MOON_SMOKE_SUBSECTION, moon_raw, moon)):
+        assert "Decision:" in section, f"{name} records no Decision line"
+        assert "recalibrated" in section, (
+            f"{name} does not say no threshold was recalibrated"
+        )
+        tables = _star_tables(raw, n64p8_picture_header)
+        assert len(tables) == 1, f"{name} carries {len(tables)} picture tables, expected one"
+        assert len(tables[0]) == 2, (
+            f"{name} carries {len(tables[0])} picture rows, expected the two-build pair"
+        )
+    assert "measured shift is zero" in twilight, (
+        "the twilight Decision does not state the zero shift"
+    )
+    assert "0 differing pixels" in twilight, (
+        "the twilight Decision does not state the pixel-identical pictures"
+    )
+    assert "measured shift is zero" in moon, (
+        "the moon Decision does not state the zero checker-count shift"
+    )
+    assert "culled" in moon, "the moon Decision names no cause for the shift"
+    frame = _anchored_subsection(readme, N64P8_FRAME_SUBSECTION)
+    assert N64P8_TWILIGHT_SMOKE_SUBSECTION in frame, (
+        "the frame-time section does not point at the twilight Decision"
+    )
+    assert N64P8_MOON_SMOKE_SUBSECTION in frame, (
+        "the frame-time section does not point at the moon Decision"
+    )

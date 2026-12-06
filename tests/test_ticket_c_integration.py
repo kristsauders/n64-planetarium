@@ -65,8 +65,17 @@ from skymodel import timeutils  # noqa: E402
 
 HOST_CFLAGS = ("-std=c99", "-Wall", "-Wextra", "-Werror", "-O2")
 
-#: The checks ``make test-c`` runs: 20 instants at 3 sites, every committed field.
-CHECK_TOTAL = 16400
+#: The checks ``make test-c`` runs: 20 instants at 3 sites, every committed
+#: field, plus the N64P-8 identity rows (the speed ladder, its repeated
+#: 3600x near-2050 clamp run and the JD-to-local readout) that carry no
+#: published band.
+CHECK_TOTAL = 16787
+
+#: The checks the harness runs outside the worst-error table: the categorical
+#: string comparisons (the twilight class at all 3 sites and the Moon's phase
+#: name at Beacon) and the N64P-8 identity rows, whose expectations are
+#: arithmetic or reference-derived rather than committed vectors.
+UNBANDED_CHECKS = 467
 
 #: The sites the harness compares at: Beacon and both cross-check sites.
 SITES = ("beacon", "arctic", "antarctic")
@@ -378,12 +387,12 @@ def test_host_gate_measures_every_committed_field_with_zero_failures(
         assert 0.0 <= error < band, (field, error, band)
         assert float(row["band_used"]) < 0.9, (field, row["band_used"])
     measured = sum(int(row["checks"]) for row in rows.values())
-    # Tolerance: the worst-error table accounts for every numeric field's checks, and may
-    # fall short of the run's total only by the categorical comparisons (the twilight class
-    # and the Moon's phase name), which are compared as exact strings and so have no
-    # numeric worst error to report: 80 of 16 400 checks, under 1% of the run.
+    # Tolerance: the worst-error table accounts for every numeric field's checks, and the
+    # run's total falls short of it only by the comparisons that carry no published band:
+    # the categorical string comparisons and the N64P-8 identity rows, UNBANDED_CHECKS of
+    # them in all.
     assert measured <= checks, (measured, checks)
-    assert 0 <= checks - measured < CHECK_TOTAL // 100, (measured, checks)
+    assert 0 <= checks - measured <= UNBANDED_CHECKS, (measured, checks)
 
 
 def test_accuracy_doc_c_table_is_the_table_the_run_printed(host_gate_run: str) -> None:

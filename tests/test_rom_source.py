@@ -702,7 +702,10 @@ def test_draw_bodies_marks_each_visible_body_once_in_its_own_colour() -> None:
     set once per body from that body's own row before its primitive is queued -- exactly
     the rule the star stage follows per star -- the bodies the cache reports not visible
     skipped before any primitive, and nothing clamped onto the screen: a marker pushed
-    back on-screen would mark a place the body is not in."""
+    back on-screen would mark a place the body is not in.  docs/specs/N64P-8-prd.yaml
+    EPIC-4 adds the one exception this gate holds: the Moon is dispatched by its catalog
+    name to draw_moon_disc before the rectangle path, and the other six bodies keep the
+    rectangle unchanged."""
     body = _function_body("draw_bodies")
 
     assert re.search(r"for\s*\(\s*int i = 0;\s*i < BODY_COUNT;\s*i\+\+\s*\)", body), (
@@ -731,6 +734,23 @@ def test_draw_bodies_marks_each_visible_body_once_in_its_own_colour() -> None:
     assert len(re.findall(r"rdpq_fill_rectangle\s*\(", body)) == 1, (
         "draw_bodies queues other than one rectangle per body"
     )
+
+    moon = re.search(
+        r"if\s*\(\s*strcmp\(\s*g_bodies\[i\]\.catalog_name,\s*\"moon\"\s*\)\s*==\s*0\s*\)\s*\{"
+        r"\s*draw_moon_disc\(\s*screen,\s*&g_bodies\[i\]\s*\)\s*;\s*continue;\s*\}",
+        body,
+    )
+    assert moon is not None, (
+        "draw_bodies does not dispatch the Moon by its catalog name to draw_moon_disc "
+        "with a continue, so the Moon is drawn as a plain rectangle or another body is "
+        "drawn as the disc"
+    )
+    assert skip < moon.start() < colour, (
+        "the Moon dispatch is not between the visibility skip and the rectangle path's "
+        "fill colour, so a culled Moon queues disc primitives or the disc changes which "
+        "colour the rectangle path fills with"
+    )
+
     assert re.search(
         r"rdpq_set_fill_color\s*\(\s*RGBA32\(\s*g_bodies\[i\]\.color_rgba\[0\],\s*"
         r"g_bodies\[i\]\.color_rgba\[1\],\s*g_bodies\[i\]\.color_rgba\[2\],\s*"
@@ -754,6 +774,93 @@ def test_draw_bodies_marks_each_visible_body_once_in_its_own_colour() -> None:
             f"draw_bodies clamps the marker onto {screen}; a body is skipped when the "
             "cache reports it not visible, never moved back onto the screen"
         )
+
+
+def test_the_moon_marker_is_a_phase_shaded_disc_drawn_from_the_lit_rows_helper() -> None:
+    """docs/specs/N64P-8-prd.yaml EPIC-4 / US-4 over the draw stage's source: the Moon
+    is a dark disc plus lit strips -- the dark disc queued first so the strips
+    overdraw it, the strips built by starfield_moon_lit_rows from the recompute
+    chain's phase state (g_moon_illuminated_fraction, g_moon_bright_side) at the
+    marker's own table size as the disc's radius, the strips in the Moon's own
+    table fill colour -- and every rectangle of the disc, dark or lit, goes
+    through queue_moon_rectangle, which clips rows and spans onto the 320x240
+    surface and skips a clipped piece under one pixel rather than queueing the
+    subpixel rectangle rdpq would drop."""
+    disc = _function_body("draw_moon_disc")
+    queue = _function_body("queue_moon_rectangle")
+
+    assert re.search(
+        r"starfield_moon_lit_rows\(\s*g_moon_illuminated_fraction,\s*"
+        r"g_moon_bright_side,\s*\(int\)\s*body->marker_size_px,\s*rows\s*\)\s*;",
+        disc,
+    ), (
+        "draw_moon_disc does not build the lit rows from the recompute chain's phase "
+        "state at the marker's own size as the radius, so the disc's lit area or side "
+        "is not the phase the recompute recorded"
+    )
+    assert re.search(r"struct moon_lit_rows \*rows = &g_moon_rows;", disc), (
+        "draw_moon_disc does not draw into the file-scope g_moon_rows table, so the "
+        "frame loop allocates the disc's rows on the stack"
+    )
+    assert re.search(
+        r"^static struct moon_lit_rows g_moon_rows __attribute__\(\(aligned\(8\)\)\);",
+        _strip_c_comments(_MAIN_C),
+        re.M,
+    ), "rom/main.c keeps no file-scope aligned struct moon_lit_rows table for the disc"
+
+    dark = disc.index("BODY_MOON_DISC_COLOR_R")
+    lit = disc.index("body->color_rgba[0]")
+    strips = disc.index("rows->count")
+    assert dark < lit < strips, (
+        "draw_moon_disc does not queue the dark disc before the lit strips in the "
+        "Moon's own table fill colour, so the strips do not overdraw the dark side"
+    )
+    assert re.search(r"rdpq_set_fill_color", disc) is not None, (
+        "draw_moon_disc never sets a fill colour"
+    )
+    assert len(re.findall(r"rdpq_set_fill_color\s*\(", disc)) == 2, (
+        "draw_moon_disc does not set exactly the two fills the contract has -- the "
+        "dark disc's and the Moon's own table colour for the lit strips"
+    )
+
+    assert re.search(
+        r"last_column = \(int\)floorf\(\s*chord_half_width - 0\.5f\)\s*;", disc
+    ) and re.search(r"chord_half_width = sky_sqrtf\(\s*chord_square\)\s*;", disc), (
+        "draw_moon_disc does not sample the dark disc's chord at pixel centres the "
+        "way starfield_moon_lit_rows samples them, so the lit strips can hang past "
+        "the limb the dark side closes"
+    )
+    assert re.search(r"radius = rows->radius_px;", disc), (
+        "draw_moon_disc does not draw the dark disc at the clamped radius the lit "
+        "spans were cut for"
+    )
+
+    assert re.search(r"rdpq_fill_rectangle\s*\(", disc) is None, (
+        "draw_moon_disc queues a rectangle other than through queue_moon_rectangle, "
+        "so that rectangle is neither clipped onto the surface nor held off the "
+        "rdpq subpixel rule"
+    )
+    assert len(re.findall(r"queue_moon_rectangle\s*\(", disc)) == 2, (
+        "draw_moon_disc does not route both of its rectangle passes -- the dark "
+        "disc's rows and the lit strips -- through queue_moon_rectangle"
+    )
+
+    for bound in ("STARS_SCREEN_WIDTH", "STARS_SCREEN_HEIGHT"):
+        assert bound in queue, (
+            f"queue_moon_rectangle does not clip onto {bound}, so a Moon disc row or "
+            "span running off the surface is queued off it"
+        )
+    assert re.search(
+        r"if\s*\(\s*x1 - x0 < 1\.0f \|\| y1 - y0 < 1\.0f\s*\)\s*\{\s*return;\s*\}",
+        queue,
+    ), (
+        "queue_moon_rectangle does not skip a clipped piece under one pixel, so it "
+        "queues the subpixel rectangle rdpq_fill_rectangle drops"
+    )
+    assert queue.index("rdpq_fill_rectangle") > queue.index("x1 - x0 < 1.0f"), (
+        "queue_moon_rectangle queues before its subpixel skip, so the drop never "
+        "guards the primitive"
+    )
 
 
 def test_the_rom_build_does_not_define_ndebug() -> None:
@@ -831,12 +938,16 @@ def _draw_stars_body() -> str:
     """The body of draw_stars(), comments stripped: the geometry of one star dot.
 
     Stopped at the body-marker stage as well as at main(): draw_bodies() now sits
-    between the two, and the rules below are about the star stage alone."""
+    between the two -- with the Moon disc's queue_moon_rectangle() and
+    draw_moon_disc() ahead of it -- and the rules below are about the star stage
+    alone."""
     start = _MAIN_C.index("static void draw_stars(void)")
     stop = _MAIN_C.index("int main(void)")
-    bodies_at = _MAIN_C.find("static void draw_bodies(void)", start)
-    if bodies_at != -1 and bodies_at < stop:
-        stop = bodies_at
+    for marker in ("static void draw_bodies(void)", "static void queue_moon_rectangle(",
+                   "static void draw_moon_disc("):
+        at = _MAIN_C.find(marker, start)
+        if at != -1 and at < stop:
+            stop = at
     return _strip_c_comments(_MAIN_C[start:stop])
 
 
@@ -1065,7 +1176,7 @@ def test_each_frame_reestablishes_fill_mode_before_the_star_primitives() -> None
     for token in ("if (pressed.start)", "if (pressed.z)", "if (pressed.a)",
                   "if (g_ui_mode != UI_MODE_SET_TIME) {\n            sky_clock_poll();",
                   "if (g_sky_dirty)", "sky_recompute_chain();", "view_cache_refresh();",
-                  "rdpq_attach_clear", "rdpq_set_mode_standard", "draw_constellations()",
+                  "rdpq_attach(surface, NULL)", "rdpq_set_mode_standard", "draw_constellations()",
                   "rdpq_set_mode_fill", "draw_stars()", "draw_bodies()", "draw_labels()",
                   "rdpq_text_printf", "g_time_source_name", "rdpq_detach_show"):
         assert token in loop, f"the frame loop never reaches {token}"
@@ -1337,8 +1448,12 @@ def test_no_star_primitive_is_thinner_than_the_pixel_the_rdp_would_drop() -> Non
 #: name them.  `proj` is the projection sub-stage of `cpu` that docs/specs/
 #: N64P-9-prd.yaml's stage list names: the look direction and the view-cache decision,
 #: measured separately because the idle-view cache ticket is judged on whether that
-#: stage's ticks fall when the view stops moving.
-STAGE_TIMING_STAGES = ("cpu", "proj", "rdp", "text", "total")
+#: stage's ticks fall when the view stops moving.  `added` is the field
+#: docs/specs/N64P-8-prd.yaml EPIC-2 / US-2 appends after the N64P-9 fields: the sum
+#: of this ticket's four added-work windows, not a window of the frame itself, so it
+#: is accumulated from inside the stages that run them rather than assigned once in
+#: the frame loop.
+STAGE_TIMING_STAGES = ("cpu", "proj", "rdp", "text", "total", "added")
 
 #: The stage name the timing line carries, in the same "stage: ..." shape as the
 #: three startup lines above.
@@ -1556,6 +1671,24 @@ def test_the_stage_ticks_come_from_the_n64sys_tick_api() -> None:
             f"rom/main.c takes no TICKS_READ for the {tick} stage bound"
         )
     for stage in STAGE_TIMING_STAGES:
+        if stage == "added":
+            # The added stage is not a window of the frame loop: its four windows
+            # are summed into the accumulator from inside the stages that run
+            # them, and the loop resets the accumulator once per frame ahead of
+            # the first window.  Both halves must be tick-API distances.
+            assert re.search(r"g_ticks_added\s*=\s*0\s*;", loop), (
+                "the frame loop does not reset the added-work accumulator once "
+                "per frame, so the measurement frame would sum the previous "
+                "frame's windows into its own"
+            )
+            assert re.search(
+                r"g_ticks_added\s*\+=\s*TICKS_(SINCE|DISTANCE)\s*\(",
+                _strip_c_comments(_MAIN_C),
+            ), (
+                "rom/main.c does not sum the added-work windows into "
+                "g_ticks_added as TICKS_SINCE / TICKS_DISTANCE distances"
+            )
+            continue
         assert re.search(rf"g_ticks_{stage}\s*=\s*TICKS_(SINCE|DISTANCE)\s*\(", loop), (
             f"rom/main.c does not measure the {stage} stage as a tick distance"
         )
@@ -1596,7 +1729,7 @@ def test_the_timing_format_documents_every_stage_with_ticks_and_milliseconds() -
     sample = (
         "stage: frame timing: cpu_ticks=1234 cpu_ms=0 proj_ticks=432 proj_ms=0 "
         "rdp_ticks=4321 rdp_ms=0 text_ticks=567 text_ms=0 total_ticks=6122 total_ms=0 "
-        "delta_ms=16.674"
+        "delta_ms=16.674 added_ticks=8901 added_ms=0"
     )
     assert pattern.fullmatch(sample) is not None, (
         f"the documented timing line no longer matches the shape {pattern.pattern!r}"
@@ -1829,11 +1962,11 @@ def test_the_frame_loop_projects_through_the_cache_before_it_draws() -> None:
         "the projection stage is not the tick distance from the frame's start to its "
         "projection bound"
     )
-    assert loop.index("proj_tick = TICKS_READ();") < loop.index("rdpq_attach_clear"), (
+    assert loop.index("proj_tick = TICKS_READ();") < loop.index("rdpq_attach(surface, NULL)"), (
         "the projection stage is measured after the frame was attached to the surface, so "
         "it includes the drawing it is meant to be timed against"
     )
-    for order in ("rdpq_attach_clear", "rdpq_set_mode_standard", "draw_constellations()",
+    for order in ("rdpq_attach(surface, NULL)", "rdpq_set_mode_standard", "draw_constellations()",
                   "rdpq_set_mode_fill", "draw_stars();", "draw_bodies();",
                   "rdpq_text_printf", "rdpq_detach_show"):
         assert order in loop, f"the frame loop no longer reaches {order}"
@@ -3244,7 +3377,7 @@ def test_the_line_stage_sits_between_the_cache_and_the_star_fill_stage() -> None
     loop = _frame_loop()
     positions = [
         loop.index("view_cache_refresh"),
-        loop.index("rdpq_attach_clear"),
+        loop.index("rdpq_attach(surface, NULL)"),
         loop.index("draw_constellations()"),
         loop.index("rdpq_set_mode_fill"),
         loop.index("draw_stars()"),
@@ -3422,7 +3555,7 @@ def test_only_the_line_stage_is_gated_on_the_toggle() -> None:
     )
 
     gate_at = loop.index("if (g_lines_on)")
-    positions = [loop.index("rdpq_attach_clear"), loop.index("rdpq_set_mode_standard"),
+    positions = [loop.index("rdpq_attach(surface, NULL)"), loop.index("rdpq_set_mode_standard"),
                  gate_at, loop.index("rdpq_set_mode_fill"), loop.index("draw_stars();"),
                  loop.index("rdpq_text_printf"), loop.index("rdpq_detach_show")]
     assert positions == sorted(positions), (
@@ -3430,7 +3563,7 @@ def test_only_the_line_stage_is_gated_on_the_toggle() -> None:
         f"the stars need: {positions}"
     )
 
-    for token in ("view_cache_refresh();", "starfield_apply_view", "rdpq_attach_clear",
+    for token in ("view_cache_refresh();", "starfield_apply_view", "rdpq_attach(surface, NULL)",
                   "draw_stars();", "rdpq_text_printf", "rspq_wait", "TICKS_READ"):
         assert token in loop, f"the frame loop no longer reaches {token} when lines are off"
 
@@ -4078,31 +4211,37 @@ def test_the_disc_geometry_report_is_startup_work_that_names_what_it_counted() -
 
 # ---------------------------------------------------------------------------
 # draw_stars itself, now that the strip table is the geometry it draws from: the tint
-# comes from the draw table's rgb triple and is set once per star, and the shape a star
-# gets is the one its size looks up -- one rectangle at or under STARS_DISC_MIN_SIZE,
-# the clamped row stack of a disc entry above it.
+# comes from the draw table's rgb triple -- scaled by the star's EPIC-3 fade factor
+# -- and is set once per star, and the shape a star gets is the one its size looks up
+# -- one rectangle at or under STARS_DISC_MIN_SIZE, the clamped row stack of a disc
+# entry above it.
 # ---------------------------------------------------------------------------
 
 def test_draw_stars_tints_each_star_from_its_own_rgb_once_before_its_primitives() -> None:
     """The packed B-V tint reaches the screen through the fill colour of the star it was
-    computed for: one rdpq_set_fill_color call, fed the three channels of
-    g_star_draw[i].rgb, taken after the visibility skip and before any rectangle of that
-    star is queued, so a blue star's neighbour is still red.
+    computed for: one rdpq_set_fill_color call, fed the three faded channels scaled from
+    g_star_draw[i].rgb by the star's own fade factor, taken after the visibility skip
+    and before any rectangle of that star is queued, so a blue star's neighbour is still
+    red.
 
     The grey the dot used to be filled with is gone from the draw stage: it stays what
     draw_precompute tinted from, and a fill that rebuilt it per frame would draw the
-    untinted field the ticket exists to replace."""
+    untinted field the ticket exists to replace.  The fade of
+    docs/specs/N64P-8-prd.yaml EPIC-3 scales the cached triple's channels instead --
+    their Rec. 601 luma is that grey, so the grey and the tint dim together -- and the
+    fill reads the faded channels the star's own factor produced, never another star's
+    and never the unfaded table."""
     body = _draw_stars_body()
 
     colour = re.search(
         r"rdpq_set_fill_color\s*\(\s*RGBA32\s*\(\s*"
-        r"g_star_draw\[i\]\.rgb\[0\]\s*,\s*g_star_draw\[i\]\.rgb\[1\]\s*,\s*"
-        r"g_star_draw\[i\]\.rgb\[2\]\s*,\s*255\s*\)\s*\)\s*;",
+        r"faded\[0\]\s*,\s*faded\[1\]\s*,\s*faded\[2\]\s*,\s*255\s*\)\s*\)\s*;",
         body,
     )
     assert colour is not None, (
-        "rom/main.c does not fill a star with RGBA32 of the rgb triple draw_precompute "
-        "tinted for it, so the packed B-V index never reaches the screen"
+        "rom/main.c does not fill a star with RGBA32 of the faded channels scaled from "
+        "the rgb triple draw_precompute tinted for it, so the packed B-V index never "
+        "reaches the screen"
     )
     assert len(re.findall(r"rdpq_set_fill_color\s*\(", body)) == 1, (
         "rom/main.c sets the star fill colour more than once, so a star is drawn with the "
@@ -4124,6 +4263,99 @@ def test_draw_stars_tints_each_star_from_its_own_rgb_once_before_its_primitives(
         "draw_stars reads the grey field of the draw table, which the tint replaced as the "
         "fill colour"
     )
+
+
+def test_draw_stars_scales_the_star_channels_by_its_fade_factor_and_skips_the_vanished() -> None:
+    """docs/specs/N64P-8-prd.yaml EPIC-3 / US-3's draw rule, pinned at source level:
+    each visible star's fill is scaled by the star's own fade factor and a vanished
+    star is skipped whole.
+
+    The factor is starfield_star_fade of the latest *recomputed* sun altitude -- the
+    g_sun_altitude_degrees static sky_phase_state_refresh records -- and that star's
+    own vmag, the pair the render layer's fade contract names, computed once per star
+    per frame after the visibility skip so a culled star pays nothing for it.  A star
+    the factor reports as 0 is skipped before any channel work or primitive, so faded
+    stars cost no draw queue entries.  The drawn channels are the draw table's tinted
+    triple scaled by that factor: each channel rounded to the nearest whole channel
+    (the +0.5f before the int cast) and clamped into the [0, 255] byte range, so no
+    faded channel can be negative or above 255.  The triple's luma is the grey
+    draw_precompute tinted from, so this dims the star's grey and its tint together,
+    while the size keeps coming from the untouched magnitude ramp: the fade scales
+    colour only.  The constellation lines and the bodies keep their current brightness:
+    no fade reaches their stages."""
+    body = _draw_stars_body()
+
+    factor = re.search(
+        r"factor\s*=\s*starfield_star_fade\s*\(\s*g_sun_altitude_degrees\s*,\s*"
+        r"g_sky_stars\[i\]\.vmag\s*\)\s*;",
+        body,
+    )
+    assert factor is not None, (
+        "draw_stars does not compute the star's factor as starfield_star_fade of "
+        "g_sun_altitude_degrees and g_sky_stars[i].vmag, so the EPIC-3 fade does not "
+        "run on the recomputed sun altitude and the star's own magnitude"
+    )
+    assert factor.start() > body.index("continue;"), (
+        "the fade factor is computed before the visibility skip, so a culled star pays "
+        "for the fade it never draws"
+    )
+
+    skip = re.search(
+        r"if\s*\(\s*factor\s*<=\s*0\.0f\s*\)\s*\{\s*"
+        r"g_ticks_added\s*\+=\s*TICKS_SINCE\s*\(\s*fade_tick\s*\)\s*;\s*"
+        r"continue;\s*\}",
+        body,
+    )
+    assert skip is not None, (
+        "draw_stars does not skip a star whose factor is 0 -- closing the star's "
+        "added-work fade window on the way out -- so a vanished star still costs "
+        "draw queue entries or leaves its fade window open"
+    )
+    assert skip.start() > factor.end(), (
+        "the zero-factor skip does not follow the factor computation, so it cannot "
+        "skip on the factor the star just got"
+    )
+    assert skip.end() < body.index("rdpq_set_fill_color"), (
+        "the zero-factor skip does not precede the fill colour, so a vanished star "
+        "would still be filled"
+    )
+
+    scaled = re.search(
+        r"\(\s*float\s*\)\s*g_star_draw\[i\]\.rgb\[channel\]\s*\*\s*factor\s*\+\s*0\.5f",
+        body,
+    )
+    assert scaled is not None, (
+        "draw_stars does not scale the draw table's tinted channels by the factor with "
+        "round-to-nearest, so the star's grey and tint do not dim proportionally"
+    )
+    assert scaled.start() > skip.end(), (
+        "the channel scaling does not follow the zero-factor skip, so the vanished "
+        "star would still be scaled"
+    )
+    assert re.search(r"if\s*\(\s*scaled\s*>\s*255\s*\)\s*\{\s*scaled\s*=\s*255;\s*\}", body), (
+        "the faded channel is not clamped at 255, so a fade factor above 1 -- which "
+        "starfield_star_fade's band forbids but the draw stage must not rely on it "
+        "blindly -- could overflow the byte"
+    )
+    assert re.search(r"if\s*\(\s*scaled\s*<\s*0\s*\)\s*\{\s*scaled\s*=\s*0;\s*\}", body), (
+        "the faded channel is not clamped at 0, so a negative channel could underflow "
+        "the byte"
+    )
+    assert re.search(
+        r"faded\[channel\]\s*=\s*\(uint8_t\)\s*scaled\s*;",
+        body,
+    ), "the clamped, rounded channel is not written into the faded triple the fill reads"
+
+    assert re.search(r"size\s*=\s*g_star_draw\[i\]\.size\s*;", body), (
+        "the star's size no longer comes from the untouched magnitude ramp, i.e. the "
+        "fade scaled the size as well as the colour"
+    )
+
+    for stage in ("draw_constellations", "draw_bodies"):
+        assert "starfield_star_fade" not in _function_body(stage), (
+            f"{stage} reaches starfield_star_fade, so the EPIC-3 fade reached the "
+            "constellation lines or the body markers, which keep their brightness"
+        )
 
 
 def _rdpq_subpixel_drop_rule() -> tuple[int, int]:
@@ -4441,13 +4673,21 @@ def test_the_rtc_path_fills_g_time_through_the_library_jd_entry_points() -> None
 
 
 def test_the_frame_loop_prints_the_applied_instant_readout_the_prd_names() -> None:
-    """docs/specs/N64P-7-prd.yaml US-1: the applied local date, time, offset and
-    DST state are readable on screen in one short line, and the line names the
-    source -- the hardware source (joybus, dd or bb) when rtc_init() applied a
-    reading, "fixed" when the fallback did.  The line prints inside the reserved
-    readout rectangle below the frame-time readout, which stays the last text
-    written (docs/specs/N64P-6-prd.yaml US-6's decision), and the hardware names
-    come from time_source_name's mapping of rtc.h's three hardware sources."""
+    """docs/specs/N64P-7-prd.yaml US-1 and docs/specs/N64P-8-prd.yaml EPIC-1 /
+    US-1: the applied local date, time, offset and DST state are readable on
+    screen in one short line, the line names the source -- the hardware source
+    (joybus, dd or bb) when rtc_init() applied a reading, "fixed" when the
+    fallback did -- and the N64P-8 ticket extends that same line with the
+    speed tag the shoulder ladder is at: the rung's speed printed out of
+    skytime_speed_steps itself, never a duplicated literal list of the rungs,
+    and the date and time fields are the applied instant's civil reading, the
+    struct sky_local_time sky_local_time_from_jd fills from g_time.jd and the
+    session UTC offset, refreshed wherever the applied instant changes -- a
+    clamped instant keeping the reading of the bound it stuck at.  The line
+    prints inside the reserved readout band below the frame-time readout,
+    which stays the last text written (docs/specs/N64P-6-prd.yaml US-6's
+    decision), with no second text block, and the hardware names come from
+    time_source_name's mapping of rtc.h's three hardware sources."""
     loop = _frame_loop()
     readouts = [
         match for match in re.finditer(
@@ -4457,7 +4697,8 @@ def test_the_frame_loop_prints_the_applied_instant_readout_the_prd_names() -> No
     ]
     assert len(readouts) == 1, (
         f"the frame loop prints {len(readouts)} date-carrying readout lines: the PRD "
-        "asks for the applied instant in one short line"
+        "asks for the applied instant in one short line, and the N64P-8 speed tag "
+        "rides that line rather than a second text block"
     )
     match = readouts[0]
     x, y, fmt = int(match.group(1)), int(match.group(2)), match.group(3)
@@ -4466,23 +4707,69 @@ def test_the_frame_loop_prints_the_applied_instant_readout_the_prd_names() -> No
         "frame-time readout and inside the reserved rectangle src/render/starfield.h "
         "declares that the N64P-6 clearance gate holds every literal position to"
     )
+    bound = _define_number(STARFIELD_H.read_text(encoding="utf-8"),
+                           "STARFIELD_LABEL_RESERVED_MAX_Y", STARFIELD_H)
+    assert y < bound, (
+        f"the readout's baseline {y} is not inside the band below y {bound:g} the "
+        "reserved readout rectangle's STARFIELD_LABEL_RESERVED_MAX_Y pins, so the "
+        "N64P-8 speed tag would push the line out of the readout band"
+    )
     for token in ("%04d-%02d-%02d", "%02d:%02d", "%+.0f"):
         assert token in fmt, (
             f"the readout's format {fmt!r} does not carry {token}, so the applied "
             "instant is not fully on screen"
         )
+    assert "%.0f" in fmt, (
+        f"the readout's format {fmt!r} carries no float tag field, so the speed tag "
+        "is not printed from the ladder table's own float rungs"
+    )
     assert fmt.count("%s") == 2, (
         f"the readout's format {fmt!r} carries {fmt.count('%s')} name fields, not the "
-        "two US-1 names the source and the DST state are printed under"
+        "two US-1 names the source and the DST state are printed under: the speed "
+        "tag is a float field of skytime_speed_steps, never a third name"
     )
     arguments = loop[match.end():match.end() + 500]
-    for state in ("g_time_source_name", "g_applied_local.year", "g_applied_local.month",
-                  "g_applied_local.day", "g_applied_local.hour", "g_applied_local.minute",
-                  "g_applied_offset_hours", "g_applied_dst", '"DST"', '"STD"'):
+    for state in ("g_time_source_name",
+                  "g_readout_local.year", "g_readout_local.month",
+                  "g_readout_local.day", "g_readout_local.hour", "g_readout_local.minute",
+                  "g_applied_offset_hours", "g_applied_dst", '"DST"', '"STD"',
+                  "skytime_speed_steps[g_time_speed_index]"):
         assert state in arguments, (
             f"the readout's arguments do not carry {state}, so the line does not name "
             "what the PRD's US-1 asks to be readable on screen"
         )
+
+    refresh = _function_body("readout_local_refresh")
+    assert re.search(
+        r"sky_local_time_from_jd\s*\(\s*g_time\.jd\s*,[^;]*?"
+        r"g_session_offset_hours\s*,\s*&g_readout_local\s*\)",
+        refresh), (
+        "readout_local_refresh does not split the applied instant g_time carries "
+        "against the session UTC offset through sky_local_time_from_jd into "
+        "g_readout_local, so the readout's date and time are not the applied "
+        "instant's civil reading the PRD asks for"
+    )
+    for writer in ("time_source_boot", "sky_precompute", "sky_time_run_advance",
+                   "sky_clock_poll", "set_time_close"):
+        assert "readout_local_refresh();" in _function_body(writer), (
+            f"{writer} writes the applied instant but never refreshes the "
+            "readout's civil reading, so the line would keep naming a superseded "
+            "instant wherever that path runs"
+        )
+    advance = _function_body("sky_time_run_advance")
+    stuck = advance.index("if (advanced == g_time.jd)")
+    assert advance.index("readout_local_refresh();") > stuck, (
+        "the running clock's refresh does not sit behind the stuck-instant "
+        "return, so a clamped instant at a DE421 bound would keep being refreshed "
+        "as if it had moved"
+    )
+    loop_body = _strip_c_comments(_MAIN_C)
+    loop_at = loop_body.index("while (1) {")
+    assert "readout_local_refresh" not in loop_body[loop_at:], (
+        "the frame loop refreshes the readout's civil reading per frame, so an "
+        "idle frame would reach double arithmetic the file's single-precision "
+        "rule keeps out of idle frames"
+    )
 
     assert loop.index("draw_labels();") < match.start(), (
         "the time-source readout prints before the label stage, so a label can land "
@@ -4527,9 +4814,11 @@ def test_the_frame_loop_prints_the_applied_instant_readout_the_prd_names() -> No
 # can be held to here, because no emulator runs in the host gates: the chain is
 # the one caller of every stage and is defined ahead of the frame loop, the
 # poll's counter gate precedes every clock read inside it, and the flag's only
-# writers are the poll's minute-change apply and the gate's own clear -- so an
-# idle frame reaches neither sky_time_build nor a body position entry point,
-# and one minute change or one edit recomputes the whole chain exactly once.
+# writers are the poll's minute-change apply, the set-time screen's apply, the
+# L+R live-time reset, the running clock's EPIC-2 throttle and the gate's own
+# clear -- so an idle frame reaches neither sky_time_build nor a body position
+# entry point, and one minute change or one edit recomputes the whole chain
+# exactly once.
 # ---------------------------------------------------------------------------
 
 
@@ -4624,9 +4913,11 @@ def test_the_clock_poll_is_gated_by_the_sixty_frame_counter() -> None:
     Decision: the poll runs once per second and never per frame).  The frame loop
     calls the poll every frame -- paused while the set-time screen is open, so no
     reading applies over the edit -- and reads no clock of its own, the dirty flag
-    is set in exactly two places, the poll's whole-minute apply and the set-time
-    screen's apply, and cleared in one, the recompute gate, and the stamp moves
-    with the applied minute, so the same minute never goes dirty twice
+    is set in exactly four places, the poll's whole-minute apply, the set-time
+    screen's apply, the L+R live-time reset of docs/specs/N64P-8-prd.yaml
+    US-1 and the running clock's EPIC-2 throttle, and cleared in one, the
+    recompute gate, and the stamp moves with the applied minute, so the same
+    minute never goes dirty twice
     (docs/specs/N64P-7-prd.yaml US-6: view-only actions never set the flag)."""
     assert re.search(r"#define\s+SKY_CLOCK_POLL_FRAMES\s+60\b", _MAIN_C), (
         "rom/main.c does not name the clock-poll counter as 60 frames, so the gate "
@@ -4688,10 +4979,11 @@ def test_the_clock_poll_is_gated_by_the_sixty_frame_counter() -> None:
     )
 
     code = _strip_c_comments(_MAIN_C)
-    assert code.count("g_sky_dirty = 1;") == 2, (
+    assert code.count("g_sky_dirty = 1;") == 4, (
         f"rom/main.c sets g_sky_dirty in {code.count('g_sky_dirty = 1;')} places: "
-        "the counter-gated poll's minute change and the set-time screen's apply "
-        "are the two setters, and no view-only action sets it"
+        "the counter-gated poll's minute change, the set-time screen's apply, "
+        "the L+R live-time reset and the running clock's EPIC-2 throttle are "
+        "the four setters, and no view-only action sets it"
     )
     assert code.count("g_sky_dirty = 0;") == 1, (
         "the dirty flag is cleared somewhere other than the recompute gate"
@@ -4912,9 +5204,10 @@ def test_the_set_time_screen_leaves_the_sky_unchanged_while_it_is_open() -> None
     instant is built through the library's JD entry points exactly as the boot
     resolution and the poll build theirs, the stamp moves to the edited
     instant's minute, and the dirty flag -- set exactly once -- asks the frame
-    loop's gate for exactly one recompute, so the readout, which prints
-    g_applied_local, shows the new time.  Neither path reaches a clock write:
-    the edited instant lives in RAM only and is lost on reset."""
+    loop's gate for exactly one recompute, so the readout's civil reading,
+    refreshed from the edited instant, shows the new time.  Neither path
+    reaches a clock write: the edited instant lives in RAM only and is lost on
+    reset."""
     loop = _frame_loop()
 
     poll_guard = re.search(
@@ -4954,8 +5247,9 @@ def test_the_set_time_screen_leaves_the_sky_unchanged_while_it_is_open() -> None
 
     close_body = _function_body("set_time_close")
     assert re.search(r"g_applied_local\s*=\s*g_set_time_local\s*;", close_body), (
-        "set_time_close does not apply the edited reading to g_applied_local, so the "
-        "readout would not show the new time"
+        "set_time_close does not apply the edited reading to g_applied_local, so "
+        "the applied-state fields the stage log and the editor seed name would "
+        "not be the edit's"
     )
     assert re.search(r"g_session_offset_hours\s*=\s*g_set_time_offset_hours\s*;", close_body), (
         "set_time_close does not apply the edited offset to the session offset"
@@ -5687,4 +5981,948 @@ def test_the_utc_offset_default_define_is_read_by_the_session_offset() -> None:
         "is not the one default-offset source the set-time screen overrides in RAM "
         "only"
     )
+
+
+# ---------------------------------------------------------------------------
+# The shoulder-button time-speed ladder gate (docs/specs/N64P-8-prd.yaml
+# EPIC-1 / US-1): the pressed.l / pressed.r branches beside the existing
+# pressed-edge branches, gated on the pannable night so the set-time screen and
+# the tonight panel ignore the controls (interview Q01c), the both-bits
+# live-time reset that is never also a step (Q01b), the one-press-one-rung
+# step through the library's clamped skytime_speed_index_step with time never
+# running backward (Q01a), the reset's re-anchor to the boot source and its
+# resumed clock poll, and the PRD data_model's running-clock statics with the
+# DE421 JD bounds computed once at boot from skytime_jd_from_utc.
+# ---------------------------------------------------------------------------
+
+
+def _shoulder_branch() -> str:
+    """The whole ``if (pressed.l || pressed.r) { ... }`` branch of the frame
+    loop, comments stripped: what one L or R press -- or both together -- does
+    to the speed ladder."""
+    loop = _frame_loop()
+    match = re.search(r"if\s*\(\s*pressed\.l\s*\|\|\s*pressed\.r\s*\)\s*\{", loop)
+    assert match is not None, (
+        "the frame loop has no if (pressed.l || pressed.r) branch, so the "
+        "shoulder buttons act on nothing"
+    )
+    return _brace_block(loop, loop.index("{", match.start()))
+
+
+def test_the_shoulder_ladder_steps_one_rung_per_press_and_resets_on_both() -> None:
+    """docs/specs/N64P-8-prd.yaml EPIC-1 / US-1 and interview Q01a/Q01b/Q01c:
+    the R and L bits join the a/z/start bits on the transition edge
+    /opt/libdragon-src/include/joypad.h declares -- the frame loop's one
+    joypad_get_buttons_pressed snapshot, taken after joypad_poll -- so one
+    press is one rung and a button held through several frames steps once,
+    because the later frames report the button as held rather than as pressed.
+    R steps the ladder up (+1) and L steps it down (-1), both through the
+    library's own clamped skytime_speed_index_step, so the rung stays inside
+    [0, 3], no rung is negative and time never runs backward (Q01a): L only
+    ever lowers the speed magnitude.  Both bits in the same snapshot are the
+    reset and never also a step -- the both-bits branch runs live_time_reset
+    and the step branches hang off it as else-if/else, so the reset frame is
+    not a step frame too.  The whole branch is gated on UI_MODE_SKY, so the
+    set-time screen and the tonight panel ignore the controls (Q01c), and it
+    sits ahead of the dirty-flag gate, so the reset's dirty flag is consumed in
+    the same frame it is set."""
+    header = JOYPAD_HEADER.read_text(encoding="utf-8")
+    buttons = header[header.index("typedef union joypad_buttons_u"):]
+    buttons = buttons[:buttons.index("joypad_buttons_t;")]
+    for bit in ("l", "r"):
+        assert re.search(rf"unsigned\s+{bit}\s*:\s*1\s*;", buttons), (
+            f"{JOYPAD_HEADER} no longer declares the {bit} bit of "
+            "joypad_buttons_t, so the ladder branch has no pressed edge to "
+            "condition on"
+        )
+
+    loop = _frame_loop()
+    assert len(re.findall(r"joypad_get_buttons_pressed\s*\(", loop)) == 1, (
+        "the frame loop reads the transition buttons more than once per frame, "
+        "so the ladder no longer shares the one snapshot the one-flip-per-press "
+        "pattern is built on"
+    )
+    assert loop.index("if (pressed.l || pressed.r)") > loop.index(
+        "joypad_get_buttons_pressed"
+    ), (
+        "the ladder branch reads the pressed edge before the snapshot, so one "
+        "press would act on a frame that already reported the buttons as held"
+    )
+    assert loop.index("if (pressed.l || pressed.r)") < loop.index("if (g_sky_dirty)"), (
+        "the ladder branch does not sit ahead of the dirty-flag gate, so the "
+        "reset's dirty flag would not be consumed in the frame that set it"
+    )
+
+    branch = _shoulder_branch()
+    guard = re.search(r"if\s*\(\s*g_ui_mode\s*==\s*UI_MODE_SKY\s*\)", branch)
+    assert guard is not None, (
+        "the ladder branch is not gated on g_ui_mode == UI_MODE_SKY, so the "
+        "set-time screen and the tonight panel would not ignore the shoulder "
+        "controls (the PRD's Q01c)"
+    )
+
+    chain = re.search(
+        r"if\s*\(\s*pressed\.l\s*&&\s*pressed\.r\s*\)\s*\{(?P<both>.*?)\}"
+        r"\s*else\s+if\s*\(\s*pressed\.r\s*\)\s*\{(?P<up>.*?)\}"
+        r"\s*else\s*\{(?P<down>.*?)\}",
+        branch,
+        re.S,
+    )
+    assert chain is not None, (
+        "the ladder branch has no if (pressed.l && pressed.r) / else if "
+        "(pressed.r) / else chain, so the both-bits press is not the reset and "
+        "the single-bit presses are not one rung each"
+    )
+    assert chain.start() > guard.start(), (
+        "the both-bits/step chain does not sit inside the UI_MODE_SKY guard, "
+        "so the ladder would act outside the pannable night"
+    )
+    assert "live_time_reset" in chain.group("both"), (
+        "the both-bits press does not run the live-time reset, so L+R is not "
+        "the return to live time the PRD's Q01b names"
+    )
+    assert "skytime_speed_index_step" not in chain.group("both"), (
+        "the both-bits press also steps the ladder: pressing both is never "
+        "also a step"
+    )
+    assert re.search(
+        r"skytime_speed_index_step\s*\(\s*g_time_speed_index\s*,\s*1\s*\)",
+        chain.group("up"),
+    ), (
+        "R does not step the ladder up one rung through "
+        "skytime_speed_index_step(g_time_speed_index, 1)"
+    )
+    assert re.search(
+        r"skytime_speed_index_step\s*\(\s*g_time_speed_index\s*,\s*-1\s*\)",
+        chain.group("down"),
+    ), (
+        "L does not step the ladder down one rung through "
+        "skytime_speed_index_step(g_time_speed_index, -1)"
+    )
+    assert branch.count("live_time_reset();") == 1, (
+        "the ladder branch runs the live-time reset more than once per press"
+    )
+
+
+def test_the_live_time_reset_reanchors_to_the_boot_source_and_resumes_the_poll() -> None:
+    """docs/specs/N64P-8-prd.yaml US-1 / Q01b and the security constraint
+    ("the live re-anchor only re-reads the boot source"): the reset the
+    both-bits press runs returns the ladder to rung 0, the live-time rung, and
+    runs time_source_boot again -- the boot resolution re-read, the cartridge
+    RTC when a hardware source answers and the reading is inside the library
+    calendar's range, the fixed 2026-11-29T03:00:00Z fallback otherwise --
+    which is the re-anchor to the live source and not a write to any clock.
+    On the fixed path the sky stamp is pinned to the fixed instant's own
+    minute key, computed from the same skytime_jd_from_utc the builder runs
+    inside, so the stamp names the instant the session re-anchored on
+    whichever path ran (on the RTC path time_source_boot pins the stamp to
+    the reading's minute key itself).  The reset sets the dirty flag exactly
+    once, so the recompute gate rebuilds the night at the re-anchored instant
+    in the same frame, clears the scrubbed flag -- the poll's suspension has
+    nothing to suspend for -- and restarts the counter-gated clock poll, so
+    the poll resumes from a fresh window against the re-anchored stamp, and
+    restarts the running clock's EPIC-2 throttle counter with it, so a re-run
+    marks the sky dirty on a full 15-frame window instead of a remainder of
+    the run that just ended.  The reset is called from the ladder branch and
+    nowhere else."""
+    reset = _function_body("live_time_reset")
+    assert re.search(r"g_time_speed_index\s*=\s*0\s*;", reset), (
+        "the live-time reset does not return the ladder to rung 0, the "
+        "live-time rung"
+    )
+    assert re.search(r"\btime_source_boot\s*\(\s*\)\s*;", reset), (
+        "the live-time reset does not re-read the boot source through "
+        "time_source_boot, so L+R is not the re-anchor to the live source the "
+        "PRD's Q01b names"
+    )
+    boot_at = reset.index("time_source_boot();")
+    assert re.search(
+        r"if\s*\(\s*g_fixed_source\s*\)\s*\{[^{}]*?g_sky_stamp\s*=\s*"
+        r"sky_jd_minute_key\s*\(\s*skytime_jd_from_utc\s*\(",
+        reset,
+        re.S,
+    ), (
+        "the reset does not pin the sky stamp to the fixed instant's minute "
+        "key on the fixed path, so the stamp would not name the instant the "
+        "session re-anchored on"
+    )
+    assert reset.count("g_sky_dirty = 1;") == 1, (
+        f"the live-time reset sets g_sky_dirty {reset.count('g_sky_dirty = 1;')} "
+        "times: the recompute gate rebuilds the night at the re-anchored "
+        "instant exactly once"
+    )
+    dirty_at = reset.index("g_sky_dirty = 1;")
+    assert boot_at < dirty_at, (
+        "the reset asks for the recompute before it has re-read the boot "
+        "source, so the chain could rebuild the night at the instant the "
+        "reset is replacing"
+    )
+    assert re.search(r"g_scrubbed\s*=\s*0\s*;", reset), (
+        "the reset does not clear the scrubbed flag, so the poll's suspension "
+        "would keep suspending on a session that is back on the live source"
+    )
+    assert re.search(r"g_sky_poll_frames\s*=\s*0\s*;", reset), (
+        "the reset does not restart the clock poll's frame counter, so the "
+        "poll does not resume from a fresh window against the re-anchored "
+        "stamp"
+    )
+    assert re.search(r"g_run_recompute_frames\s*=\s*0\s*;", reset), (
+        "the reset does not restart the running clock's EPIC-2 throttle "
+        "counter, so a re-run could mark the sky dirty after a remainder of "
+        "one frame instead of a full 15-frame window"
+    )
+
+    code = _strip_c_comments(_MAIN_C)
+    assert code.count("live_time_reset();") == 1, (
+        f"rom/main.c runs live_time_reset() {code.count('live_time_reset();')} "
+        "times in the whole program: the both-bits ladder branch is the one "
+        "caller, and the reset is not a second path into the boot resolution"
+    )
+    loop = _frame_loop()
+    assert "live_time_reset();" in loop, (
+        "the one live_time_reset() call is not in the frame loop, so the "
+        "both-bits press runs no reset at all"
+    )
+
+
+def test_the_running_clock_statics_and_the_de421_bounds_are_file_scope() -> None:
+    """docs/specs/N64P-8-prd.yaml's data_model names the rom/main.c statics:
+    the speed index the ladder steps (g_time_speed_index, 0..3), a scrubbed
+    flag, the sidereal angle the star vectors were frozen at, the latest
+    recomputed sun altitude, and the moon's illuminated fraction plus
+    bright-limb side -- the state the speed ladder's running clock and the
+    4 Hz recompute carry, declared file-scope before main() like every other
+    frame-to-frame state of the frame loop, which allocates nothing.  The
+    speed index is the one the R/L branch steps, the running advance reads,
+    the poll suspends on and the readout prints its rung's speed from, so a
+    local of main() would reset the rung every frame; tests/test_time_speed_knob.py
+    owns SKY_TIME_SPEED_DEFAULT's value and the static initialising from it,
+    and this gate adds that the static is among the data_model's file-scope
+    statics.  And the PRD's US-1 implementation step holds the DE421
+    JD bounds to "skytime_jd_from_utc once at boot": the 1900-01-01 and
+    2050-01-01 midnights -- the years SKY_RTC_YEAR_MIN and SKY_RTC_YEAR_MAX
+    name for the library calendar's RANGE, re-read here so the gate is
+    self-contained on the 1900 and 2050 -- computed through the library's own
+    entry point into double statics ahead of the frame loop, the window
+    skytime_advance_jd clamps the per-frame advance into, with no pair of JD
+    literals restating them."""
+    code = _strip_c_comments(_MAIN_C)
+    main_at = code.index("int main(void)")
+    for declaration in (
+        r"^static\s+int\s+g_time_speed_index\s*=\s*SKY_TIME_SPEED_DEFAULT\s*;",
+        r"^static\s+int\s+g_scrubbed\s*(?:__attribute__\(\(unused\)\)\s*)?;",
+        r"^static\s+float\s+g_frozen_sidereal_angle\s*"
+        r"(?:__attribute__\(\(unused\)\)\s*)?;",
+        r"^static\s+float\s+g_sun_altitude_degrees\s*"
+        r"(?:__attribute__\(\(unused\)\)\s*)?;",
+        r"^static\s+float\s+g_moon_illuminated_fraction\s*"
+        r"(?:__attribute__\(\(unused\)\)\s*)?;",
+        r"^static\s+int\s+g_moon_bright_side\s*(?:__attribute__\(\(unused\)\)\s*)?;",
+        r"^static\s+double\s+g_de421_min_jd\s*;",
+        r"^static\s+double\s+g_de421_max_jd\s*;",
+    ):
+        found = re.search(declaration, code, re.M)
+        assert found is not None, (
+            f"rom/main.c declares no file-scope {declaration!r}, so the "
+            "running clock the PRD's data_model names has no state to carry"
+        )
+        assert found.start() < main_at, (
+            f"rom/main.c's {declaration!r} is a local of main(), not the "
+            "file-scope static the frame loop reads"
+        )
+
+    assert _define_number(_MAIN_C, "SKY_RTC_YEAR_MIN", ROM_MAIN) == 1900
+    assert _define_number(_MAIN_C, "SKY_RTC_YEAR_MAX", ROM_MAIN) == 2050
+    loop_at = code.index("while (1) {")
+    for bound, year_define in (
+        ("g_de421_min_jd", "SKY_RTC_YEAR_MIN"),
+        ("g_de421_max_jd", "SKY_RTC_YEAR_MAX"),
+    ):
+        pattern = (
+            rf"{bound}\s*=\s*skytime_jd_from_utc\s*\(\s*{year_define}\s*,"
+            r"\s*1\s*,\s*1\s*,\s*0\s*,\s*0\s*,\s*0\s*\)\s*;"
+        )
+        matches = [m.start() for m in re.finditer(pattern, code)]
+        assert len(matches) == 1, (
+            f"rom/main.c computes {bound} from skytime_jd_from_utc "
+            f"({year_define}, 1, 1, 0, 0, 0) {len(matches)} times: the DE421 "
+            "bounds come from the library's entry point once at boot, ahead "
+            "of the frame loop"
+        )
+        assert matches[0] < loop_at, (
+            f"{bound} is not computed ahead of the frame loop, so the bounds "
+            "are not the once-at-boot computation the PRD's US-1 names"
+        )
+
+
+# ---------------------------------------------------------------------------
+# The running-clock advance and the poll suspension (docs/specs/N64P-8-prd.yaml
+# EPIC-1 / US-1 and the PRD's Decision): while the speed ladder is above the
+# live-time rung the frame loop advances the applied instant through
+# skytime_advance_jd with the rung's speed, the frame's delta_time and the
+# boot-computed DE421 bounds, rebuilds struct sky_time through the library's
+# JD entry-point chain, and marks the sky dirty through the EPIC-2 15-frame
+# throttle rather than the minute stamp; the clock poll's RTC application is
+# skipped while the speed is above 1x or the scrubbed flag is set, so the poll
+# never fights a scrubbed instant; any manual step on the ladder marks the
+# scrubbed flag; and at 1x on the live source the N64P-7 counter-gated poll,
+# stamp and dirty behaviour is untouched.
+# ---------------------------------------------------------------------------
+
+
+def test_the_running_advance_uses_the_boot_bounds_and_the_library_jd_chain() -> None:
+    """docs/specs/N64P-8-prd.yaml EPIC-1 / US-1 and interview Q02: while the
+    ladder is above the live-time rung the applied instant advances every
+    frame by speed x delta_time through skytime_advance_jd -- the rung's own
+    speed out of skytime_speed_steps, the frame's delta_time and the DE421
+    bounds the boot computation filled, never a pair of JD literals -- so the
+    clock never leaves the DE421 window and a clamped bound sticks the instant
+    there instead of wrapping past it.  The advance is inert at the live rung,
+    the stuck instant rebuilds nothing and marks nothing dirty, and on a
+    changed jd the rest of struct sky_time is rebuilt through the same
+    skytime_julian_centuries / skytime_gmst_hours / skytime_lst_hours chain
+    the boot resolution, the poll and the set-time apply run.  The sky follows
+    through the EPIC-2 throttle -- a 15-frame counter that sets the existing
+    dirty flag, the N64P-7 recompute chain and not a second one -- while the
+    minute stamp stays the poll's alone: the advance never writes it.  The
+    frame loop feeds the advance the frame's own delta_time after it reads it,
+    paused while the set-time screen is open like the poll, so the drawn sky
+    is unchanged while the screen is open (the PRD's US-3)."""
+    code = _strip_c_comments(_MAIN_C)
+    main_at = code.index("int main(void)")
+    throttle = re.search(r"^static\s+int\s+g_run_recompute_frames\s*;", code, re.M)
+    assert throttle is not None, (
+        "rom/main.c keeps no file-scope EPIC-2 throttle counter, so the "
+        "running clock's dirty markings have no cadence to carry"
+    )
+    assert throttle.start() < main_at, (
+        "the EPIC-2 throttle counter is a local of main(), so it would reset "
+        "every frame and the 4 Hz cadence would never come round"
+    )
+    assert re.search(r"#define\s+SKY_RUN_RECOMPUTE_FRAMES\s+15\b", _MAIN_C), (
+        "rom/main.c does not name the EPIC-2 throttle as 15 frames, so the "
+        "4 Hz cadence the PRD's Decision sets for the running recompute has "
+        "no constant to read"
+    )
+
+    advance = _function_body("sky_time_run_advance")
+    assert re.search(r"if\s*\(\s*g_time_speed_index\s*<=\s*0\s*\)\s*\{\s*return;\s*\}",
+                     advance), (
+        "the running advance is not inert at the live-time rung, so the "
+        "N64P-7 fixed and live paths would advance too"
+    )
+    assert re.search(
+        r"skytime_advance_jd\s*\(\s*g_time\.jd\s*,\s*"
+        r"skytime_speed_steps\s*\[\s*g_time_speed_index\s*\]\s*,\s*"
+        r"delta_time\s*,\s*g_de421_min_jd\s*,\s*g_de421_max_jd\s*\)",
+        advance,
+    ), (
+        "the advance does not call skytime_advance_jd with the applied jd, "
+        "the rung's own speed, the frame's delta_time and the boot-computed "
+        "DE421 bounds, so the instant would not advance by speed x "
+        "delta_time clamped into the window"
+    )
+    stuck = re.search(r"if\s*\(\s*advanced\s*==\s*g_time\.jd\s*\)\s*\{\s*return;\s*\}",
+                      advance)
+    assert stuck is not None, (
+        "the advance has no stuck-instant return: a jd the clamp left "
+        "unchanged would be rebuilt and marked dirty as if it had moved"
+    )
+    assert advance.index("g_time.jd = advanced;") > stuck.end(), (
+        "the rebuild runs before the stuck-instant return, so a clamped "
+        "bound would not leave the instant stuck"
+    )
+    for rebuild in ("g_time.t_centuries = skytime_julian_centuries(",
+                    "skytime_gmst_hours(", "g_time.gmst_hours = ",
+                    "g_time.lst_hours = ", "skytime_lst_hours("):
+        assert rebuild in advance, (
+            f"the running advance does not rebuild struct sky_time through "
+            f"{rebuild!r}, so the rebuilt fields would not be the library's "
+            "chain's answer at the advanced jd"
+        )
+    assert re.search(r"g_run_recompute_frames\s*\+\+\s*;", advance), (
+        "the running advance does not count the frames its jd moved, so the "
+        "EPIC-2 throttle has no cadence"
+    )
+    assert re.search(
+        r"if\s*\(\s*g_run_recompute_frames\s*>=\s*SKY_RUN_RECOMPUTE_FRAMES\s*\)\s*\{\s*"
+        r"g_run_recompute_frames\s*=\s*0\s*;\s*g_sky_dirty\s*=\s*1\s*;\s*\}",
+        advance,
+    ), (
+        "the running advance does not mark the sky dirty through the 15-frame "
+        "EPIC-2 throttle counter, so the recompute would run per frame "
+        "instead of at the PRD's 4 Hz"
+    )
+    assert "g_sky_stamp" not in advance, (
+        "the running advance writes the sky stamp: the minute stamp is the "
+        "N64P-7 live-time key the clock poll compares readings against, and "
+        "the running clock marking dirty through it would fight the poll"
+    )
+
+    loop = _frame_loop()
+    assert re.search(r"delta_time\s*=\s*display_get_delta_time\s*\(\s*\)\s*;", loop), (
+        "the frame loop reads no delta_time, so the advance has no frame time "
+        "to carry"
+    )
+    assert loop.index("display_get_delta_time") < loop.index(
+        "sky_time_run_advance(delta_time);"), (
+        "the frame loop feeds the advance a delta_time it has not read yet"
+    )
+    assert re.search(
+        r"if\s*\(\s*g_ui_mode\s*!=\s*UI_MODE_SET_TIME\s*\)\s*\{\s*"
+        r"sky_time_run_advance\s*\(\s*delta_time\s*\)\s*;\s*\}",
+        loop,
+    ), (
+        "the frame loop does not run the advance paused while the set-time "
+        "screen is open, so the drawn sky would change behind the edit the "
+        "PRD's US-3 keeps unchanged"
+    )
+
+
+def test_the_clock_poll_is_suspended_while_the_ladder_runs_or_the_instant_is_scrubbed() -> None:
+    """docs/specs/N64P-8-prd.yaml's Decision: sky_clock_poll's RTC application
+    is suspended while the speed is above 1x or the scrubbed flag is set, so
+    the poll never fights a scrubbed instant -- an RTC reading applied over a
+    scrubbed instant would yank the session back to live time mid-scrub.  The
+    suspension sits inside the counter-gated poll, ahead of the clock read and
+    of every apply-path write, so a suspended poll reaches no time(NULL), no
+    gmtime and no conversion, and the N64P-7 structure -- the 60-frame counter
+    gate, the fixed-source guard, the whole-minute stamp comparison and the
+    apply -- is untouched behind it: at 1x on the live source the poll is the
+    poll this ticket left alone, and the L+R reset's re-anchor and resumed
+    counter land on it unchanged."""
+    poll = _function_body("sky_clock_poll")
+    suspension = re.search(
+        r"if\s*\(\s*g_time_speed_index\s*>\s*0\s*\|\|\s*g_scrubbed\s*\)\s*\{\s*return;\s*\}",
+        poll)
+    assert suspension is not None, (
+        "sky_clock_poll has no suspension gated on the speed index and the "
+        "scrubbed flag, so the poll's RTC application would fight a scrubbed "
+        "instant (the PRD's Decision)"
+    )
+    counter = re.search(r"g_sky_poll_frames\s*=\s*0\s*;", poll)
+    assert counter is not None and counter.end() < suspension.start(), (
+        "the poll's suspension does not sit inside the 60-frame counter gate, "
+        "so the N64P-7 counter-gated poll cadence is not the one suspended"
+    )
+    for read in (r"\btime\s*\(\s*NULL\s*\)", r"\bgmtime\s*\(",
+                 r"\bsky_us_eastern_offset_hours\s*\(", r"\bskytime_\w+\s*\(",
+                 r"\bg_time\s*\."):
+        found = re.search(read, poll)
+        assert found is not None, f"sky_clock_poll never reaches {read}"
+        assert found.start() > suspension.end(), (
+            f"sky_clock_poll reaches {read} ahead of the suspension, so a "
+            "suspended poll would still read the clock or apply a reading "
+            "over the scrubbed instant"
+        )
+
+
+def test_a_manual_ladder_step_marks_the_scrubbed_flag_and_the_reset_clears_it() -> None:
+    """The rule that the poll cannot fight a scrubbed instant, held on the
+    ladder branch itself: every single-bit step -- any manual step, R or L --
+    marks the scrubbed flag, so the poll's suspension holds from the first
+    rung the session moves under manual control and keeps holding even after L
+    walks the ladder back to the live rung, where the speed gate alone would
+    let the poll through.  The both-bits press never marks it itself: L+R is
+    the reset, and live_time_reset -- which the both-bits branch runs and the
+    gate above pins clearing the flag -- is the only way the poll resumes."""
+    branch = _shoulder_branch()
+    chain = re.search(
+        r"if\s*\(\s*pressed\.l\s*&&\s*pressed\.r\s*\)\s*\{(?P<both>.*?)\}"
+        r"\s*else\s+if\s*\(\s*pressed\.r\s*\)\s*\{(?P<up>.*?)\}"
+        r"\s*else\s*\{(?P<down>.*?)\}",
+        branch,
+        re.S,
+    )
+    assert chain is not None, (
+        "the ladder branch has no both-bits/step chain, so the scrubbed "
+        "marking has no step branches to live in"
+    )
+    for name in ("up", "down"):
+        assert re.search(r"g_scrubbed\s*=\s*1\s*;", chain.group(name)), (
+            f"the {name} step does not mark the scrubbed flag, so the poll "
+            "could fight a scrubbed instant after a manual step"
+        )
+    assert "g_scrubbed" not in chain.group("both"), (
+        "the both-bits press marks the scrubbed flag itself: L+R is the reset, "
+        "and live_time_reset owns clearing the flag"
+    )
+
+
+def test_the_recompute_chain_records_the_sun_altitude_and_the_moon_phase_state() -> None:
+    """docs/specs/N64P-8-prd.yaml's data_model and EPIC-2's Decision: the
+    recompute chain records, at every run -- startup, the 1x poll's dirty
+    flag, the set-time apply and the running clock's 15-frame-throttled runs
+    alike -- the latest sun altitude, the Moon's illuminated fraction and the
+    bright-limb side derived from the Sun-Moon position angle, the statics the
+    twilight ramp, the per-star fade and the phase-shaded moon disc read
+    instead of re-deriving per frame (the PRD's performance constraint: no
+    star, sun or moon position entry point runs per frame while time runs).
+    The source holds the shape that claim needs: one file-scope
+    sky_phase_state_refresh, called exactly once from sky_recompute_chain and
+    the one writer of each of the three statics, reading every value from a
+    library entry point that already places the Sun and the Moon --
+    sky_sun_altitude for the geometric altitude at the applied instant and
+    site, sky_moon_illuminated_fraction for the lit area, and the bright-limb
+    side from the Sun-Moon position angle computed off sky_sun_apparent_position
+    and sky_moon_geocentric_position's two places, the side stored from the
+    computed east component's west-or-east split and never a hard-coded
+    constant -- so no new astronomy runs and the state always names the
+    instant the tables were just built at."""
+    code = _strip_c_comments(_MAIN_C)
+    main_at = code.index("int main(void)")
+
+    declaration = re.search(r"^static\s+void\s+sky_phase_state_refresh\s*\(",
+                            code, re.M)
+    assert declaration is not None, (
+        "rom/main.c defines no file-scope sky_phase_state_refresh, so the "
+        "recompute chain has no step to record the sun altitude and the "
+        "Moon's phase state for the draw stages"
+    )
+    assert declaration.start() < main_at, (
+        "sky_phase_state_refresh is defined inside main(), so the recompute "
+        "chain cannot reach it"
+    )
+
+    body = _function_body("sky_phase_state_refresh")
+    assert re.search(
+        r"g_sun_altitude_degrees\s*=\s*sky_sun_altitude\s*\(\s*&g_time\s*,\s*"
+        r"&SKY_OBSERVER_BEACON\s*\)\s*;", body), (
+        "sky_phase_state_refresh does not record sky_sun_altitude of the "
+        "applied instant at the Beacon site into g_sun_altitude_degrees, so "
+        "the twilight ramp and the per-star fade would read an altitude no "
+        "recompute fills"
+    )
+    assert re.search(
+        r"g_moon_illuminated_fraction\s*=\s*sky_moon_illuminated_fraction\s*\(\s*"
+        r"&g_time\s*\)\s*;", body), (
+        "sky_phase_state_refresh does not record sky_moon_illuminated_"
+        "fraction of the applied instant into g_moon_illuminated_fraction, "
+        "so the phase-shaded disc would draw a fraction no recompute fills"
+    )
+    sun_read = re.search(r"sky_sun_apparent_position\s*\(\s*&g_time\s*\)", body)
+    assert sun_read is not None, (
+        "sky_phase_state_refresh never reads sky_sun_apparent_position, so "
+        "the bright-limb side is not derived from the Sun-Moon position angle "
+        "the PRD's Decision names"
+    )
+    moon_read = re.search(r"sky_moon_geocentric_position\s*\(\s*&g_time\s*\)", body)
+    assert moon_read is not None, (
+        "sky_phase_state_refresh never reads sky_moon_geocentric_position, so "
+        "the bright-limb side is not derived from the Sun-Moon position angle "
+        "the PRD's Decision names"
+    )
+    assert re.search(r"sky_moon_phase_angle_degrees", body) is None, (
+        "sky_phase_state_refresh still reads sky_moon_phase_angle_degrees: "
+        "the bright-limb side must follow the Sun-Moon position angle "
+        "computed off the two places, not the elongation's waxing-or-waning "
+        "halves"
+    )
+    east = re.search(r"position_angle_east\s*=\s*(?P<expr>[^;]*);", body)
+    assert east is not None and "sun_vector" in east.group("expr") \
+        and "moon_vector" in east.group("expr"), (
+        "the position angle's east component is not computed from the Sun and "
+        "Moon unit vectors, so the side does not follow the computed geometry"
+    )
+    side = re.search(r"g_moon_bright_side\s*=\s*(?P<expr>[^;]*);", body)
+    assert side is not None and side.start() > moon_read.end(), (
+        "sky_phase_state_refresh does not store the bright-limb side after "
+        "reading the Sun and Moon places, so the side is not the position "
+        "angle's answer"
+    )
+    assert "east" in side.group("expr"), (
+        "the bright-limb side is not stored from the position angle's east "
+        "component, so a hard-coded waxing-right or waning-left constant "
+        "would pass"
+    )
+
+    chain = _function_body("sky_recompute_chain")
+    assert chain.count("sky_phase_state_refresh();") == 1, (
+        "sky_recompute_chain calls sky_phase_state_refresh() "
+        f"{chain.count('sky_phase_state_refresh();')} times: the phase state "
+        "is recorded once per run of the chain, so it always names the "
+        "instant the night was just built at"
+    )
+
+    for static_name in ("g_sun_altitude_degrees", "g_moon_illuminated_fraction",
+                        "g_moon_bright_side"):
+        writers = len(re.findall(
+            rf"\b{static_name}\s*(?:\+=|-=|\*=|/=|%=|=[^=])", code))
+        assert writers == 1, (
+            f"rom/main.c writes {static_name} {writers} times: the phase-state "
+            "step of the recompute chain is the one writer, so the draw "
+            "stages read a state only the chain refreshes"
+        )
+
+
+def test_the_bright_limb_side_stores_the_values_starfield_reads_as_left_and_right() -> None:
+    """docs/specs/N64P-8-prd.yaml EPIC-4's Decision -- the bright limb is the
+    limb facing the Sun -- held through the value boundary rom/main.c and
+    src/render/starfield.c share: starfield_moon_lit_rows reads the side as
+    ``lit_right = (bright_side != 0)``, so 0 is the only left-limb value and
+    every other int is the right limb.  The side sky_phase_state_refresh
+    stores must therefore be 0 on the east-component-positive (Sun east of
+    the Moon) half and a nonzero value on the negative (Sun west) half, and
+    each half must land on the limb the geometry names: Sun west lights the
+    right limb, Sun east the left.  A side constant that is nonzero on both
+    halves -- a -1 that starfield reads as right -- fails here even though it
+    reads as the intended left in rom/main.c's own comment, because the two
+    files disagree and starfield is the one that draws."""
+    body = _function_body("sky_phase_state_refresh")
+    side = re.search(r"g_moon_bright_side\s*=\s*(?P<expr>[^;]*);", body)
+    assert side is not None, (
+        "sky_phase_state_refresh does not store the bright-limb side"
+    )
+    tern = re.search(
+        r"position_angle_east\s*(?P<op><=|>=|<|>)\s*(?P<thresh>[-+]?[0-9.]+)f?\s*\?\s*"
+        r"(?P<yes>[-+]?[0-9]+)\s*:\s*(?P<no>[-+]?[0-9]+)",
+        side.group("expr"),
+    )
+    assert tern is not None, (
+        "the bright-limb side is not stored as a ternary on position_angle_east "
+        f"with two integer branch values, so the value boundary cannot be checked "
+        f"against starfield's: {side.group('expr')!r}"
+    )
+    assert float(tern.group("thresh")) == 0.0, (
+        "the position angle's east component is split at a threshold other than "
+        "zero, so the west-or-east halves are not the Sun-west/Sun-east split "
+        "the bright-limb Decision names"
+    )
+
+    starfield = _strip_c_comments(STARFIELD_C.read_text(encoding="utf-8"))
+    rule = re.search(r"lit_right\s*=\s*\(\s*bright_side\s*!=\s*0\s*\)", starfield)
+    assert rule is not None, (
+        "src/render/starfield.c no longer reads the side as (bright_side != 0), "
+        "so this test's left/right interpretation is stale and must move with it"
+    )
+
+    yes = int(tern.group("yes"))
+    no = int(tern.group("no"))
+    op = tern.group("op")
+
+    def fires(east_component: float) -> bool:
+        if op == "<":
+            return east_component < 0.0
+        if op == "<=":
+            return east_component <= 0.0
+        if op == ">":
+            return east_component > 0.0
+        return east_component >= 0.0
+
+    for east_component, want_right, half in (
+        (-1.0, True, "the Sun west of the Moon lights the right limb"),
+        (1.0, False, "the Sun east of the Moon lights the left limb"),
+    ):
+        stored = yes if fires(east_component) else no
+        lit_right = stored != 0
+        assert lit_right == want_right, (
+            f"with the east component {east_component:+.1f} ({half}), "
+            f"sky_phase_state_refresh stores {stored}, which "
+            f"starfield_moon_lit_rows reads as {'right' if lit_right else 'left'}: "
+            "the two files disagree on the value boundary and the wrong limb is "
+            "drawn (0 is the only left-limb value starfield recognises)"
+        )
+
+
+def test_the_frame_clears_with_the_twilight_colour_of_the_recomputed_sun_altitude() -> None:
+    """docs/specs/N64P-8-prd.yaml EPIC-3 / US-4: the background follows the
+    Sun's altitude through the five twilight rungs, so the frame's clear is no
+    longer the opaque-black rdpq_attach_clear fill but an explicit clear to the
+    colour starfield_twilight_rgb walks the latest *recomputed* sun altitude
+    to -- the g_sun_altitude_degrees static sky_phase_state_refresh records at
+    every recompute, read here, never a per-frame sky_sun_altitude or any other
+    sun position entry point (the PRD's performance constraint).  The colour is
+    computed inside the frame loop every frame, ahead of the clear that carries
+    it, and the attach-and-clear pair sits inside the draw stage's tick window
+    -- after the projection stage's bound and ahead of the CPU stage's bound --
+    so the measurement stage attributes the fill to the frame's CPU work like
+        the clear it replaces."""
+    loop = _frame_loop()
+
+    assert "rdpq_attach_clear" not in loop, (
+        "the frame loop still clears through rdpq_attach_clear: the opaque-black "
+        "fill the EPIC-3 twilight background replaces is still what the frame "
+        "clears with"
+    )
+    assert re.search(r"rdpq_attach\s*\(\s*surface\s*,\s*NULL\s*\)\s*;", loop), (
+        "the frame loop attaches the surface without rdpq_attach_clear's own "
+        "clear, so nothing attaches the render target before the twilight clear"
+    )
+
+    ramp = re.search(
+        r"starfield_twilight_rgb\s*\(\s*g_sun_altitude_degrees\s*,\s*(?P<out>\w+)\s*\)\s*;",
+        loop)
+    assert ramp is not None, (
+        "the frame loop does not compute the clear colour as "
+        "starfield_twilight_rgb of g_sun_altitude_degrees, so the background "
+        "does not track the recomputed Sun altitude through the five rungs"
+    )
+    out = ramp.group("out")
+    clear = re.search(
+        rf"rdpq_clear\s*\(\s*RGBA32\s*\(\s*{out}\[0\]\s*,\s*{out}\[1\]\s*,\s*"
+        rf"{out}\[2\]\s*,\s*255\s*\)\s*\)\s*;",
+        loop)
+    assert clear is not None, (
+        f"the frame loop does not clear with rdpq_clear of the RGBA32 triple "
+        f"{out}[0..2] the ramp wrote, opaque alpha and all, so the computed "
+        "twilight colour never reaches the surface"
+    )
+    assert ramp.end() < clear.start(), (
+        "the frame clears before it has computed the twilight colour, so the "
+        "clear would carry the previous frame's altitude's colour at best"
+    )
+    assert loop.index("rdpq_attach(surface, NULL)") < clear.start(), (
+        "the frame clears before it has attached the surface, so the clear has "
+        "no render target to clear"
+    )
+
+    assert loop.index("proj_tick = TICKS_READ();") < ramp.start(), (
+        "the twilight colour is computed ahead of the projection stage's tick "
+        "bound, so the fill is not inside the draw stage's tick window the "
+        "measurement stages attribute it with"
+    )
+    assert clear.end() < loop.index("cpu_end_tick = TICKS_READ();"), (
+        "the twilight clear runs past the CPU stage's tick bound, so the "
+        "measurement bead cannot attribute the fill to the frame's CPU work"
+    )
+
+    assert re.search(r"\bsky_sun_altitude\s*\(", loop) is None, (
+        "the frame loop calls sky_sun_altitude itself: the clear colour must "
+        "come from the altitude the recompute chain recorded, not from a "
+        "per-frame sun position call (the PRD's performance constraint)"
+    )
+    declaration = re.search(
+        rf"uint8_t\s+{out}\s*\[\s*3\s*\]\s*;", loop)
+    assert declaration is not None, (
+        f"the frame loop clears with a colour buffer {out} it never declares "
+        "as a three-byte local"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The per-frame sidereal rotation (docs/specs/N64P-8-prd.yaml EPIC-2 / US-2):
+# while the speed ladder runs, view_cache_refresh's projection pass invalidates
+# the view cache every frame -- the instant, and with it the sidereal angle
+# accrued since the freeze, moves every frame the clock moves it -- rotates
+# each kept g_star_draw vector around the pole axis main() built once from the
+# observer latitude by that accrued angle, and projects the rotated vector
+# through the cached basis.  The freeze anchor is recorded with the table it
+# anchors by sky_precompute, the frozen table is never rewritten, and no star
+# position entry point -- no instant build, no RA/Dec conversion, no site-frame
+# unit vector, no tonight gathering, no label anchor, no body placement --
+# appears in the per-frame path: the frame loop names them only inside the
+# dirty-gated recompute block, and neither the projection pass nor a draw stage
+# reaches one at all.  With time and view both static the N64P-9 stamp early
+# return is still the whole pass, with zero per-star work.
+# ---------------------------------------------------------------------------
+
+#: The star position entry points that must not appear in the per-frame path:
+#: the instant builder, the two RA/Dec conversion steps, the site-frame unit
+#: vector builder, the tonight gathering, the label anchor builder and the
+#: three body placement entry points.
+STAR_POSITION_ENTRY_POINTS = (
+    "sky_time_build",
+    "sky_precess",
+    "sky_altaz_from_equatorial",
+    "starfield_unit_vector",
+    "starfield_tonight_build",
+    "starfield_label_anchor",
+    "sky_sun_apparent_position",
+    "sky_moon_altaz",
+    "sky_planet_altaz",
+)
+
+#: The frame loop's four draw stages: the per-frame path outside the projection
+#: pass, held to the same no-entry-point rule.
+DRAW_STAGE_NAMES = ("draw_constellations", "draw_stars", "draw_bodies", "draw_labels")
+
+
+def test_the_running_frame_rotates_the_frozen_vectors_instead_of_recomputing_places() -> None:
+    """docs/specs/N64P-8-prd.yaml EPIC-2 / US-2: while time runs, star screen
+    places advance by rotation about the north celestial pole with no star
+    position entry point called per frame.  The source holds the shape that
+    claim needs: the pole axis is a file-scope table built once ahead of the
+    frame loop through starfield_unit_vector of the observer latitude and
+    azimuth north -- the PRD's Decision's axis, never hand-computed from
+    sin/cos components; sky_precompute records g_time.lst_hours into the
+    freeze anchor exactly once in the whole program, so the anchor is always
+    the sidereal angle of the newest table; view_cache_refresh invalidates the
+    cache ahead of the stamp check while the ladder runs, computes the accrued
+    angle as the wrapped LST delta since the anchor turned into degrees at
+    15 deg/h, rotates the frozen vectors around the axis into locals with
+    starfield_rotate_around_axis at the STARS_ROTATE_CADENCE round-robin
+    cadence (one cadence-th of them per running frame, so each kept vector is
+    turned once per cadence frames rather than every frame -- the added-work
+    budget the stage line's added_ticks field is judged on does not fit a pass
+    that turns all 4161 every frame) and projects the rotated locals with
+    starfield_project_vector through the cached basis, and still projects the
+    frozen vector itself at the live rung; the frozen table is never rewritten;
+    and no star position entry point appears in the projection pass, anywhere
+    in the frame loop outside the dirty-gated recompute block, or in any draw
+    stage -- so the running frame advances the field by rotation alone, and
+    the static frame returns from the stamp check having touched no star."""
+    code = _strip_c_comments(_MAIN_C)
+    main_at = code.index("int main(void)")
+    loop_at = code.index("while (1) {")
+
+    # The pole axis: a file-scope static star_unit_vector table, built exactly
+    # once ahead of the frame loop through starfield_unit_vector(latitude, 0),
+    # and never rebuilt anywhere else.
+    axis = re.search(
+        r"^static\s+struct\s+star_unit_vector\s+g_pole_axis\s*"
+        r"(?:__attribute__\(\(aligned\(8\)\)\)\s*)?;",
+        code, re.M)
+    assert axis is not None, (
+        "rom/main.c declares no file-scope star_unit_vector table for the pole "
+        "axis, so the per-frame rotation has no axis to turn the frozen vectors "
+        "around"
+    )
+    assert axis.start() < main_at, (
+        "the pole axis table is a local of main(), so the frame loop would "
+        "rebuild it every frame"
+    )
+    builds = [
+        match.start() for match in re.finditer(
+            r"starfield_unit_vector\(\s*SKY_OBSERVER_BEACON\.latitude_degrees\s*,"
+            r"\s*0\.0f\s*,\s*&g_pole_axis\s*\)\s*;", code)
+    ]
+    assert len(builds) == 1, (
+        f"rom/main.c builds the pole axis from the observer latitude "
+        f"{len(builds)} times: the axis is built once at boot, neither per frame "
+        "nor per recompute"
+    )
+    assert builds[0] < loop_at, (
+        "the pole axis is not built ahead of the frame loop, so the rotation "
+        "would turn the frozen vectors around an axis no frame has filled"
+    )
+
+    # The freeze anchor: sky_precompute records the LST of the instant it
+    # builds the table at, and that is the one write the anchor ever takes.
+    precompute = _function_body("sky_precompute")
+    assert "g_frozen_sidereal_angle = g_time.lst_hours;" in precompute, (
+        "sky_precompute does not record g_time.lst_hours into "
+        "g_frozen_sidereal_angle, so the per-frame rotation has no anchor to "
+        "accrue the sidereal angle from"
+    )
+    assert code.count("g_frozen_sidereal_angle =") == 1, (
+        f"rom/main.c writes g_frozen_sidereal_angle "
+        f"{code.count('g_frozen_sidereal_angle =')} times: the freeze is "
+        "recorded with the table it anchors, and a second write would move the "
+        "anchor out from under the accrued angle"
+    )
+
+    # The projection pass: the running gate invalidates the cache ahead of the
+    # stamp check, the star pass rotates the frozen vectors by the accrued
+    # angle at the rotation cadence and projects the rotated locals, and the
+    # static pass still projects the frozen vector itself.
+    refresh = _view_cache_body()
+    invalidation = re.search(
+        r"if\s*\(\s*g_time_speed_index\s*>\s*0\s*\)\s*\{\s*g_view_cache_valid\s*=\s*0\s*;\s*\}",
+        refresh)
+    assert invalidation is not None, (
+        "view_cache_refresh does not invalidate the view cache while the speed "
+        "ladder runs, so the stamp check could reuse a cache of a field the "
+        "rotation has moved on from"
+    )
+    stamp = re.search(r"if\s*\(\s*g_view_cache_valid\s*&&", refresh)
+    assert stamp is not None, (
+        "view_cache_refresh has no stamp check, so the N64P-9 static-case early "
+        "return is gone"
+    )
+    assert invalidation.end() < stamp.start(), (
+        "the running invalidation does not sit ahead of the stamp check, so a "
+        "running frame could return from the stamp check with a stale field"
+    )
+
+    angle = re.search(
+        r"float\s+delta_hours\s*=\s*g_time\.lst_hours\s*-\s*g_frozen_sidereal_angle\s*;",
+        refresh)
+    assert angle is not None, (
+        "view_cache_refresh does not compute the accrued sidereal angle as the "
+        "LST delta between the freeze anchor and the instant the running clock "
+        "carries, so the rotation would not be the angle the sky has turned "
+        "since the table was frozen"
+    )
+    wrap = re.search(
+        r"if\s*\(\s*delta_hours\s*>=\s*12\.0f\s*\)\s*\{\s*delta_hours\s*-=\s*24\.0f\s*;\s*\}"
+        r"\s*else\s+if\s*\(\s*delta_hours\s*<\s*-12\.0f\s*\)\s*\{\s*delta_hours\s*\+=\s*24\.0f\s*;\s*\}",
+        refresh)
+    assert wrap is not None, (
+        "the accrued LST delta is not wrapped into the half-open sidereal day, "
+        "so a run past the anchor's own wrap would rotate the field by a whole "
+        "turn plus a stale angle"
+    )
+
+    rotate = re.search(
+        r"starfield_rotate_around_axis\(\s*&g_star_draw\[\s*i\s*\]\.vector\s*,\s*"
+        r"&g_pole_axis\s*,\s*delta_hours\s*\*\s*15\.0f\s*,\s*&rotated\s*\)\s*;",
+        refresh)
+    assert rotate is not None, (
+        "view_cache_refresh's running star pass does not call "
+        "starfield_rotate_around_axis with the frozen vector, the pole axis, "
+        "the accrued angle in degrees and a caller-provided out, so the "
+        "rotation is not fused into the projection pass"
+    )
+    project_rotated = re.search(
+        r"starfield_project_vector\(\s*&rotated\s*,\s*&g_basis\s*,\s*"
+        r"&g_star_screen\[\s*i\s*\]\s*\)\s*;",
+        refresh)
+    assert project_rotated is not None, (
+        "the rotated vector is not projected through the cached basis with "
+        "starfield_project_vector, so the running frame would not draw the "
+        "rotated field"
+    )
+    assert rotate.end() < project_rotated.start(), (
+        "the running pass projects before it rotates, so it would project the "
+        "unrotated frozen vector"
+    )
+    project_frozen = re.search(
+        r"starfield_project_vector\(\s*&g_star_draw\[\s*i\s*\]\.vector\s*,\s*&g_basis\s*,\s*"
+        r"&g_star_screen\[\s*i\s*\]\s*\)\s*;",
+        refresh)
+    assert project_frozen is not None, (
+        "the static star pass no longer projects the frozen vector itself, so "
+        "the live rung would not draw the field the live session froze"
+    )
+
+    # The frozen table is never rewritten: the rotation pass hands the frozen
+    # vector over as a const input and writes the rotated vector into a local,
+    # and no line of the projection pass assigns into g_star_draw.
+    assert re.search(r"g_star_draw\s*\[[^\]]*\]\s*\.\s*\w+\s*=[^=]", refresh) is None, (
+        "view_cache_refresh writes into g_star_draw: the frozen table is the "
+        "precompute output and the rotation is fused into the projection, so "
+        "the table is never rewritten"
+    )
+
+    # No star position entry point in the per-frame path: none at all in the
+    # projection pass, none anywhere in the frame loop outside the dirty-gated
+    # recompute block, and none in any draw stage.
+    for entry in STAR_POSITION_ENTRY_POINTS:
+        assert re.search(rf"\b{entry}\s*\(", refresh) is None, (
+            f"view_cache_refresh reaches {entry}: the running frame must advance "
+            "the field by rotating the frozen vectors, not by recomputing a place"
+        )
+
+    loop = _frame_loop()
+    dirty = re.search(r"if\s*\(\s*g_sky_dirty\s*\)\s*\{", loop)
+    assert dirty is not None, (
+        "the frame loop has no dirty-gated recompute block, so the star position "
+        "entry points have no gated home"
+    )
+    block = _brace_block(loop, loop.index("{", dirty.start()))
+    block_end = dirty.start() + len(block)
+    for entry in STAR_POSITION_ENTRY_POINTS:
+        for match in re.finditer(rf"\b{entry}\s*\(", loop):
+            assert dirty.start() <= match.start() < block_end, (
+                f"the frame loop reaches {entry} outside the dirty-gated "
+                "recompute block, so a star place would be recomputed per frame"
+            )
+
+    for stage in DRAW_STAGE_NAMES:
+        body = _function_body(stage)
+        for entry in STAR_POSITION_ENTRY_POINTS:
+            assert re.search(rf"\b{entry}\s*\(", body) is None, (
+                f"the {stage} draw stage reaches {entry}: the draw stages read "
+                "the cached screen table and recompute no place"
+            )
 

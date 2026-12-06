@@ -12,7 +12,13 @@ committed vector contract and the scale policy, not anything new:
   Beacon's LST offset so the east-positive longitude sign is pinned;
 * every constant the C file transcribes is the double the Python module writes;
 * every double declaration in it carries an inline comment naming why it stays
-  double (docs/ACCURACY.md "The float32 / double porting contract").
+  double (docs/ACCURACY.md "The float32 / double porting contract");
+* the N64P-8 speed ladder and clamped JD advance hold: the whole-library
+  harness's speed rows are re-checked here against expectations derived from
+  plain arithmetic -- the {1, 60, 600, 3600} rungs, the one-press index step
+  clamped at 0 and 3, the per-frame day delta at a 1e-9 day tolerance, the
+  clamp at the DE421 1900-2050 bounds, and the repeated 3600x advance from
+  near 2050 sticking at the max bound.
 
 Run with `python3 -m pytest -q tests/test_sky_time.py` or as part of `make test`.
 Only the host compiler is used: `make test` stays host-only, and `make cross` is
@@ -39,8 +45,34 @@ TEST_MAIN_C = ROOT / "tests" / "c" / "time_main.c"
 VECTORS_HEADER = ROOT / "tests" / "vectors" / "sky_vectors.h"
 INSTANTS_JSON = ROOT / "tests" / "vectors" / "instants.json"
 MODEL_OUTPUTS_JSON = ROOT / "tests" / "vectors" / "model_outputs.json"
+SKY_H = ROOT / "src" / "sky" / "sky.h"
+HARNESS_MAIN_C = ROOT / "tests" / "c" / "main.c"
 
 HOST_CFLAGS = ("-std=c99", "-Wall", "-Wextra", "-Werror", "-O2")
+
+# The N64P-8 speed ladder: the four rungs, the one-frame advance tolerance the
+# bead states in days, and the DE421 1900-2050 bounds skytime_advance_jd
+# clamps to (JD 2415020.5 through 2469807.5, as sky.h's RANGE calendar names
+# them).  The expectations below are plain arithmetic on these, never values
+# read back from the C program.
+SPEED_LADDER_VALUES = (1.0, 60.0, 600.0, 3600.0)
+SPEED_TOLERANCE_DAYS = 1e-9
+SPEED_FRAME_SECONDS = 1.0 / 60.0
+DE421_MIN_JD = 2415020.5
+DE421_MAX_JD = 2469807.5
+
+# Every src/sky/ unit, in the order the Makefile's whole-library harness links
+# them: tests/c/main.c is built against exactly this set.
+SKY_SOURCES = (
+    ROOT / "src" / "sky" / "time.c",
+    ROOT / "src" / "sky" / "localtime.c",
+    ROOT / "src" / "sky" / "coords.c",
+    ROOT / "src" / "sky" / "observer.c",
+    ROOT / "src" / "sky" / "sun.c",
+    ROOT / "src" / "sky" / "moon.c",
+    ROOT / "src" / "sky" / "planets.c",
+    ROOT / "src" / "sky" / "twilight.c",
+)
 
 # The constants src/sky/time.c transcribes, as (C macro, skymodel.timeutils name).
 TRANSCRIBED_CONSTANTS: tuple[tuple[str, str], ...] = (
@@ -262,3 +294,137 @@ def _split_comment(line: str) -> tuple[str, str]:
         comments.append(rest[start:end])
         rest = rest[end + 2 :]
     return "".join(code), " ".join(comments)
+
+
+@pytest.fixture(scope="session")
+def speed_harness(tmp_path_factory: pytest.TempPathFactory) -> str:
+    """Build and run the whole-library harness once per session.
+
+    tests/c/main.c linked against every src/sky/ unit, exactly how `make test-c`
+    builds it, because the N64P-8 speed rows live in that harness; the returned
+    stdout carries those rows for the tests below to parse.
+    """
+    build = tmp_path_factory.mktemp("sky_speed")
+    objects = []
+    for source in (*SKY_SOURCES, HARNESS_MAIN_C):
+        obj = build / f"{source.stem}.o"
+        _compile(build, source, obj)
+        objects.append(obj)
+    executable = build / "sky_harness"
+    link = subprocess.run(
+        [_compiler(), *HOST_CFLAGS, "-o", str(executable),
+         *(str(obj) for obj in objects), "-lm"],
+        capture_output=True, text=True, check=False,
+    )
+    assert link.returncode == 0, (
+        f"linking the whole-library harness failed:\n{link.stdout}{link.stderr}"
+    )
+    # The harness writes its worst-error report to build/worst_errors.txt under
+    # its working directory; run it from a temp directory with a build/ inside
+    # so a pytest-only run never rewrites the repository-root artifact that
+    # `make test-c` records.
+    run_dir = build / "run"
+    (run_dir / "build").mkdir(parents=True)
+    run = subprocess.run(
+        [str(executable)], capture_output=True, text=True, check=False, cwd=run_dir
+    )
+    assert run.returncode == 0, (
+        f"the whole-library harness failed:\n{run.stdout}\n{run.stderr}"
+    )
+    return run.stdout
+
+
+def _speed_rows(stdout: str, pattern: str) -> list[tuple[str, ...]]:
+    """The capture groups of every `speed ...` row matching `pattern`."""
+    return re.findall(rf"^speed {pattern}$", stdout, re.MULTILINE)
+
+
+def test_sky_h_declares_the_ladder_and_the_advance_with_their_ranges() -> None:
+    """The three N64P-8 entry points are public surface, and their doc comments
+    name the DE421 1900-2050 RANGE and the forward-only rule."""
+    text = SKY_H.read_text(encoding="utf-8")
+    for name in ("skytime_speed_steps", "skytime_speed_index_step", "skytime_advance_jd"):
+        assert re.search(rf"\b{name}\b", text), f"src/sky/sky.h does not declare {name}"
+    flat = " ".join(text.replace(" * ", " ").split())
+    assert "DE421" in flat and "1900" in flat and "2050" in flat
+    assert "magnitude" in flat and "never runs backward" in flat
+
+
+def test_speed_ladder_rows_hold_the_four_rungs(speed_harness: str) -> None:
+    """The ladder is {1, 60, 600, 3600}, in index order, and nothing else."""
+    assert "speed ladder count 4" in speed_harness
+    rows = _speed_rows(speed_harness, r"ladder rung (\d+) ([0-9.eE+-]+)")
+    assert len(rows) == len(SPEED_LADDER_VALUES)
+    for index, (rung, value) in enumerate(rows):
+        assert int(rung) == index
+        assert float(value) == SPEED_LADDER_VALUES[index]
+
+
+def test_speed_index_stepping_clamps_at_both_ends(speed_harness: str) -> None:
+    """Up from 3600x stays 3600x, down from 1x stays 1x, direction 0 is a no-op,
+    and the swept inputs never leave 0..3."""
+    steps = {
+        (int(first), int(direction)): int(to)
+        for first, direction, to in _speed_rows(
+            speed_harness, r"step from (-?\d+) dir (-?\d+) to (-?\d+)"
+        )
+    }
+    assert steps[(0, 1)] == 1
+    assert steps[(2, 1)] == 3
+    assert steps[(3, 1)] == 3
+    assert steps[(3, -1)] == 2
+    assert steps[(1, -1)] == 0
+    assert steps[(0, -1)] == 0
+    assert steps[(0, 0)] == 0
+    assert "speed step sweep violations 0" in speed_harness
+
+
+def test_speed_advance_over_one_frame_matches_plain_arithmetic(speed_harness: str) -> None:
+    """Each rung over a 1/60 s frame adds speed * (1/60) / 86400 days, within
+    1e-9 days, and only ever forward."""
+    rows = _speed_rows(speed_harness, r"advance rung (\d+) delta ([0-9.eE+-]+)")
+    assert len(rows) == len(SPEED_LADDER_VALUES)
+    for rung, delta in rows:
+        expected = SPEED_LADDER_VALUES[int(rung)] * SPEED_FRAME_SECONDS / 86400.0
+        assert float(delta) == pytest.approx(expected, abs=SPEED_TOLERANCE_DAYS)
+        assert float(delta) > 0.0
+
+
+def test_speed_advance_clamps_at_the_de421_bounds(speed_harness: str) -> None:
+    """An advance that would pass a bound returns the bound exactly, and no
+    swept call ever returns outside [DE421_MIN_JD, DE421_MAX_JD]."""
+    clamps = {
+        key: (float(returned), float(bound))
+        for key, returned, bound in _speed_rows(
+            speed_harness,
+            r"clamp (at max|past max|past min) returned ([0-9.eE+-]+) bound ([0-9.eE+-]+)",
+        )
+    }
+    assert clamps["at max"] == (DE421_MAX_JD, DE421_MAX_JD)
+    assert clamps["past max"] == (DE421_MAX_JD, DE421_MAX_JD)
+    assert clamps["past min"] == (DE421_MIN_JD, DE421_MIN_JD)
+    sweeps = _speed_rows(speed_harness, r"range sweep rung (\d+) violations (\d+)")
+    assert len(sweeps) == len(SPEED_LADDER_VALUES)
+    for rung, violations in sweeps:
+        assert violations == "0", f"rung {rung} left the DE421 window"
+
+
+def test_repeated_3600x_advance_from_near_2050_stays_clamped_at_the_max(
+    speed_harness: str,
+) -> None:
+    """The running clock's own shape near the upper bound: the repeated 3600x
+    advances a frame at the top rung makes -- one minute of simulated time per
+    1/60 s frame, 3600 x (1/60) / 86400 days -- from a few days below the 2050
+    bound never leave the DE421 window and stick at the max bound exactly, the
+    stuck instant the ROM keeps displaying (docs/specs/N64P-8-prd.yaml's
+    reliability constraint: the clock sticks, the ladder stays selectable, no
+    out-of-range ephemeris call)."""
+    rows = _speed_rows(
+        speed_harness,
+        r"3600x from near 2050 violations (\d+) stuck ([0-9.eE+-]+) bound ([0-9.eE+-]+)",
+    )
+    assert len(rows) == 1, "the harness ran the near-2050 clamp row zero or many times"
+    violations, stuck, bound = rows[0]
+    assert violations == "0", "the repeated 3600x advance left the DE421 window"
+    assert float(stuck) == DE421_MAX_JD, "the stuck instant is not the max bound"
+    assert float(bound) == DE421_MAX_JD

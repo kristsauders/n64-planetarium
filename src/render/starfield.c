@@ -6,8 +6,9 @@
  * "src/render/starfield.h" only; no libdragon or ROM header, nothing allocated,
  * no status code, and every angle and coordinate is float32 -- the trig goes
  * through the src/sky/coords.c wrappers (sky_sinf, sky_cosf, sky_sqrtf,
- * sky_deg_to_rad, sky_rad_to_deg) and only the tangent-plane maths and the
- * colour-index fit reach <math.h> (tanf, atan2f, powf, logf) directly.
+ * sky_deg_to_rad, sky_rad_to_deg) and only the tangent-plane maths, the
+ * colour-index fit and the moon phase lit rows reach <math.h> (tanf,
+ * atan2f, powf, logf, floorf) directly.
  *
  * The projection, in the four steps it is written in:
  *
@@ -56,6 +57,20 @@
  * the asymptote never produces an exact 0 there); the divisions use the same
  * float32 expressions, so the two paths report the same star_screen.
  * starfield_project stays the reference the harnesses compare it against.
+ *
+ * The sidereal rotation (starfield_rotate_around_axis) is the per-frame
+ * transform the time-flow ticket turns the precomputed star vectors with
+ * (docs/specs/N64P-8-prd.yaml EPIC-2): the Rodrigues rotation of a site-frame
+ * unit vector around the north celestial pole axis by an angle, v' = v cos a +
+ * (k x v) sin a + k (k.v)(1 - cos a), in float32 and with the trig only through
+ * the sky_ wrappers, writing into a caller-provided out so the frozen draw
+ * table is never rewritten; the rotated vector is then projected through the
+ * cached basis above, so no star position entry point runs per frame while time
+ * runs.  The cross product is taken componentwise in the (north, east, up)
+ * storage order, which is a left-handed frame, so a positive angle_degrees is
+ * the sense the sky actually turns -- stars sweep counterclockwise about the
+ * pole as seen facing north -- and the per-frame ticket feeds the positive
+ * sidereal angle accrued since the freeze straight in.
  *
  * The magnitude layer (starfield_magnitude_scale) is a linear map, not a photometric
  * one: the packed vmag range is clamped onto [STARFIELD_MAG_DIM, STARFIELD_MAG_BRIGHT]
@@ -124,6 +139,24 @@
  * "never a blank panel" rule asks for (src/render/starfield.h "The tonight
  * list").  No allocation and no runtime magnitude read: the star source is the
  * committed table's own brightest-first order.
+ *
+ * The twilight ramp (starfield_twilight_rgb) is the background colour the
+ * frame loop clears with (docs/specs/N64P-8-prd.yaml EPIC-3): the Sun's
+ * geometric altitude walked through five named rung colours -- night pure
+ * black, astronomical, nautical, civil and day -- at the four limits
+ * src/sky/twilight.c's ladder uses, interpolated piecewise-linearly between
+ * rungs and clamped to the night colour below -18 degrees and the day colour
+ * at or above -0.8333.  The class decisions and their double thresholds stay
+ * in src/sky/twilight.c; this is the colour, not a second ladder.
+ *
+ * The per-star fade factor (starfield_star_fade) is the other half of that
+ * ticket's twilight story: each star fades over its own window of the Sun's
+ * altitude, the window mapped linearly onto vmag along the same magnitude
+ * axis starfield_magnitude_scale walks, so the faintest packed star (vmag
+ * 6.5) fades over [-18, -12] and the brightest (vmag 0) over [-6, -0.8333]
+ * and faint stars vanish first; the factor is 1 below the window, 0 above
+ * it, linear 1 to 0 inside, clamped onto [0, 1] with a NaN altitude landing
+ * on the undimmed side (src/render/starfield.h "The per-star fade factor").
  */
 
 #include <stddef.h>
@@ -1424,4 +1457,390 @@ void starfield_luma_order_pass(size_t count, struct star_colour_record *records)
             settled_luma = this_luma;
         }
     }
+}
+
+/* ---------------------------------------------------------------------------
+ * The sidereal rotation (src/render/starfield.h "Sidereal rotation around an
+ * axis").
+ * ------------------------------------------------------------------------- */
+
+/* The Rodrigues rotation of a site-frame unit vector around a unit axis, in
+ * float32: the angle goes through sky_deg_to_rad and the two trig values are
+ * sky_sinf and sky_cosf, so the file's no-double and no-bare-libc-trig rules
+ * hold here as everywhere else.  The three terms of the formula are the
+ * geometry: v cos a plus the perpendicular component spun by a -- the cross
+ * product k x v times sin a -- plus the along-axis component k (k.v) held
+ * fixed through the 1 - cos a term.  The components are computed into locals
+ * before the record is written, so out may alias vec without the rotation
+ * reading a half-written input; the frozen draw table the ROM rotates per
+ * frame is handed over as vec and the result as a caller-provided out, never
+ * rewritten in place.
+ *
+ * The sense of the angle is the one the header names and the frame says why:
+ * the (north, east, up) storage order is a left-handed frame -- north cross
+ * east is minus up -- so the componentwise cross product below is the negative
+ * of the true physical cross product, and a positive angle_degrees is a
+ * right-handed rotation by minus angle_degrees about the axis.  For the north
+ * celestial pole axis that is the direction the sky turns (stars sweep
+ * counterclockwise about the pole as seen facing north as their hour angle
+ * grows, checked against this project's own alt/az reference), so the
+ * per-frame sidereal rotation feeds the positive sidereal angle accrued since
+ * the freeze straight in; a caller that wants the opposite sense negates the
+ * angle or the axis. */
+void starfield_rotate_around_axis(const struct star_unit_vector *vec,
+                                  const struct star_unit_vector *axis,
+                                  float angle_degrees,
+                                  struct star_unit_vector *out)
+{
+    const float angle_radians = sky_deg_to_rad(angle_degrees);
+    const float cos_angle = sky_cosf(angle_radians);
+    const float sin_angle = sky_sinf(angle_radians);
+    const float one_minus_cos = 1.0f - cos_angle;
+    float axis_dot_vec;
+    enu cross;
+    enu rotated;
+
+    assert(vec != NULL);
+    assert(axis != NULL);
+    assert(out != NULL);
+
+    axis_dot_vec = enu_dot(axis, vec);
+
+    /* k x v, componentwise in the (north, east, up) storage order -- the
+     * left-handed frame -- so this is the negative of the true physical cross
+     * product and the rotation below carries a positive angle the way the sky
+     * turns (the convention the function comment and the header name). */
+    cross.north = axis->east * vec->up - axis->up * vec->east;
+    cross.east = axis->up * vec->north - axis->north * vec->up;
+    cross.up = axis->north * vec->east - axis->east * vec->north;
+
+    /* v cos a + (k x v) sin a + k (k.v)(1 - cos a), component by component. */
+    rotated.north = vec->north * cos_angle + cross.north * sin_angle
+                    + axis->north * axis_dot_vec * one_minus_cos;
+    rotated.east = vec->east * cos_angle + cross.east * sin_angle
+                    + axis->east * axis_dot_vec * one_minus_cos;
+    rotated.up = vec->up * cos_angle + cross.up * sin_angle
+                 + axis->up * axis_dot_vec * one_minus_cos;
+
+    *out = rotated;
+}
+
+/* ---------------------------------------------------------------------------
+ * The twilight background ramp (src/render/starfield.h "Twilight background
+ * ramp", docs/specs/N64P-8-prd.yaml EPIC-3).
+ * ------------------------------------------------------------------------- */
+
+/* The four rung limits of the ramp, in degrees of geometric Sun altitude: the
+ * same four numbers src/sky/twilight.c's ladder decides its classes at,
+ * restated here as float32 literals because this file holds no double (the
+ * gate in tests/test_render_starfield_c.py checks that).  A class boundary
+ * that must not move at all lives in src/sky/twilight.c's double thresholds,
+ * not here: the float32 rounding of -0.8333 shifts the colour knot by about
+ * 2e-8 degrees, which moves every channel it touches by a millionth of a
+ * byte, far under the half the byte rounding spends.  The sky-twilight class
+ * decisions and their thresholds are untouched by this file.
+ *
+ * The night limit is the bottom of the band: the night colour sits at it and
+ * is clamped below it.  The astronomical and nautical limits are the knots
+ * the two middle rungs sit at.  The day limit is the top of the band: the
+ * civil colour is approached up to it from below, and at or above it the day
+ * colour takes over -- the clamp the PRD's error handling rule names. */
+#define STARFIELD_TWILIGHT_NIGHT_LIMIT_DEGREES (-18.0f)
+#define STARFIELD_TWILIGHT_ASTRONOMICAL_LIMIT_DEGREES (-12.0f)
+#define STARFIELD_TWILIGHT_NAUTICAL_LIMIT_DEGREES (-6.0f)
+#define STARFIELD_TWILIGHT_DAY_LIMIT_DEGREES (-0.8333f)
+
+/* The five rung colours of the ramp, in red, green, blue order, the same
+ * order starfield_bv_to_rgb writes.  Night is pure black by the PRD's
+ * Decision, so the fixed deep-night smoke frame's background is unchanged
+ * (docs/specs/N64P-8-interview.yaml Q03); the other four are the sky's
+ * darkening-to-brightening blues along the ladder, each channel rising
+ * monotonically from rung to rung -- a ramp that dimmed as the Sun climbed
+ * would read backwards on screen.  These are the constants README.md's
+ * twilight section documents (docs/specs/N64P-8-prd.yaml EPIC-6). */
+static const uint8_t starfield_twilight_night_rgb[3] = { 0u, 0u, 0u };
+static const uint8_t starfield_twilight_astronomical_rgb[3] = { 2u, 4u, 12u };
+static const uint8_t starfield_twilight_nautical_rgb[3] = { 6u, 12u, 32u };
+static const uint8_t starfield_twilight_civil_rgb[3] = { 24u, 52u, 104u };
+static const uint8_t starfield_twilight_day_rgb[3] = { 96u, 152u, 216u };
+
+void starfield_twilight_rgb(float sun_altitude_degrees, uint8_t out[3])
+{
+    const uint8_t *low_rung;
+    const uint8_t *high_rung;
+    float low_limit_degrees;
+    float high_limit_degrees;
+    float fraction;
+
+    assert(out != NULL);
+
+    /* Below the band: the night colour, clamped -- and a NaN altitude, which
+     * fails every comparison it touches, lands here too through the negated
+     * test rather than reaching the interpolation with a NaN fraction: the
+     * PRD's rule is that no NaN can reach a fill colour, and black is the
+     * fill the deep-night sky already has.  Under the console build's
+     * -ffast-math the negated comparison is free to become the plain
+     * one, because that build assumes no NaN exists at all; on the host the
+     * negated form is what makes the answer deterministic.  At exactly the
+     * night limit the test is false and the ramp runs, at t = 0, on the night
+     * colour -- so -18 degrees and below are exactly (0, 0, 0). */
+    if (!(sun_altitude_degrees >= STARFIELD_TWILIGHT_NIGHT_LIMIT_DEGREES)) {
+        out[0] = starfield_twilight_night_rgb[0];
+        out[1] = starfield_twilight_night_rgb[1];
+        out[2] = starfield_twilight_night_rgb[2];
+        return;
+    }
+
+    /* At or above the day limit: the day colour, clamped.  The class the
+     * ladder owns the boundary for is the brighter one, and so is the colour
+     * here: -0.8333 degrees itself is already day. */
+    if (sun_altitude_degrees >= STARFIELD_TWILIGHT_DAY_LIMIT_DEGREES) {
+        out[0] = starfield_twilight_day_rgb[0];
+        out[1] = starfield_twilight_day_rgb[1];
+        out[2] = starfield_twilight_day_rgb[2];
+        return;
+    }
+
+    /* The band the altitude sits in: the two rungs it interpolates between
+     * and their limits.  A NaN cannot reach here -- the clamp above took it
+     * -- so the three comparisons decide a finite altitude inside the band
+     * unambiguously, and each band's limits are a positive span. */
+    if (sun_altitude_degrees < STARFIELD_TWILIGHT_ASTRONOMICAL_LIMIT_DEGREES) {
+        low_rung = starfield_twilight_night_rgb;
+        high_rung = starfield_twilight_astronomical_rgb;
+        low_limit_degrees = STARFIELD_TWILIGHT_NIGHT_LIMIT_DEGREES;
+        high_limit_degrees = STARFIELD_TWILIGHT_ASTRONOMICAL_LIMIT_DEGREES;
+    } else if (sun_altitude_degrees < STARFIELD_TWILIGHT_NAUTICAL_LIMIT_DEGREES) {
+        low_rung = starfield_twilight_astronomical_rgb;
+        high_rung = starfield_twilight_nautical_rgb;
+        low_limit_degrees = STARFIELD_TWILIGHT_ASTRONOMICAL_LIMIT_DEGREES;
+        high_limit_degrees = STARFIELD_TWILIGHT_NAUTICAL_LIMIT_DEGREES;
+    } else {
+        low_rung = starfield_twilight_nautical_rgb;
+        high_rung = starfield_twilight_civil_rgb;
+        low_limit_degrees = STARFIELD_TWILIGHT_NAUTICAL_LIMIT_DEGREES;
+        high_limit_degrees = STARFIELD_TWILIGHT_DAY_LIMIT_DEGREES;
+    }
+
+    /* The piecewise-linear walk: the fraction of the band the altitude has
+     * climbed, then each channel from the lower rung's value towards the
+     * upper rung's by that fraction.  The fraction is within [0, 1) inside
+     * the band and the rungs are bytes, so every channel stays within
+     * [0, 255] before the byte conversion, which rounds to nearest and
+     * clamps -- the clamp a no-op here, kept because the conversion is the
+     * one the tint uses and its contract is the one the header states.  At
+     * the band's lower limit the fraction is exactly 0 and the channel is
+     * exactly the lower rung's byte, so every rung colour is reached exactly
+     * at its limit. */
+    fraction = (sun_altitude_degrees - low_limit_degrees)
+               / (high_limit_degrees - low_limit_degrees);
+
+    out[0] = starfield_channel_byte(
+        (float)low_rung[0] + fraction * ((float)high_rung[0] - (float)low_rung[0]));
+    out[1] = starfield_channel_byte(
+        (float)low_rung[1] + fraction * ((float)high_rung[1] - (float)low_rung[1]));
+    out[2] = starfield_channel_byte(
+        (float)low_rung[2] + fraction * ((float)high_rung[2] - (float)low_rung[2]));
+}
+
+/* ---------------------------------------------------------------------------
+ * The per-star fade factor (src/render/starfield.h "The per-star fade
+ * factor", docs/specs/N64P-8-prd.yaml EPIC-3).
+ * ------------------------------------------------------------------------- */
+
+/* The four limits the fade window's edges run between, in degrees of
+ * geometric Sun altitude: the same four numbers as the twilight ramp's rung
+ * limits above, referenced through them so the band is stated once.  The
+ * window's lower edge runs from the night limit at the faint end of the
+ * packed magnitude range (vmag 6.5, astronomical twilight) to the nautical
+ * limit at the bright end (vmag 0); the upper edge runs from the
+ * astronomical limit at the faint end to the day limit at the bright end.
+ * The faintest packed star therefore fades over [-18, -12] and the
+ * brightest over [-6, -0.8333] -- the two windows the PRD's Decision names,
+ * faint stars vanishing first. */
+#define STARFIELD_FADE_LOWER_FAINTEST_DEGREES STARFIELD_TWILIGHT_NIGHT_LIMIT_DEGREES
+#define STARFIELD_FADE_LOWER_BRIGHTEST_DEGREES STARFIELD_TWILIGHT_NAUTICAL_LIMIT_DEGREES
+#define STARFIELD_FADE_UPPER_FAINTEST_DEGREES STARFIELD_TWILIGHT_ASTRONOMICAL_LIMIT_DEGREES
+#define STARFIELD_FADE_UPPER_BRIGHTEST_DEGREES STARFIELD_TWILIGHT_DAY_LIMIT_DEGREES
+
+float starfield_star_fade(float sun_altitude_degrees, float vmag)
+{
+    float clamped_vmag;
+    float faint_fraction;
+    float lower_edge_degrees;
+    float upper_edge_degrees;
+    float factor;
+
+    /* The same magnitude axis starfield_magnitude_scale walks: the vmag is
+     * clamped onto the packed range [STARFIELD_MAG_DIM, STARFIELD_MAG_BRIGHT]
+     * first, so a magnitude outside it takes the window of the end it is past
+     * and the faintness fraction stays inside [0, 1].  The fraction runs from
+     * 0 at the bright end to 1 at the faint end -- the direction the two
+     * window edges below are mapped in -- and is exactly 0 and exactly 1 at
+     * the two ends, a float32 zero over the span and a number divided by
+     * itself, so the endpoint windows are reached exactly. */
+    clamped_vmag = vmag;
+    if (clamped_vmag < STARFIELD_MAG_DIM) {
+        clamped_vmag = STARFIELD_MAG_DIM;
+    }
+    if (clamped_vmag > STARFIELD_MAG_BRIGHT) {
+        clamped_vmag = STARFIELD_MAG_BRIGHT;
+    }
+    faint_fraction = (clamped_vmag - STARFIELD_MAG_DIM)
+                     / (STARFIELD_MAG_BRIGHT - STARFIELD_MAG_DIM);
+
+    /* The star's own window: each edge linear in the faintness fraction
+     * between its faint-end and bright-end limit.  The lower span is 12
+     * degrees and the upper span 11.1667, both positive, so the window is
+     * never degenerate and the division below is safe. */
+    lower_edge_degrees = STARFIELD_FADE_LOWER_BRIGHTEST_DEGREES
+        + faint_fraction
+          * (STARFIELD_FADE_LOWER_FAINTEST_DEGREES
+             - STARFIELD_FADE_LOWER_BRIGHTEST_DEGREES);
+    upper_edge_degrees = STARFIELD_FADE_UPPER_BRIGHTEST_DEGREES
+        + faint_fraction
+          * (STARFIELD_FADE_UPPER_FAINTEST_DEGREES
+             - STARFIELD_FADE_UPPER_BRIGHTEST_DEGREES);
+
+    /* Below the window -- and a NaN altitude, which fails every comparison it
+     * touches, lands here too through the negated test rather than reaching
+     * the interpolation with a NaN factor, the same arrangement the twilight
+     * ramp's night clamp uses: no NaN can reach a drawn channel.  At exactly
+     * the lower edge the test is false and the walk runs, at t = 0, on the
+     * undimmed star -- so the lower edge itself is factor exactly 1. */
+    if (!(sun_altitude_degrees >= lower_edge_degrees)) {
+        return 1.0f;
+    }
+
+    /* At or above the window's upper edge the star has vanished; the upper
+     * edge itself is factor exactly 0. */
+    if (sun_altitude_degrees >= upper_edge_degrees) {
+        return 0.0f;
+    }
+
+    /* Inside the window: the linear 1-to-0 walk.  The altitude is above the
+     * lower edge and below the upper one, so the fraction is inside (0, 1)
+     * and the factor inside (0, 1) before the clamp; the clamp is the
+     * [0, 1] bound the header states, kept as the guarantee rather than left
+     * to the argument -- a factor the float32 walk rounds a hair past either
+     * end is written back onto it. */
+    factor = 1.0f - (sun_altitude_degrees - lower_edge_degrees)
+                    / (upper_edge_degrees - lower_edge_degrees);
+    if (factor < 0.0f) {
+        factor = 0.0f;
+    }
+    if (factor > 1.0f) {
+        factor = 1.0f;
+    }
+    return factor;
+}
+
+/* ---------------------------------------------------------------------------
+ * The moon phase lit rows (src/render/starfield.h "The moon phase lit
+ * rows", docs/specs/N64P-8-prd.yaml EPIC-4).
+ * ------------------------------------------------------------------------- */
+
+void starfield_moon_lit_rows(float illuminated_fraction, int bright_side,
+                             int radius_px, struct moon_lit_rows *out)
+{
+    float fraction;
+    int radius;
+    int lit_right;
+    int count;
+    int row;
+
+    assert(out != NULL);
+
+    /* The fraction clamp the header states, in the order that lands a NaN on
+     * the dark end: a fraction at or below 0 (and a NaN, which fails the
+     * negated test below rather than reaching the chord maths with it) takes
+     * the dark end, a fraction above 1 the full chord.  The clamp is kept
+     * here rather than left to the caller so no out-of-range fraction can
+     * ever reach a span the draw stage fills. */
+    fraction = illuminated_fraction;
+    if (!(fraction > 0.0f)) {
+        fraction = 0.0f;
+    }
+    if (fraction > 1.0f) {
+        fraction = 1.0f;
+    }
+
+    /* The radius clamp: the disc is built at least 1 px across, and never
+     * larger than the radius whose 2*r px grid still fits the 320x240 screen
+     * (STARFIELD_MOON_MAX_RADIUS_PX in the header), so the dark disc the
+     * caller draws around these spans is always on screen too. */
+    radius = radius_px;
+    if (radius < 1) {
+        radius = 1;
+    }
+    if (radius > STARFIELD_MOON_MAX_RADIUS_PX) {
+        radius = STARFIELD_MOON_MAX_RADIUS_PX;
+    }
+
+    lit_right = (bright_side != 0);
+    count = 0;
+    out->radius_px = radius;
+
+    /* The half-ellipse terminator, row by row.  The disc's centre sits on a
+     * grid corner and a pixel is a unit square, so the row at offset row
+     * covers [row, row + 1) and its centre line sits at row + 0.5: the rows
+     * run over [-radius, radius - 1], the 2*radius rows the disc covers, and
+     * every sample below is taken at a pixel centre rather than at a grid
+     * line.  On each row the disc's chord is symmetric about the centre
+     * column and half as wide as the terminator's semi-minor axis needs: the
+     * chord half-width is sqrt(r^2 - (row + 0.5)^2), and the terminator --
+     * the half-ellipse whose semi-major axis is r vertically and whose
+     * semi-minor axis is r*|2f - 1| horizontally, signed towards the dark
+     * half -- crosses the row's centre line at (1 - 2f) times that
+     * half-width.  A pixel is lit when its centre is strictly on the lit
+     * side of that crossing, so the lit columns of the row run from the
+     * first column whose centre (column + 0.5) is past the terminator to the
+     * last whose centre is inside the chord; the floor of (edge - 0.5) turns
+     * each "centre past the edge" test into the first and last such column.
+     * A row whose lit interval holds no pixel centre emits no span, which is
+     * what empties the disc near f = 0 and leaves the full chord near f = 1. */
+    for (row = -radius; row < radius; ++row) {
+        const float row_centre = (float)row + 0.5f;
+        const float chord_square = (float)(radius * radius)
+                                   - row_centre * row_centre;
+        float chord_half_width;
+        float terminator_offset;
+        int first_column;
+        int last_column;
+
+        /* Unreachable for a radius of at least 1 -- the outermost row's
+         * centre line still sits half a pixel inside the limb -- but kept so
+         * the square root can never be asked for a negative chord. */
+        if (!(chord_square > 0.0f)) {
+            continue;
+        }
+        chord_half_width = sky_sqrtf(chord_square);
+        terminator_offset = (1.0f - 2.0f * fraction) * chord_half_width;
+
+        first_column = (int)floorf(terminator_offset - 0.5f) + 1;
+        last_column = (int)floorf(chord_half_width - 0.5f);
+        if (first_column > last_column) {
+            continue;
+        }
+
+        /* The right-lit span is [first, last].  The left-lit disc is its
+         * mirror about the centre column -- but the mirror of a pixel is not
+         * the pixel of the negated offset: a pixel covers [i, i + 1) and the
+         * disc's centre sits on the grid corner, so the pixel mirroring pixel
+         * i is pixel -i - 1, its centre -i - 0.5 the mirror of i + 0.5.  The
+         * waning rows therefore negate both ends, take one away and swap
+         * them, which keeps every span at least 1 px wide and inside the same
+         * box, and lands the lit side exactly on the mirrored limb. */
+        out->rows[count].row = row;
+        if (lit_right) {
+            out->rows[count].x0 = first_column;
+            out->rows[count].x1 = last_column;
+        } else {
+            out->rows[count].x0 = -last_column - 1;
+            out->rows[count].x1 = -first_column - 1;
+        }
+        ++count;
+    }
+
+    out->count = count;
 }

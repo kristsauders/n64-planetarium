@@ -1,0 +1,263 @@
+schema_version: 1
+ticket_id: N64P-8
+artifact: interview
+status: approved
+generated_by:
+  winner_model: local/strata-flashnext-b
+  generated_at: '2026-12-06T03:34:33.994Z'
+  canonicalization: server_normalized
+questions:
+  - id: Q01
+    phase: Foundation
+    prompt: >-
+      Confirm the ticket's scope and the exact shoulder-button semantics: implement only time flow, the time/speed
+      readout, twilight gradient, magnitude-ordered star fading, and moon phase drawing while leaving existing UI and
+      data unchanged; and should R advance through 1x/60x/600x/3600x, L step the same ladder downward or run time
+      backward, both together reset only to 1x or restore the live time source, and should these controls be active only
+      in the normal sky view or also in set-time/tonight modes?
+    source: compiled
+    follow_up_round: null
+    answer_type: free_text
+    options: []
+    answer:
+      skipped: true
+      selected_option_ids: []
+      free_text: ''
+      answered_by: ai_skip
+      answered_at: ''
+  - id: Q02
+    phase: Structure
+    prompt: When accelerated time reaches the DE421 ephemeris coverage limits (1900-2050), what should happen?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: 'Clamp: stop advancing time at the boundary; speed steps still allowed but the clock sticks'
+      - id: opt2
+        label: 'Wrap: jump to the opposite end (e.g. 2050 to 1900) and continue'
+      - id: opt3
+        label: 'Freeze controls: reject further speed steps once the boundary is reached, show a warning'
+      - id: opt4
+        label: Allow out-of-range with a reduced-accuracy fallback (extrapolation or cached vectors)
+    answer:
+      skipped: false
+      selected_option_ids:
+        - opt1
+      free_text: >-
+        Clamp at the DE421 coverage boundary: time stops advancing at 1900/2050 while speed steps remain selectable (the
+        clock sticks, no out-of-range ephemeris calls). Wrapping to the opposite end produces a disorienting
+        instantaneous sky jump, and freezing controls adds state for no safety gain - clamping is the standard, simplest
+        behavior and keeps the ephemeris invariant the C core already relies on.
+      answered_by: user
+      answered_at: '2026-12-06T03:16:59.720Z'
+  - id: Q03
+    phase: Assembly
+    prompt: >-
+      For make smoke, should the existing fixed deep-night screenshot remain the only smoke frame (with checker
+      thresholds adjusted only if twilight/moon pixels deliberately shift measured counts), or should the smoke gate
+      also verify deterministic twilight and moon-phase frames?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: Keep the single deep-night frame; adjust thresholds only for intentional pixel shifts
+      - id: opt2
+        label: Add deterministic twilight and moon-phase frames as additional smoke checks
+      - id: opt3
+        label: Replace the single frame with a small set of fixed-date frames covering day, twilight, and night
+    answer:
+      skipped: false
+      selected_option_ids:
+        - opt1
+      free_text: >-
+        Keep the single fixed deep-night smoke frame; adjust the checker thresholds only where the new twilight gradient
+        / moon-phase pixels deliberately shift measured counts (documented as intentional). The ticket's own acceptance
+        is 'make smoke still passes' - the fading and phase maths get host tests, and adding deterministic
+        twilight/moon-phase smoke frames (or a fixed-date frame set) expands the gate beyond this ticket's scope; that
+        can be a follow-up if wanted.
+      answered_by: user
+      answered_at: '2026-12-06T03:16:59.720Z'
+  - id: Q01a
+    phase: Foundation
+    prompt: >-
+      The ticket says L 'does the same backwards'. Does L step the speed ladder downward (3600x → 600x → 60x → 1x) while
+      time still runs forward, or does L reverse the direction of time flow (negative speed) so the sky rewinds?
+    source: prompt_follow_up
+    follow_up_round: 1
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: L steps the ladder downward (speed magnitude), time always advances forward
+      - id: opt2
+        label: L reverses time direction (negative speed), sky rewinds
+    answer:
+      skipped: false
+      selected_option_ids:
+        - opt1
+      free_text: >-
+        L steps the speed ladder downward (3600x -> 600x -> 60x -> 1x); time always advances forward. The ticket's 'L
+        does the same backwards' parallels R's ladder steps, and the separate both-together reset (Q01b) covers
+        returning to live time; negative time flow would complicate ephemeris stepping and tonight-mode semantics for no
+        gain in step 5 part 1.
+      answered_by: user
+      answered_at: '2026-12-06T03:08:58.838Z'
+  - id: Q01b
+    phase: Foundation
+    prompt: >-
+      Pressing L and R together: should it reset speed to 1x (real-time), or should it also re-synchronize the display
+      clock to the live wall-clock time source?
+    source: prompt_follow_up
+    follow_up_round: 1
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: Reset speed to 1x only; accumulated offset preserved
+      - id: opt2
+        label: Reset speed to 1x AND snap the display clock back to live wall-clock time
+    answer:
+      skipped: false
+      selected_option_ids:
+        - opt2
+      free_text: >-
+        Reset speed to 1x AND snap the display clock back to the live wall-clock time source (the N64P-7 RTC /
+        fixed-fallback anchor). 'Return to real time' must actually show real time: after 3600x the simulated clock can
+        be far ahead, and preserving that offset would leave a fake 'real time'.
+      answered_by: user
+      answered_at: '2026-12-06T03:08:58.838Z'
+  - id: Q01c
+    phase: Foundation
+    prompt: Are the shoulder-button time controls active only in the normal sky view, or also in set-time and tonight modes?
+    source: prompt_follow_up
+    follow_up_round: 1
+    answer_type: multiple_choice
+    options:
+      - id: opt1
+        label: Normal sky view only
+      - id: opt2
+        label: Set-time mode
+      - id: opt3
+        label: Tonight mode
+    answer:
+      skipped: false
+      selected_option_ids:
+        - opt1
+      free_text: >-
+        Normal sky view only. The set-time screen edits the applied instant directly (a flowing speed would fight the
+        editor), and tonight mode keeps the sky static per N64P-7's recompute-only-on-time-change design; the ticket's
+        on-screen time/speed readout belongs to the normal view.
+      answered_by: user
+      answered_at: '2026-12-06T03:08:58.838Z'
+  - id: QFF
+    phase: Assembly
+    prompt: >-
+      Anything else to add before PRD generation? Note: the next step is an interview coverage check, which may still
+      create targeted follow-up questions if gaps are found, and there is still an interview approval step before PRD
+      drafting begins.
+    source: final_free_form
+    follow_up_round: null
+    answer_type: free_text
+    options: []
+    answer:
+      skipped: false
+      selected_option_ids: []
+      free_text: >-
+        Nothing beyond the answers above. Three pointers for PRD generation: (1) carry the Q02 decision in - time clamps
+        at the DE421 1900-2050 bounds, no wrap. (2) Frame-budget context: since N64P-6 the ROM's at-rest frames measure
+        around 930K ticks against the 781,250-tick 60 fps budget (two N64P-9 gate tests already fail on this,
+        pre-existing), so the PRD should either include re-cutting the per-frame budget or explicitly bound what
+        twilight/fading/phase work may add per frame - the ticket's 'hold 60 fps while time runs' acceptance needs
+        headroom to be meaningful. (3) Scope guard: horizon silhouette and any horizon/compass work belongs to N64P-11,
+        not this ticket; keep to the ticket's five items (speed ladder + readout, 60 fps recomputation, twilight
+        gradient with magnitude-ordered star fading, moon phase, host tests + make smoke).
+      answered_by: user
+      answered_at: '2026-12-06T03:21:30.253Z'
+  - id: CFU1
+    phase: Assembly
+    prompt: >-
+      How is the ticket's 'hold 60 fps while time runs' acceptance to be judged, given that the existing moving frames
+      already measure over the 781,250-tick 60 fps gate (README.md: 1,007,570 ticks) and
+      docs/specs/N64P-10-interview.yaml records the 781,250 / 1,562,500 tick gates as hard and not to be re-derived?
+    source: coverage_follow_up
+    follow_up_round: 1
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: >-
+          Hard gate: the time-running frame must fit 781,250 ticks, so this ticket also reduces existing per-frame cost
+          (star rotation, labels, bodies) until the moving frame passes
+      - id: opt2
+        label: >-
+          Bounded add-on: keep the gates and the pre-existing overrun as they are, but cap the ticks this ticket adds
+          per frame (twilight gradient, fading, sidereal rotation, body recompute at the few-times-per-second cadence)
+          to an explicit budget, and report measured per-speed-step frame times in README.md
+      - id: opt3
+        label: >-
+          Document only: acceptance is host tests + make smoke plus measured frame times reported in README.md for each
+          speed step, with no new tick cap and no optimisation in this ticket
+    answer:
+      skipped: false
+      selected_option_ids:
+        - opt2
+      free_text: >-
+        opt2 - bounded add-on. Rationale: opt1 would expand this feature ticket (time flow + daylight) into a
+        performance rework of existing features, beyond its stated goal; opt3 leaves 'hold 60 fps while time runs'
+        unjudgeable. Under opt2 the PRD sets an explicit per-frame budget for what THIS ticket adds (twilight gradient,
+        magnitude-ordered fading, per-frame sidereal rotation via the cached basis, body recompute at the
+        few-times-per-second cadence) and README.md reports measured frame times for each speed step, so the acceptance
+        is checkable without re-deriving the hard gates. The pre-existing moving-frame overrun (~1,007,570 ticks vs
+        781,250, already flagged by two failing N64P-9 gate tests) stays as-is and belongs to a dedicated follow-up
+        optimisation ticket, which the user has been advised to create.
+      answered_by: user
+      answered_at: '2026-12-06T03:34:33.993Z'
+follow_up_rounds:
+  - round_number: 1
+    source: prom4
+    question_ids:
+      - Q01a
+      - Q01b
+      - Q01c
+  - round_number: 1
+    source: coverage
+    question_ids:
+      - CFU1
+summary:
+  goals:
+    - Shoulder-button speed ladder (R forward through 1x/60x/600x/3600x, L downward) in the normal sky view only
+    - On-screen time and speed readout in the normal sky view
+    - Both-buttons-together resets speed to 1x and snaps clock to live wall-clock time
+    - >-
+      60 fps sky recomputation: precomputed star vectors rotated by sidereal time per frame, Sun/Moon/planets recomputed
+      at most a few times per second
+    - Twilight background gradient following the N64P-2 twilight classes (day, civil, nautical, astronomical, night)
+    - Magnitude-ordered star fading as the sky brightens (faint stars disappear first)
+    - Moon phase drawing with correct illuminated fraction and bright limb orientation
+    - Host tests for speed steps, fading maths, and phase drawing maths
+    - make smoke still passes
+  constraints:
+    - Time clamps at DE421 1900-2050 boundaries; no wrap, no out-of-range ephemeris calls
+    - Single-precision float math on console (float, sinf, cosf)
+    - >-
+      Existing at-rest frame time is approximately 930K ticks against the 781,250-tick 60 fps budget (pre-existing
+      overrun); PRD must bound what new twilight/fading/phase work may add per frame
+    - Single deep-night smoke frame retained; checker thresholds adjusted only for intentional pixel shifts
+    - Time-flow controls active only in normal sky view, not in set-time or tonight modes
+  non_goals:
+    - Negative time flow or sky rewinding (L only steps speed magnitude downward)
+    - Wrapping the clock at ephemeris boundaries
+    - Deterministic twilight or moon-phase smoke frames beyond the existing single frame
+    - Horizon silhouette or compass work (belongs to N64P-11)
+    - Changing set-time or tonight mode behaviour
+  final_free_form_answer: >-
+    Nothing beyond the answers above. Three pointers for PRD generation: (1) carry the Q02 decision in - time clamps at
+    the DE421 1900-2050 bounds, no wrap. (2) Frame-budget context: since N64P-6 the ROM's at-rest frames measure around
+    930K ticks against the 781,250-tick 60 fps budget (two N64P-9 gate tests already fail on this, pre-existing), so the
+    PRD should either include re-cutting the per-frame budget or explicitly bound what twilight/fading/phase work may
+    add per frame - the ticket's 'hold 60 fps while time runs' acceptance needs headroom to be meaningful. (3) Scope
+    guard: horizon silhouette and any horizon/compass work belongs to N64P-11, not this ticket; keep to the ticket's
+    five items (speed ladder + readout, 60 fps recomputation, twilight gradient with magnitude-ordered star fading, moon
+    phase, host tests + make smoke).
+approval:
+  approved_by: user
+  approved_at: '2026-12-06T04:08:43.370Z'

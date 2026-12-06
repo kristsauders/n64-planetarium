@@ -192,6 +192,33 @@ float skytime_normalize_deg(float angle_degrees);
  * finite. */
 float skytime_normalize_hours(float hours);
 
+/* The four rungs of the shoulder-button time-speed ladder, in index order:
+ * 1x (live time), 60x, 600x and 3600x.  Speed is a magnitude: time never runs
+ * backward, L steps the ladder downward and no rung is negative.
+ * RANGE calendar: the instants the ladder drives stay inside the DE421
+ * 1900-2050 window -- JD 2415020.5 through 2469807.5 -- that
+ * skytime_advance_jd clamps to. */
+extern const float skytime_speed_steps[4];
+
+/* One D-pad press on the speed ladder: direction +1 (R) steps up a rung, -1
+ * (L) steps down, 0 leaves the rung unchanged.  Returns the next index,
+ * clamped into [0, 3]: stepping up from the 3600x rung stays at 3600x and
+ * stepping down from the 1x rung stays at 1x.  The returned index is a
+ * computed rung, never a status code. */
+int skytime_speed_index_step(int index, int direction);
+
+/* Stays double: JD spacing at 2.4e6 -- the reason the whole time layer is
+ * double.  skytime_advance_jd returns jd + speed * delta_seconds / 86400
+ * clamped into [min_jd, max_jd], so the clock sticks at a bound instead of
+ * wrapping past it.  Speed is a magnitude: the advance only ever moves
+ * forward, time never runs backward.
+ * RANGE calendar: min_jd and max_jd must bound the DE421 1900-2050 window the
+ * committed element table was fitted to (JD 2415020.5 through 2469807.5,
+ * 1900-01-01 through 2050-01-01 inclusive); the result is always inside them.
+ * RANGE finite angles: jd, speed and delta_seconds must be finite, and
+ * min_jd <= max_jd. */
+double skytime_advance_jd(double jd, float speed, float delta_seconds, double min_jd, double max_jd);
+
 /* Builds one frame's struct sky_time from a broken-down UTC calendar date and
  * a site: jd and t_centuries as double, gmst_hours and lst_hours as float.
  * RANGE calendar: the calendar fields obey the same 1900 through 2050 range as
@@ -225,6 +252,24 @@ float sky_us_eastern_offset_hours(const struct sky_local_time *local);
  * DST is off, must be finite. */
 double skytime_jd_from_local(const struct sky_local_time *local,
                              float base_offset_hours);
+
+/* Stays double: JD spacing -- a float32 Julian date near 2.4e6 resolves
+ * 0.25 day, hours of error -- and the instant this reads is the double JD the
+ * frame clock carries.  The JD-to-local readout step, the inverse of
+ * skytime_jd_from_local for every instant its map reaches: the base offset and
+ * the 2026-2030 DST rule of src/sky/localtime.c decide the applied offset, so
+ * a local reading converts to a JD and back to the same fields.  Where the
+ * wall clock is ambiguous or missing an hour, or the instant falls in the hour
+ * the rule's map skips after the fall-back, the fields are the civil reading
+ * the site's clock shows then.  A clamped instant -- the JD skytime_advance_jd
+ * sticks at a DE421 bound -- converts as given, to fields that may name a day
+ * or a year outside the accepted range: the civil reading of that instant is
+ * still the reading.
+ * RANGE finite angles: jd and base_offset_hours must be finite.  The fields
+ * filled into out are a real civil reading -- month 1-12, day a real day of
+ * that month, hour 0-23, minute and second 0-59 -- for any finite jd. */
+void sky_local_time_from_jd(double jd, float base_offset_hours,
+                            struct sky_local_time *out);
 
 /* The set-time editor's field steps: each steps one field of local by whole
  * steps -- one D-pad press is one step -- and wraps it inside the field's

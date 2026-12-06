@@ -83,6 +83,13 @@ GUARD_TOKENS = ("goto", "setjmp", "longjmp", "abort", "exit")
 # status code or an error enum: the library reports nothing, it computes.
 ALLOWED_PUBLIC_RETURNS = ("void", "float", "double", "const char *")
 
+# The one public integer return the N64P-8 PRD decides on (docs/specs/
+# N64P-8-prd.yaml api_contracts): the speed-ladder index step hands back a
+# computed rung index clamped to 0..3, never a status, and rom/main.c holds
+# only the index.  Named here so the rule stays closed for every other entry
+# point.
+PUBLIC_INTEGER_RETURNS = ("skytime_speed_index_step",)
+
 PLANET_NAMES = (
     "mercury",
     "venus",
@@ -555,9 +562,12 @@ def test_every_public_definition_is_declared_in_sky_h():
 
 
 def test_no_public_entry_point_returns_a_status_code_or_integer():
-    """A public return is always a computed value: never int, never a status, never an enum."""
+    """A public return is always a computed value: never int, never a status, never an enum.
+    The PRD-decided speed-ladder index step is the one named exception."""
     offenders = []
     for path, record in _public_signatures():
+        if record["name"] in PUBLIC_INTEGER_RETURNS and _integer_return(record["return"]):
+            continue
         if _public_return_kind(record["return"]) is None:
             offenders.append(
                 "{}:{}: {} {}(...)".format(
@@ -571,15 +581,18 @@ def test_no_public_entry_point_returns_a_status_code_or_integer():
 
 
 def test_only_internal_helpers_take_an_integer_return_type():
-    """Integer returns survive only inside a unit, where the caller can read the body."""
+    """Integer returns survive only inside a unit, where the caller can read the body.
+    The PRD-decided speed-ladder index step is the one named exception."""
     offenders = []
     for path in _sky_paths():
         for record in _signatures(path):
             returned = record["return"]
             if _integer_return(returned) is None and not returned.startswith("enum"):
                 continue
-            kind = "integer" if _integer_return(record["return"]) else "enum"
+            kind = "integer" if _integer_return(returned) else "enum"
             if not record["static"]:
+                if kind == "integer" and record["name"] in PUBLIC_INTEGER_RETURNS:
+                    continue
                 offenders.append(
                     f"{path.relative_to(ROOT)}:{record['line']}: {kind} return "
                     f"{record['return']} {record['name']} is not static"
@@ -597,6 +610,8 @@ def test_an_internal_integer_return_is_a_computed_value_or_an_assert_trap():
         for record in _signatures(path):
             if _integer_return(record["return"]) is None:
                 continue
+            if record["brace_at"] is None:
+                continue  # a sky.h declaration has no body to check
             body = _body(path, record)
             for match in _INT_LITERAL_RETURN_RE.finditer(body):
                 if "assert(" not in body[: match.start()]:

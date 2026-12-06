@@ -81,6 +81,19 @@ CFLAGS += -DLINES_DEFAULT=$(LINES)
 UTC_OFFSET ?= -5
 CFLAGS += -DSKY_UTC_OFFSET_DEFAULT=$(UTC_OFFSET)
 
+# The starting rung of the shoulder-button time-speed ladder, for measurement only
+# (docs/specs/N64P-8-prd.yaml's Decision): the rung index 0..3 selects the speed the
+# session opens at -- 0 = 1x (live time), 1 = 60x, 2 = 600x, 3 = 3600x, the rungs of
+# src/sky/sky.h's skytime_speed_steps -- so `make smoke TIME_SPEED=<rung>` (or
+# `make -C rom TIME_SPEED=<rung>`, or `make rom TIME_SPEED=<rung>` from this repository's
+# root, which hands the command-line variable down through $(MAKE) -C rom) measures a
+# running frame deterministically, with no controller press on an emulated console
+# mid-capture.  The default is 0, the live-time rung the session opens in today, so
+# `make rom` builds the ROM it always built.  Like the knobs above it travels in CFLAGS
+# rather than in a recipe, where n64.mk's %.z64 rule would miss it.
+TIME_SPEED ?= 0
+CFLAGS += -DSKY_TIME_SPEED_DEFAULT=$(TIME_SPEED)
+
 # rom/main.c reports its startup stages with debugf, which debug.h turns into the
 # no-op macro only when NDEBUG is defined.  n64.mk's console flags are
 # -DN64 -O2 -Wall -Werror (n64.mk:84) and no -DNDEBUG, and this file adds no
@@ -128,9 +141,21 @@ $(BUILD_DIR)/utc_offset.flags: FORCE
 	printf 'SKY_UTC_OFFSET_DEFAULT=%s\n' '$(UTC_OFFSET)' > $@.new; \
 	if cmp -s $@ $@.new 2>/dev/null; then rm -f $@.new; else mv $@.new $@; fi
 
+# The same arrangement for the time-speed knob: without it, `make rom TIME_SPEED=2`
+# straight after a default build would find every $(BUILD_DIR)/%.o up to date, relink
+# the objects compiled with -DSKY_TIME_SPEED_DEFAULT=0 and call the result a 600x ROM.
+# One stamp per knob, like the three above rather than one file holding all four values,
+# so a build that changes only one knob rebuilds because of the stamp that changed and
+# leaves the other stamps' contents alone.
+$(BUILD_DIR)/time_speed.flags: FORCE
+	@mkdir -p $(BUILD_DIR); \
+	printf 'SKY_TIME_SPEED_DEFAULT=%s\n' '$(TIME_SPEED)' > $@.new; \
+	if cmp -s $@ $@.new 2>/dev/null; then rm -f $@.new; else mv $@.new $@; fi
+
 $(obj): $(BUILD_DIR)/sim_pan.flags
 $(obj): $(BUILD_DIR)/lines.flags
 $(obj): $(BUILD_DIR)/utc_offset.flags
+$(obj): $(BUILD_DIR)/time_speed.flags
 
 $(BUILD_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)

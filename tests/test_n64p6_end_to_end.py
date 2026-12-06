@@ -422,11 +422,31 @@ def test_the_fixed_instant_is_one_contract_across_the_rom_the_harness_and_the_sp
     # g_fixed_source branch, still reading the six SKY_* defines, and the
     # fallback instant remains N64P-3's fixed instant -- still the instant the
     # render harness builds its rows at and the N64P-6 spec records.
+    # Decision (N64P-8 restating this gate's harness side, on top of the
+    # N64P-7 restatement above): N64P-8 fuses the sidereal rotation into the
+    # per-frame star projection, and its render-harness parity section builds
+    # two instants -- the fixed instant the ROM's table is frozen at, and the
+    # later instant one sidereal hour on that the rotation turns the frozen
+    # vectors to.  The fixed-instant contract is unchanged, so the harness side
+    # of the gate now pins the harness's two committed instants: the ROM's
+    # fixed instant and the parity section's later instant.  A harness that
+    # moved its fixed clock, a ROM that redefined the fallback night or a spec
+    # that recorded another instant would still place the same bodies in a
+    # different sky and fail here.
     rom = _rom_instant()
     harness = _harness_instants()
-    assert all(instant == rom for instant in harness), (
-        f"tests/c/render_main.c builds {sorted(set(harness))}, the ROM's SKY_* "
-        f"defines are {rom}"
+    # The sidereal parity section's later instant: the fixed instant advanced
+    # one solar hour, the instant tests/c/render_main.c's parity rows turn the
+    # frozen star vectors to.
+    parity_later = (2026, 11, 29, 4, 0, 0)
+    assert rom in harness, (
+        f"tests/c/render_main.c builds no instant at the ROM's SKY_* defines "
+        f"{rom}; it builds {sorted(set(harness))}"
+    )
+    assert all(instant in (rom, parity_later) for instant in harness), (
+        f"tests/c/render_main.c builds {sorted(set(harness))}, which is neither "
+        f"the ROM's fixed instant {rom} nor the sidereal parity's later instant "
+        f"{parity_later}"
     )
 
     code = _strip_c_comments(_read(ROM_MAIN))

@@ -22,6 +22,10 @@
  * DUT1 = 0.0 policy), so no libc time function, no leap-second table and no
  * zone database is consulted -- which is also why this file includes no OS
  * header, only <math.h> for floor/fmod.
+ *
+ * The N64P-8 speed ladder and its clamped JD advance extend this layer with
+ * pure arithmetic (the section before the once-per-frame build); they add no
+ * second call path and no double of their own beyond the JD layer's.
  */
 
 #include <math.h>
@@ -184,6 +188,54 @@ float skytime_normalize_hours(float hours) {
         wrapped = 0.0f;
     }
     return wrapped;
+}
+
+/* ---------------------------------------------------------------------------
+ * The time-speed ladder and its clamped JD advance (N64P-8).  Pure arithmetic
+ * on top of the frame build: the four rungs of the shoulder-button ladder, the
+ * one-press index step with its 0..3 clamp, and the per-frame advance that
+ * sticks at the DE421 window instead of wrapping past it.  Speed is a
+ * magnitude -- time never runs backward -- so no rung is negative, L steps the
+ * ladder downward, and the advance only ever moves forward.
+ * ------------------------------------------------------------------------- */
+
+/* The four rungs of the speed ladder, in index order: 1x (live time), 60x,
+ * 600x and 3600x.  rom/main.c holds only the index; the ladder lives here so
+ * the host tests cover it (docs/specs/N64P-8-prd.yaml). */
+const float skytime_speed_steps[4] = {1.0f, 60.0f, 600.0f, 3600.0f};
+
+/* One D-pad press on the ladder: direction +1 (R) steps up a rung, -1 (L)
+ * steps down, 0 leaves the rung unchanged.  The result clamps into [0, 3], so
+ * stepping up from the 3600x rung stays at 3600x and stepping down from the
+ * 1x rung stays at 1x. */
+int skytime_speed_index_step(int index, int direction) {
+    int next = index + direction;
+    if (next < 0) {
+        next = 0;
+    }
+    if (next > 3) {
+        next = 3;
+    }
+    return next;
+}
+
+/* The per-frame advance: jd + speed * delta_seconds / 86400, clamped into
+ * [min_jd, max_jd] -- the DE421 window the caller passes, JD 2415020.5 through
+ * 2469807.5 (1900-01-01 through 2050-01-01) -- so the clock sticks at a bound
+ * instead of wrapping past it.  Speed is a magnitude: the advance only ever
+ * moves forward, time never runs backward.
+ * RANGE calendar: min_jd and max_jd must bound the DE421 1900-2050 window;
+ * RANGE finite angles: jd, speed and delta_seconds must be finite. */
+double skytime_advance_jd(double jd, float speed, float delta_seconds, double min_jd, double max_jd) { /* double: JD spacing at 2.4e6 */
+    double advanced = jd + (double)speed * (double)delta_seconds /* double: JD spacing at 2.4e6 */
+                    / SKYTIME_SECONDS_PER_DAY;
+    if (advanced < min_jd) {
+        return min_jd;
+    }
+    if (advanced > max_jd) {
+        return max_jd;
+    }
+    return advanced;
 }
 
 /* ---------------------------------------------------------------------------
