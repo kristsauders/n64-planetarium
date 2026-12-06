@@ -271,8 +271,13 @@ def test_sky_header_ranges_bind_to_the_declarations_they_name() -> None:
     calendar_blocks = [block for block in blocks if "calendar" in block and "2050" in block]
     assert calendar_blocks, "no range comment binds the calendar range to the time entry points"
     for block in calendar_blocks:
-        assert "skytime_jd_from_utc" in block or "sky_time_build" in block, (
-            "the calendar range must name skytime_jd_from_utc or sky_time_build"
+        assert (
+            "skytime_jd_from_utc" in block
+            or "sky_time_build" in block
+            or "skytime_advance_jd" in block
+        ), (
+            "the calendar range must name skytime_jd_from_utc, sky_time_build "
+            "or skytime_advance_jd"
         )
 
 

@@ -41,8 +41,9 @@
  *
  * All per-frame, per-star math is single precision (float).  double stays in
  * the time layer -- src/sky/time.c and src/sky/localtime.c -- and in the JD
- * locals of the boot time-source resolution and the once-per-60-frames clock
- * poll below, none of it reached by an idle frame.
+ * locals of the boot time-source resolution, the running clock's per-frame
+ * advance, the once-per-60-frames clock poll, the set-time apply and the
+ * readout refreshes between them, none of it reached by an idle frame.
  */
 
 #include <libdragon.h>
@@ -222,6 +223,26 @@ static struct constellation_endpoint g_segment_endpoints[2 * CONSTELLATIONS_MAX_
  * enough that the stars drawn over it after this stage still read as points. */
 #define STARS_LINE_HALF_WIDTH 0.5f
 
+/* The rotation cadence the added-work budget forces (docs/specs/N64P-8-prd.yaml
+ * EPIC-2 / US-2's 156,250-tick bound, measured with the stage line's added_ticks
+ * field): the running pass that rotates and re-projects the kept star vectors
+ * costs about 466 ticks a star -- the per-frame sinf/cosf pair inside
+ * starfield_rotate_around_axis and the projection's two divisions on top of the
+ * Rodrigues form -- so rotating all 4161 kept stars every running frame measures
+ * about 1.94M added ticks, thirteen times the budget, and no cull of the pass
+ * fits either: the 796 stars the opening view draws alone cost about 370k
+ * ticks to rotate and project.  The pass therefore rotates one cadence-th of
+ * the kept stars per frame, round-robin from g_rotate_phase, which is the
+ * bead's "lower the recompute cadence" cut-back: the measured added work stays
+ * at or under the budget at every speed rung.  The price is written down here
+ * because it is a behaviour change: a star's drawn place is the place its last
+ * update computed and can be up to cadence frames old -- a sub-pixel lag at the
+ * 1x and 60x rungs, a few degrees at 600x, and a visible step at 3600x, where
+ * the sky itself turns a fraction of a degree every frame and no cadence that
+ * fits the budget keeps the sweep smooth.  The cadence is a power of two so the
+ * stride loop and the phase wrap need no division. */
+#define STARS_ROTATE_CADENCE 64
+
 /* Whether the frame queues the stick figures at all: the state of the C-down toggle,
  * on by default so the opening view is the line-drawn field docs/PLAN.md describes
  * before a single button is pressed (docs/specs/N64P-5-prd.yaml's reliability
@@ -293,6 +314,137 @@ static int g_label_tier = LABEL_TIER_ALL;
 #define SKY_UTC_OFFSET_DEFAULT (-5.0f)
 #endif
 
+/* The starting rung of the shoulder-button time-speed ladder, for measurement only
+ * (docs/specs/N64P-8-prd.yaml's Decision): the build knob rom/Makefile names TIME_SPEED
+ * (its own default 0, the live-time rung), fed to the console build as
+ * -DSKY_TIME_SPEED_DEFAULT, so `make smoke TIME_SPEED=3` opens the session at the 3600x
+ * rung and measures a running frame deterministically.  The #ifndef fallback is for a
+ * compile that never saw rom/Makefile, exactly like SKY_UTC_OFFSET_DEFAULT's above, so
+ * the default build carries rung 0 either way. */
+#ifndef SKY_TIME_SPEED_DEFAULT
+#define SKY_TIME_SPEED_DEFAULT 0
+#endif
+
+/* The ladder rung the session is at: the build knob's value the session opens
+ * on, and the rung the R/L shoulder control in the frame loop steps with
+ * skytime_speed_index_step (src/sky/sky.h) -- one press is one rung, clamped
+ * into [0, 3] by the library's own step, so stepping up from 3600x stays at
+ * 3600x and stepping down from 1x stays at 1x -- and that the L+R live-time
+ * reset returns to rung 0, the live-time rung.  The speed the rung names is
+ * skytime_speed_steps[index]: the running clock advances by it and the
+ * readout line prints the rung's speed tag out of that same table, so the tag
+ * on screen is the ladder's own rung value and never a second copy of it
+ * (docs/specs/N64P-8-prd.yaml's Decision: the ladder and its step/clamp logic
+ * live in src/sky/time.c so the host tests cover them, and rom/main.c holds
+ * only the index, never a duplicated list of the rungs). */
+static int g_time_speed_index = SKY_TIME_SPEED_DEFAULT;
+
+/* The running-clock state docs/specs/N64P-8-prd.yaml's data_model names beside
+ * the speed index, declared here together because all of it is the state the
+ * speed ladder's running clock carries and the 4 Hz recompute refreshes, and
+ * all of it is written and read by the steps of this ticket that follow the
+ * ladder control: the scrubbed flag by the ladder's single-bit step branches
+ * and the live-time reset, the frozen sidereal angle by the per-frame star
+ * rotation, and the sun altitude and the moon's phase state by the phase-state
+ * step of the recompute chain below.  None of them carries the unused
+ * attribute any more: every one has the lines of the program that write or
+ * read it -- the console build runs -Wall -Werror, so a static no line of the
+ * program mentions would fail it -- and the readers of the sun altitude and
+ * the moon's phase state (the twilight ramp and the per-star fade of EPIC-3,
+ * the phase-shaded moon disc of EPIC-4) read what the chain records when they
+ * land. */
+
+/* The scrubbed flag: 1 while the instant the sky is built at is a scrubbed
+ * one -- the frame clock has carried it past the live source with the speed
+ * ladder -- and 0 while the session runs on the live source.  Any manual step
+ * on the ladder, R or L, marks it, so the clock poll's RTC application is
+ * suspended from the first rung the session moves under manual control
+ * (docs/specs/N64P-8-prd.yaml's Decision: the poll never fights a scrubbed
+ * instant), and the live-time reset the L+R both-bits press runs clears it,
+ * re-anchors the session to the boot source and resumes the poll. */
+static int g_scrubbed;
+
+/* The sidereal angle the kept star draw vectors were frozen at: the freeze
+ * anchor of the per-frame rotation docs/specs/N64P-8-prd.yaml's Decision
+ * names -- while the speed ladder runs, the frame rotates those precomputed
+ * vectors around the north celestial pole axis by the sidereal angle accrued
+ * since this freeze instead of re-running any star position entry point, so
+ * the anchor is the sidereal angle of the instant the table was built at.
+ * sky_precompute records g_time.lst_hours into it every time the chain builds
+ * the table -- the recompute re-freezes it with the newest vectors, so the
+ * angle the frame accrues is always the one since the table on screen -- and
+ * view_cache_refresh's running pass reads it as the other end of the accrued
+ * angle, in hours, the projection pass turning the delta into degrees at the
+ * 15 degrees an hour of sidereal time names. */
+static float g_frozen_sidereal_angle;
+
+/* The north celestial pole axis the per-frame rotation turns the frozen star
+ * vectors around: the site-frame direction of the pole, built once at boot by
+ * starfield_unit_vector(observer.latitude_degrees, 0.0f) -- altitude = the
+ * observer's latitude, azimuth north, the direction docs/specs/N64P-8-prd.yaml
+ * EPIC-2's Decision fixes the axis at, and never hand-computed from sin/cos
+ * components -- and read unchanged by every frame.  Static and aligned like
+ * the tables above, because the frame loop allocates nothing. */
+static struct star_unit_vector g_pole_axis __attribute__((aligned(8)));
+
+/* The round-robin phase of the rotation cadence above: the running pass rotates
+ * the kept stars whose index is congruent to this phase modulo
+ * STARS_ROTATE_CADENCE, and moves the phase on by one every running frame, so
+ * every kept star is rotated once per cadence frames and no star is ever
+ * rotated twice in a row.  File scope like the pole axis, because the frame
+ * loop allocates nothing and the phase has to carry from frame to frame. */
+static int g_rotate_phase;
+
+/* The latest recomputed sun altitude: the geometric Sun altitude in degrees at
+ * the applied instant, written at every recompute by sky_phase_state_refresh
+ * below for the twilight background ramp and the per-star fade to read
+ * (docs/specs/N64P-8-prd.yaml's EPIC-3), rather than re-derived per frame --
+ * no star, sun or moon position entry point runs per frame while time runs
+ * (the PRD's performance constraint). */
+static float g_sun_altitude_degrees;
+
+/* The Moon's illuminated fraction and bright-limb side, written at every
+ * recompute by sky_phase_state_refresh below for the phase-shaded disc to
+ * draw (docs/specs/N64P-8-prd.yaml's EPIC-4): the fraction the lit area
+ * matches, and the side of the disc the bright limb faces -- the limb facing
+ * the Sun, derived from the Sun-Moon position angle the PRD's Decision names
+ * -- so a waxing and a waning quarter light the correct side. */
+static float g_moon_illuminated_fraction;
+static int g_moon_bright_side;
+
+/* The lit rows the phase-shaded Moon disc is drawn from, rebuilt by
+ * starfield_moon_lit_rows wherever draw_bodies draws the Moon from the phase
+ * state above (docs/specs/N64P-8-prd.yaml EPIC-4).  File scope and aligned like
+ * every other table here, because the frame loop allocates nothing, and sized by
+ * the helper's own bound of 2 * STARFIELD_MOON_MAX_RADIUS_PX spans (src/render/
+ * starfield.h). */
+static struct moon_lit_rows g_moon_rows __attribute__((aligned(8)));
+
+/* The DE421 JD bounds the speed ladder's clamped advance sticks at, computed
+ * once at boot from skytime_jd_from_utc (docs/specs/N64P-8-prd.yaml's US-1:
+ * "the DE421 JD bounds come from skytime_jd_from_utc once at boot"): the
+ * 1900-01-01 and 2050-01-01 midnights src/sky/sky.h's RANGE calendar fixes as
+ * the window the committed element table was fitted to (JD 2415020.5 through
+ * 2469807.5), the years SKY_RTC_YEAR_MIN and SKY_RTC_YEAR_MAX name for the
+ * library calendar's bounds.  skytime_advance_jd clamps the per-frame advance
+ * into them, so the clock sticks at a bound instead of wrapping past it and no
+ * out-of-range ephemeris call is ever made (the PRD's reliability constraint);
+ * the advance that reads them lands with the running clock, so both carry the
+ * double of the JD layer with their reason comment. */
+static double g_de421_min_jd; /* double: JD spacing at 2.4e6 */
+static double g_de421_max_jd; /* double: JD spacing at 2.4e6 */
+
+/* The EPIC-2 throttle of the running clock docs/specs/N64P-8-prd.yaml's
+ * EPIC-1 / US-1 names: how many frames of a changed jd pass between two dirty
+ * markings -- 15, the 4 Hz cadence the PRD's Decision sets for the recompute
+ * while time runs ("a 15-frame counter sets g_sky_dirty while running"), at
+ * any frame rate the ladder drives.  The counter is file-scope state like the
+ * dirty flag it marks, so the frame loop allocates nothing, and it counts only
+ * the frames whose jd actually moved: a clock stuck at a DE421 bound has an
+ * instant no recompute would change, and a stuck instant marks nothing. */
+#define SKY_RUN_RECOMPUTE_FRAMES 15
+static int g_run_recompute_frames;
+
 /* The one instant, built at boot -- by time_source_boot from the RTC reading
  * when a hardware clock answered, or by sky_precompute's fixed-source branch
  * from the SKY_* defines above -- rebuilt only when the applied time changes
@@ -340,17 +492,36 @@ static int g_time_source_error = RTC_ESUCCESS;
  * only, never the define. */
 static float g_session_offset_hours = SKY_UTC_OFFSET_DEFAULT;
 
-/* The applied instant's own fields, what the readout line and the stage log
- * name beside the source: the wall-calendar fields the night was built from --
- * the RTC reading's local fields on the hardware path, the SKY_* defines on
- * the fixed one -- plus the offset in hours actually applied to build it (the
- * library's -4 inside the DST window, the session offset on the RTC path
- * everywhere else, and zero on the fixed one, which sky_time_build builds from
- * the SKY_* fields with skytime_jd_from_utc and no offset at all) and the DST
- * state that offset comes from. */
+/* The applied instant's own fields, what the stage log names beside the
+ * source: the wall-calendar fields the night was built from -- the RTC
+ * reading's local fields on the hardware path, the SKY_* defines on the fixed
+ * one -- plus the offset in hours actually applied to build it (the library's
+ * -4 inside the DST window, the session offset on the RTC path everywhere
+ * else, and zero on the fixed one, which sky_time_build builds from the
+ * SKY_* fields with skytime_jd_from_utc and no offset at all) and the DST
+ * state that offset comes from.  The offset and the DST state are also the
+ * two of them the readout line prints beside the source; the line's date and
+ * time fields are not these, they are the civil reading below, because the
+ * running clock moves the instant these fields were taken at. */
 static struct sky_local_time g_applied_local;
 static float g_applied_offset_hours;
 static int g_applied_dst;
+
+/* The readout line's own civil reading: the applied instant's local fields,
+ * the struct sky_local_time docs/specs/N64P-8-prd.yaml's data_model reuses
+ * as the JD-to-calendar helper's output shape, filled by
+ * sky_local_time_from_jd from the instant g_time carries and the session UTC
+ * offset -- not from the boot reading's own fields, because the running clock
+ * moves the instant every frame the speed ladder drives it and the readout
+ * has to follow it.  readout_local_refresh below refills it wherever the
+ * applied instant changes: the boot resolution's RTC path, the fixed-source
+ * build, the running clock's per-frame advance -- so a clamped instant keeps
+ * the fields of the bound it stuck at, the reading skytime_advance_jd
+ * returned -- the clock poll's application and the set-time screen's apply.
+ * The stage log keeps naming g_applied_local's fields: the log reports the
+ * instant the tables were built at, and the readout reports the instant's
+ * civil reading now. */
+static struct sky_local_time g_readout_local;
 
 /* ---------------------------------------------------------------------------
  * The recompute state docs/specs/N64P-7-prd.yaml EPIC-4 names: the sky stamp,
@@ -715,6 +886,22 @@ static int g_view_cache_valid;
  *           after rdpq_detach_show.  On a measurement frame this total includes the
  *           rspq_wait the rdp stage needed; the cpu/rdp/text stages alone do not.
  *
+ * The added field is not a stage window of its own but a sum of the four windows
+ * docs/specs/N64P-8-prd.yaml EPIC-2 / US-2 bounds this ticket's addition with,
+ * each taken with a TICKS_READ pair around the work it names and accumulated into
+ * g_ticks_added from inside the stage that runs it, the accumulator reset once per
+ * frame ahead of the first window:
+ *
+ *   added-- the sidereal rotation and projection pass (the running half of
+ *           view_cache_refresh, which only the speed ladder reaches), the per-star
+ *           fade scaling (the starfield_star_fade call and the channel scaling of
+ *           draw_stars, windowed per star on both the drawn and the vanished path),
+ *           the twilight colour (the starfield_twilight_rgb call) and the moon
+ *           phase strips (the whole of draw_moon_disc, which replaced the Moon's
+ *           single marker rectangle).  It is printed appended after the existing
+ *           fields so a reader of the older shape keeps reading the old ones, and
+ *           it is the number the 156,250-tick added-work budget is judged on.
+ *
  * The line is rate-limited to one per second of CPU ticks by comparing
  * TICKS_SINCE(g_tick_last_timing_log) with TICKS_PER_SECOND (n64sys.h:233) before
  * anything is logged: debugf itself writes over the emulator channel, so a line
@@ -733,6 +920,13 @@ static int g_view_cache_valid;
  *   stage: frame timing: cpu_ticks=<long> cpu_ms=<long> proj_ticks=<long> proj_ms=<long>
  *            rdp_ticks=<long> rdp_ms=<long> text_ticks=<int> text_ms=<int>
  *            total_ticks=<int> total_ms=<int> delta_ms=<float>
+ *            added_ticks=<long> added_ms=<long>
+ *
+ * The added_ticks/added_ms pair is appended after the fields above -- the shape
+ * docs/specs/N64P-9-prd.yaml's log parsing reads ends at delta_ms -- and carries
+ * the sum of this ticket's four added-work windows (the rotation-and-projection
+ * pass, the per-star fade scaling, the twilight colour and the moon phase strips)
+ * in the same raw-ticks-and-TICKS_TO_MS shape as the stages.
  *
  * The ticks are the raw counter distances; the *_ms values are those ticks through
  * TICKS_TO_MS, which is whole milliseconds (integer division of ticks by
@@ -745,7 +939,7 @@ static int g_view_cache_valid;
 #define STAGE_LOG_TIMING_FORMAT                                                     \
     "%s: cpu_ticks=%ld cpu_ms=%ld proj_ticks=%ld proj_ms=%ld rdp_ticks=%ld "       \
     "rdp_ms=%ld text_ticks=%ld text_ms=%ld total_ticks=%ld total_ms=%ld "          \
-    "delta_ms=%.3f\n"
+    "delta_ms=%.3f added_ticks=%ld added_ms=%ld\n"
 
 /* The tick the last timing line was measured at: the gate above compares every
  * frame against it and moves it to that frame's own start tick when it logs, so
@@ -764,6 +958,14 @@ static int32_t g_ticks_proj;
 static int32_t g_ticks_rdp;
 static int32_t g_ticks_text;
 static int32_t g_ticks_total;
+
+/* The sum of this ticket's four added-work windows -- the running rotation and
+ * projection pass, the per-star fade scaling, the twilight colour and the moon
+ * phase strips -- accumulated with TICKS_DISTANCE sums from inside the stages
+ * that run them and reset once per frame by the frame loop ahead of the first
+ * window (docs/specs/N64P-8-prd.yaml EPIC-2 / US-2's 156,250-tick budget is
+ * judged on it). */
+static int32_t g_ticks_added;
 
 /* ---------------------------------------------------------------------------
  * The simulated pan: measuring the frame loop while the view moves.
@@ -1114,6 +1316,24 @@ static int64_t sky_jd_minute_key(double jd)
     return (int64_t)(jd * 1440.0);
 }
 
+/* One refresh of the readout's civil reading: sky_local_time_from_jd splits
+ * the applied instant g_time carries against the session UTC offset -- the
+ * base offset and the 2026-2030 DST rule of src/sky/localtime.c deciding the
+ * applied offset, the contract src/sky/sky.h states for the helper -- and
+ * writes the whole-second civil fields into g_readout_local, the reading the
+ * (8, 24) line prints.  The double JD stays in this call's argument, the
+ * time layer's own domain; what lands in the static are the whole-second
+ * ints the console prints.  The refresh runs only where the applied instant
+ * changed -- the boot resolution's RTC path, the fixed-source build, the
+ * running clock's advance, the clock poll's application and the set-time
+ * apply -- so an idle frame reaches no double arithmetic here, the rule the
+ * JD locals of this file are held to. */
+static void readout_local_refresh(void)
+{
+    sky_local_time_from_jd(g_time.jd, /* double: JD spacing at 2.4e6 */
+                           g_session_offset_hours, &g_readout_local);
+}
+
 /* The boot resolution docs/specs/N64P-7-prd.yaml EPIC-1 / US-1 names, run once
  * from main() before the night is computed: rtc_init() is called here and only
  * here, its bool kept beside rtc_get_source(), and the clock is read as
@@ -1212,6 +1432,13 @@ static void time_source_boot(void)
                  * goes dirty. */
                 g_sky_stamp = sky_jd_minute_key(jd);
 
+                /* The readout's civil reading follows the applied instant:
+                 * the JD this resolution converted the reading with, split
+                 * back against the session offset -- the inverse of the
+                 * conversion above, so the line names the reading the clock
+                 * gave even where the rule's map folds or gaps an hour. */
+                readout_local_refresh();
+
                 error = RTC_ESUCCESS;
             } else {
                 /* A year the library calendar cannot hold -- a cart clock left
@@ -1233,6 +1460,127 @@ static void time_source_boot(void)
 }
 
 /* ---------------------------------------------------------------------------
+ * The live-time reset docs/specs/N64P-8-prd.yaml US-1 names: the L+R both-bits
+ * press of the shoulder-button ladder.  The press resets the ladder to the
+ * live-time rung and snaps the session back to the live source -- the boot
+ * source re-read, never a clock write (the PRD's security constraint: "the
+ * live re-anchor only re-reads the boot source") -- and asks the frame loop's
+ * recompute gate to rebuild the night at the re-anchored instant in this same
+ * frame.
+ * ------------------------------------------------------------------------- */
+
+/* The reset the both-bits press runs, in the order the PRD's US-1 names it.
+ *
+ * The ladder goes back to rung 0, the live-time rung, and time_source_boot
+ * runs again: the boot resolution re-read the boot source it resolved at boot
+ * -- the cartridge RTC when a hardware source answers and the reading is
+ * inside the library calendar's range, the fixed 2026-11-29T03:00:00Z
+ * fallback otherwise -- which is the re-anchor the PRD asks for, a re-read of
+ * the same source the session booted on and not a write to any clock.  On the
+ * RTC path that resolution refills g_time through the library's JD entry
+ * points and pins the sky stamp to the reading's minute key itself; on the
+ * fixed path g_time is rebuilt by the one sky_time_build call of
+ * sky_precompute's fixed-source branch, which the dirty flag below runs in
+ * this same frame, and the stamp is pinned here to the fixed instant's own
+ * minute key so the stamp names the instant the session re-anchored on
+ * whichever path ran.
+ *
+ * The dirty flag is set once, so the recompute gate rebuilds the whole night
+ * -- stars, stick figures, bodies, labels, draw table -- at the re-anchored
+ * instant in this same frame, and the tonight list with it if the panel is
+ * open.  The scrubbed flag is cleared -- the instant the sky is built at is
+ * the live source's again, so the poll's suspension (docs/specs/N64P-8-prd.yaml's
+ * Decision: the poll never fights a scrubbed instant) has nothing to suspend
+ * for -- and the poll's frame counter restarts, so the counter-gated clock
+ * poll resumes from a fresh window against the re-anchored stamp, and the
+ * running clock's EPIC-2 throttle counter restarts with it, so a re-run marks
+ * the sky dirty on a full 15-frame window instead of a remainder of the run
+ * that just ended. */
+static void live_time_reset(void)
+{
+    g_time_speed_index = 0;
+    time_source_boot();
+
+    if (g_fixed_source) {
+        /* The fixed fallback's reading is the SKY_* defines above; its minute
+         * key comes from the same skytime_jd_from_utc the builder runs inside,
+         * so the stamp names the instant the session re-anchored on. */
+        g_sky_stamp = sky_jd_minute_key(skytime_jd_from_utc( /* double: JD spacing at 2.4e6 */
+            SKY_YEAR, SKY_MONTH, SKY_DAY, SKY_HOUR, SKY_MINUTE, SKY_SECOND));
+    }
+
+    g_sky_dirty = 1;
+    g_scrubbed = 0;
+    g_sky_poll_frames = 0;
+    g_run_recompute_frames = 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * The running clock docs/specs/N64P-8-prd.yaml's EPIC-1 / US-1 names: the
+ * per-frame advance of the applied instant while the speed ladder is above
+ * the live-time rung, and the EPIC-2 throttle that marks the sky dirty for
+ * it.  The ladder itself is the frame loop's R/L branch above; this is what
+ * every frame of a run does with the rung it left there.
+ * ------------------------------------------------------------------------- */
+
+/* One frame of the running clock.  While the ladder is above the live-time
+ * rung, the applied instant advances by the rung's speed times the frame's
+ * delta_time through skytime_advance_jd, clamped into the DE421 bounds
+ * computed once at boot: the clock sticks at a bound instead of wrapping past
+ * it, the stuck instant stays the displayed one and the ladder stays
+ * selectable (docs/specs/N64P-8-prd.yaml's reliability constraint, interview
+ * Q02), and no out-of-range ephemeris call is ever made -- the rebuild below
+ * runs only on a jd the clamp actually moved, so a stuck instant reaches no
+ * entry point at all.  On a changed jd the rest of struct sky_time is rebuilt
+ * through the same downstream chain the boot resolution, the clock poll and
+ * the set-time apply run -- the Julian centuries against the J2000 epoch
+ * sky.h documents, the GMST and the site's LST downcast to float where the
+ * per-body layers read them -- and the sky is asked to follow through the
+ * EPIC-2 throttle: the 15-frame counter above sets the dirty flag while the
+ * clock moves, so the one recompute chain runs at 4 Hz instead of per frame.
+ * The minute stamp is left untouched: the sky stamp is the N64P-7 live-time
+ * key the clock poll compares readings against, and the running clock never
+ * writes it -- the poll's suspension (below) is what keeps the two paths from
+ * fighting over the instant. */
+static void sky_time_run_advance(float delta_time)
+{
+    if (g_time_speed_index <= 0) {
+        return;
+    }
+
+    double advanced = skytime_advance_jd(g_time.jd, /* double: JD spacing at 2.4e6 */
+                                         skytime_speed_steps[g_time_speed_index],
+                                         delta_time, g_de421_min_jd, g_de421_max_jd);
+    if (advanced == g_time.jd) {
+        /* The clamp returned the instant unchanged -- the clock is stuck at a
+         * DE421 bound: nothing moved, nothing is rebuilt and nothing is marked
+         * dirty, and the rung stays exactly as selectable as it was. */
+        return;
+    }
+
+    g_time.jd = advanced;
+    g_time.t_centuries = skytime_julian_centuries(advanced, SKYTIME_J2000_EPOCH_JD);
+    double gmst = skytime_gmst_hours(advanced); /* double: wrap before the GMST/LST downcast */
+    g_time.gmst_hours = (float)gmst;
+    g_time.lst_hours = (float)skytime_lst_hours(gmst,
+                                          SKY_OBSERVER_BEACON.longitude_degrees);
+
+    /* The readout follows the instant every frame the ladder moves it: the
+     * civil reading of the advanced jd, refreshed here and nowhere per frame
+     * -- the stuck instant returned above keeps the fields of the bound it
+     * stuck at, and an idle frame at the live rung reaches no refresh at
+     * all.  The sky itself follows at the 4 Hz cadence the throttle below
+     * sets; the readout's digits turn with every frame the clock moves. */
+    readout_local_refresh();
+
+    g_run_recompute_frames++;
+    if (g_run_recompute_frames >= SKY_RUN_RECOMPUTE_FRAMES) {
+        g_run_recompute_frames = 0;
+        g_sky_dirty = 1;
+    }
+}
+
+/* ---------------------------------------------------------------------------
  * The night, computed at the applied instant.
  * ------------------------------------------------------------------------- */
 
@@ -1250,7 +1598,25 @@ static void sky_precompute(void)
     if (g_fixed_source) {
         sky_time_build(SKY_YEAR, SKY_MONTH, SKY_DAY, SKY_HOUR, SKY_MINUTE,
                        SKY_SECOND, &SKY_OBSERVER_BEACON, &g_time);
+        /* The fixed instant's civil reading for the readout, refreshed here
+         * because this branch is where the fixed path's g_time.jd is written
+         * -- at boot and again on the live-time reset's recompute -- and the
+         * readout must name the instant the night was just built at. */
+        readout_local_refresh();
     }
+
+    /* The freeze anchor of the per-frame rotation, recorded with the table it
+     * anchors: the kept vectors below are built at the instant g_time carries,
+     * whose sidereal angle -- the site's local sidereal time, in hours -- is
+     * what the frame loop accrues the rotation angle from while the speed
+     * ladder runs (docs/specs/N64P-8-prd.yaml's Decision).  The chain runs
+     * this stage every time the night is rebuilt -- at startup, at the 4 Hz
+     * throttle of a run and at every applied time change -- so the anchor is
+     * always the sidereal angle of the newest table, and the angle a frame
+     * accrues is always the one since that table was frozen.  The frozen
+     * vectors themselves are never rewritten: this is the one write the
+     * rotation's state ever takes. */
+    g_frozen_sidereal_angle = g_time.lst_hours;
 
     for (int i = 0; i < g_star_count; i++) {
         struct sky_radec of_date;
@@ -1362,6 +1728,17 @@ struct body_start {
 #define BODY_SUN_MARKER_COLOR { 255, 255, 0, 255 }
 #define BODY_MOON_MARKER_SIZE 6.0f
 #define BODY_MOON_MARKER_COLOR { 221, 221, 221, 255 }
+
+/* The dark side of the Moon's disc (docs/specs/N64P-8-prd.yaml EPIC-4): the
+ * unlit part of the phase-shaded disc is filled with this dark neutral grey
+ * before the lit strips overdraw it in BODY_MOON_MARKER_COLOR above.  Its Rec.
+ * 601 luma is 48 -- above BLACK_LUMINANCE_MAX (32 in
+ * tools/check_screenshot.py), so the night side reads as the Moon's own dark
+ * disc against the black sky, and below LIT_LUMINANCE_MIN (64 there), so no
+ * disc pixel is ever counted as a lit star pixel by the smoke checker. */
+#define BODY_MOON_DISC_COLOR_R 48
+#define BODY_MOON_DISC_COLOR_G 48
+#define BODY_MOON_DISC_COLOR_B 48
 #define BODY_MERCURY_MARKER_SIZE 1.0f
 #define BODY_MERCURY_MARKER_COLOR { 150, 150, 150, 255 }
 #define BODY_VENUS_MARKER_SIZE 3.0f
@@ -1450,6 +1827,86 @@ static void bodies_precompute(void)
         g_body_placed++;
         g_body_above_horizon += g_bodies[i].above_horizon;
     }
+}
+
+/* The phase state the recompute chain records for the draw stages, at every
+ * run of the chain: the latest sun altitude, and the Moon's illuminated
+ * fraction plus bright-limb side -- the three values
+ * docs/specs/N64P-8-prd.yaml's data_model names as what the 4 Hz recompute
+ * carries ("the latest recomputed sun altitude, and the moon's illuminated
+ * fraction plus bright-limb side from the 4 Hz recompute").  The twilight
+ * background ramp and the per-star fade read the altitude (EPIC-3) and the
+ * phase-shaded moon disc reads the pair (EPIC-4), all from these statics
+ * rather than per frame: no star, sun or moon position entry point runs per
+ * frame while time runs (the PRD's performance constraint), so the state is
+ * refreshed exactly when the night is -- at startup, at every dirty-flag run
+ * of the 1x poll and the set-time apply, and at every 15-frame-throttled run
+ * of the speed ladder's running clock -- and always names the instant the
+ * tables were just built at.
+ *
+ * The sun altitude and the illuminated fraction come from the library entry
+ * points that already place the Sun and the Moon, no new astronomy:
+ * sky_sun_altitude the geometric Sun altitude the twilight ladder reads, at
+ * the site and instant every other stage built at, and
+ * sky_moon_illuminated_fraction the lit area the disc's lit extent matches.
+ *
+ * The bright-limb side follows the PRD's Decision -- the bright limb is the
+ * limb facing the Sun -- from the Sun-Moon position angle: the direction of
+ * the Sun as seen from the Moon in the Moon's own local north/east frame,
+ * the tangent plane at the Moon's equatorial place of date with north toward
+ * increasing declination and east toward increasing right ascension, built
+ * from the same two entry points that place the Sun and the Moon for the
+ * body table, sky_sun_apparent_position and
+ * sky_moon_geocentric_position.  The east component of that direction splits
+ * the position angle into its two halves: a Sun in the western half
+ * (position angle between 90 and 270 degrees, the east component negative)
+ * puts the bright limb on the west limb -- the right limb for the northern
+ * observer the 1 names, because a waxing Moon stands east of the Sun and
+ * so sees the Sun to its west -- and a Sun in the eastern half puts it on
+ * the east limb, the 0 the waning Moon lights, starfield's only left-limb
+ * value.  A waxing and a waning
+ * quarter therefore light opposite sides as the PRD's Decision asks, and the
+ * side is the computed geometry's answer, never a hard-coded constant.  The
+ * Moon-to-Sun direction enters as the Sun's own geocentric direction, which
+ * carries the same side as the true Moon-to-Sun vector: the Moon's unit
+ * vector is perpendicular to the frame's east direction by construction, so
+ * the Sun-minus-Moon vector has exactly the same east component as the Sun's
+ * direction alone, and the geocentric Moon the body table places -- no
+ * parallax, up to a degree, applied -- can move the side only within about a
+ * degree of the 0 and 180 degree position angles, the Sun due north or south
+ * of the Moon, which for bodies on the ecliptic is new or full Moon, where
+ * the fraction is 0 or 1 and the side shows on no limb -- the eastern half's
+ * 0 is the deterministic answer there. */
+static void sky_phase_state_refresh(void)
+{
+    struct sky_radec sun_place;
+    struct sky_radec moon_place;
+    struct sky_vector sun_vector;
+    struct sky_vector moon_vector;
+    float position_angle_east;
+
+    g_sun_altitude_degrees = sky_sun_altitude(&g_time, &SKY_OBSERVER_BEACON);
+    g_moon_illuminated_fraction = sky_moon_illuminated_fraction(&g_time);
+
+    sun_place = sky_sun_apparent_position(&g_time);
+    moon_place = sky_moon_geocentric_position(&g_time);
+    sky_unit_vector(sun_place.ra_hours, sun_place.dec_degrees, &sun_vector);
+    sky_unit_vector(moon_place.ra_hours, moon_place.dec_degrees, &moon_vector);
+
+    /* The east component of the unit Sun direction in the Moon's local
+     * north/east frame: the Moon's equatorial components crossed with the
+     * Sun's, over the Moon's cosine of declination that turns the Moon's
+     * (x, y) into the unit east direction of the frame. */
+    position_angle_east =
+        (moon_vector.x * sun_vector.y - moon_vector.y * sun_vector.x)
+        / sky_cosf(sky_deg_to_rad(moon_place.dec_degrees));
+
+    /* Sun west of the Moon: the bright limb is the west limb, the right one,
+     * 1.  Sun east of it: the east limb, the left one, 0 -- starfield's side
+     * convention (src/render/starfield.h), in which 0 is the only left-limb
+     * value and every other int is the right limb, so the waning half must
+     * store 0 and never a negative int the helper reads as right. */
+    g_moon_bright_side = position_angle_east < 0.0f ? 1 : 0;
 }
 
 /* ---------------------------------------------------------------------------
@@ -1921,8 +2378,11 @@ static void draw_disc_geometry_check(int *disc_stars, int *disc_diameters, int *
  * The colour comes last and from two things startup already has -- the packed B-V
  * index that travelled with the star and the grey the magnitude layer just gave it --
  * and the luma order pass then walks the whole table.  No frame does either: the
- * frame loop reads g_star_draw's cached channels and calls no starfield entry point
- * for a star at all (docs/specs/N64P-10-prd.yaml's architecture constraint).
+ * frame loop reads g_star_draw's cached channels, and the one starfield entry point
+ * it reaches per star is the EPIC-3 fade factor (starfield_star_fade, called by
+ * draw_stars), which scales the cached channels and calls neither the tint nor the
+ * ordering (docs/specs/N64P-10-prd.yaml's architecture constraint, as extended by
+ * docs/specs/N64P-8-prd.yaml's EPIC-3).
  *
  * The disc line after the tint line is the round geometry's own report: the sizes this
  * table just wrote are what the disc lookup is run over, so the count it prints is the
@@ -1958,23 +2418,28 @@ static void draw_precompute(void)
 
 /* ---------------------------------------------------------------------------
  * The recompute chain and the clock poll docs/specs/N64P-7-prd.yaml EPIC-4
- * names: the five precompute stages behind one function, run once at startup
- * and once per applied time change, and the counter-gated poll that decides
- * when.
+ * names: the five precompute stages and the phase-state step behind one
+ * function, run once at startup and once per applied time change -- and, from
+ * docs/specs/N64P-8-prd.yaml's EPIC-2, once per 15-frame throttle marking of
+ * the speed ladder's run -- with the counter-gated poll deciding when.
  * ------------------------------------------------------------------------- */
 
 /* The whole night, recomputed: the five precompute stages in their startup
  * order -- the stars at the applied instant, the stick-figure endpoints, the
  * seven bodies, the label anchors and the draw table -- each stage's log line
  * riding on the stage it reports, so a run says every time the chain runs
- * which night it now holds.
+ * which night it now holds -- and the phase-state step that records the
+ * latest sun altitude and the Moon's illuminated fraction and bright-limb
+ * side for the draw stages to read (docs/specs/N64P-8-prd.yaml's data_model).
  *
- * The chain runs more than once -- once at startup and once per dirty flag --
- * and the two tables the stages fill by appending or counting are reset here,
- * at the one place that knows the chain reruns: g_sky_star_count before
- * sky_precompute, which keeps stars by appending to it, and the body counts
+ * The chain runs more than once -- once at startup and once per dirty flag,
+ * the running clock's throttle marking the same flag at 4 Hz -- and the two
+ * tables the stages fill by appending or counting are reset here, at the one
+ * place that knows the chain reruns: g_sky_star_count before sky_precompute,
+ * which keeps stars by appending to it, and the body counts
  * bodies_precompute, which adds to them as it places.  The other three stages
- * write their tables by index and rerun as they stand.  The recompute counter
+ * write their tables by index and rerun as they stand, and the phase-state
+ * step re-records its three statics the same way.  The recompute counter
  * rides at the end because the stage log's line for it reports the count and
  * the applied instant: at most one run a minute plus one per user edit is
  * what US-6 asks a run to be able to confirm. */
@@ -1994,6 +2459,12 @@ static void sky_recompute_chain(void)
     bodies_precompute();
     debugf("%s: placed=%d above_horizon=%d\n", STAGE_LOG_BODIES,
            g_body_placed, g_body_above_horizon);
+
+    /* The phase state the draw stages read, recorded at every run of the
+     * chain -- startup, the 1x poll and set-time apply, and the running
+     * clock's 4 Hz throttle alike -- so it always names the instant the
+     * tables were just built at (docs/specs/N64P-8-prd.yaml's data_model). */
+    sky_phase_state_refresh();
 
     label_precompute();
     debugf("%s: stars=%d constellations=%d bodies=%d\n", STAGE_LOG_LABELS,
@@ -2022,15 +2493,23 @@ static void sky_recompute_chain(void)
  * bad clock data never halts the ROM and never replaces an applied instant
  * (the PRD's error_handling_rules).  A run that booted on the fixed fallback
  * has no hardware clock to poll and returns before any read, so the fixed
- * night stays fixed for the whole run.  The reading is applied through the
- * same downstream path the boot resolution runs -- skytime_jd_from_local under
- * the session offset, the centuries against the J2000 epoch, the GMST and the
- * site's LST downcast to float where the per-body layers read them -- and the
- * applied-state fields the readout prints move with it, so the screen and the
- * stage log name the instant the recomputed tables were built at.  Setting
- * g_sky_dirty is the flag's only write outside the frame loop's clear: the
- * set-time screen and the offset edit set the same flag when they apply an
- * edited instant (EPIC-2), and no view-only action ever does. */
+ * night stays fixed for the whole run.  And the poll's application is
+ * suspended entirely while the speed ladder is above the live-time rung or
+ * the scrubbed flag is set (docs/specs/N64P-8-prd.yaml's Decision: the poll
+ * never fights a scrubbed instant), so the RTC reading cannot yank a session
+ * back to live time mid-scrub; the counter gate above still cycles while the
+ * suspension holds, and at 1x on the live source the N64P-7 counter-gated
+ * poll and minute-stamp behaviour below is untouched.  The reading is
+ * applied through the same downstream path the boot resolution runs --
+ * skytime_jd_from_local under the session offset, the centuries against the
+ * J2000 epoch, the GMST and the site's LST downcast to float where the
+ * per-body layers read them -- and the applied-state fields the readout
+ * prints move with it, so the screen and the stage log name the instant the
+ * recomputed tables were built at.  Setting g_sky_dirty is the flag's write
+ * on the live path: the set-time screen and the offset edit set the same
+ * flag when they apply an edited instant (EPIC-2), the running clock's
+ * EPIC-2 throttle sets it while the ladder drives the instant, and no
+ * view-only action ever does. */
 static void sky_clock_poll(void)
 {
     g_sky_poll_frames++;
@@ -2040,6 +2519,20 @@ static void sky_clock_poll(void)
     g_sky_poll_frames = 0;
 
     if (g_fixed_source) {
+        return;
+    }
+
+    /* The suspension docs/specs/N64P-8-prd.yaml's Decision names: the poll's
+     * RTC application is skipped while the speed ladder is above the live-time
+     * rung or the scrubbed flag is set, so the poll never fights a scrubbed
+     * instant -- the running clock has carried the instant past the live
+     * source, and an RTC reading applied over it would yank the session back
+     * to live time mid-scrub.  The gate sits ahead of the clock read, so a
+     * suspended poll reaches no time(NULL), no gmtime and no conversion, and
+     * the counter above still cycles while the suspension holds: at 1x on the
+     * live source -- the L+R reset's landing -- the N64P-7 poll below is the
+     * poll this ticket left untouched. */
+    if (g_time_speed_index > 0 || g_scrubbed) {
         return;
     }
 
@@ -2075,6 +2568,11 @@ static void sky_clock_poll(void)
     g_time.gmst_hours = (float)gmst;
     g_time.lst_hours = (float)skytime_lst_hours(gmst,
                                           SKY_OBSERVER_BEACON.longitude_degrees);
+
+    /* The readout's civil reading follows the applied reading: the same
+     * refresh the boot resolution and the running clock run, so the line
+     * names the instant the poll just applied and not the one before it. */
+    readout_local_refresh();
 
     g_applied_local = local;
     g_applied_dst = (rule_offset == SKY_DST_OFFSET_HOURS);
@@ -2174,6 +2672,12 @@ static void set_time_close(void)
     g_time.gmst_hours = (float)gmst;
     g_time.lst_hours = (float)skytime_lst_hours(gmst,
                                           SKY_OBSERVER_BEACON.longitude_degrees);
+
+    /* The readout's civil reading follows the edited instant and the session
+     * offset the edit may have moved: the refresh splits the new jd against
+     * the new offset, both already written above, so the line names the
+     * instant the screen just applied. */
+    readout_local_refresh();
 
     g_applied_dst = (rule_offset == SKY_DST_OFFSET_HOURS);
     g_applied_offset_hours = g_applied_dst ? SKY_DST_OFFSET_HOURS
@@ -2434,6 +2938,16 @@ static void draw_tonight_panel(void)
  * them, which is the whole point of the cache and the reason a frame with the stick
  * at rest projects nothing at all.
  *
+ * The one addition docs/specs/N64P-8-prd.yaml EPIC-2 makes to that path is the
+ * sidereal rotation of the kept star vectors while the speed ladder runs: the
+ * frame invalidates the cache ahead of the stamp check -- the instant, and with
+ * it the accrued rotation angle, moves every frame the clock moves it -- and
+ * the star pass rotates each frozen vector around the pole axis by that angle
+ * before projecting it, the frozen table never rewritten and no star position
+ * entry point run.  With time and view both static -- the live rung and the
+ * stick at rest -- neither addition is reached and the early return below is
+ * the whole pass.
+ *
  * The rebuild is every table at once: after the stars and the seven bodies, one
  * starfield_project_segment_vector per loaded segment through the same g_basis, from
  * the two precessed endpoint vectors constellation_precompute built at startup, into
@@ -2449,6 +2963,18 @@ static void draw_tonight_panel(void)
  * idle"). */
 static void view_cache_refresh(void)
 {
+    /* The rotation docs/specs/N64P-8-prd.yaml EPIC-2 fuses into this pass:
+     * while the speed ladder runs, the running clock moves the instant every
+     * frame it moves it, and with it the sidereal angle the frozen vectors are
+     * rotated by, so no two running frames draw the same field and the cache
+     * can never be reused: the frame invalidates it here, ahead of the stamp
+     * check, and the rebuild below runs every running frame.  At the live-time
+     * rung nothing here runs and the stamp check below is the whole pass --
+     * the N64P-9 early return, untouched, with zero per-star work. */
+    if (g_time_speed_index > 0) {
+        g_view_cache_valid = 0;
+    }
+
     if (g_view_cache_valid && g_view.azimuth_degrees == g_view_stamp.azimuth_degrees &&
         g_view.altitude_degrees == g_view_stamp.altitude_degrees) {
         return;
@@ -2456,8 +2982,65 @@ static void view_cache_refresh(void)
 
     starfield_build_basis(&g_view, &g_basis);
 
-    for (int i = 0; i < g_sky_star_count; i++) {
-        starfield_project_vector(&g_star_draw[i].vector, &g_basis, &g_star_screen[i]);
+    if (g_time_speed_index > 0) {
+        /* The running pass: the sidereal angle accrued since the freeze --
+         * the LST delta between the instant sky_precompute froze the kept
+         * vectors at and the instant the running clock carries now, wrapped
+         * into [-12, 12) hours, which a rotation periodic in 360 degrees
+         * makes the same vector for any accrued angle, and turned into
+         * degrees at the 15 degrees an hour of sidereal time names -- is
+         * fed straight into starfield_rotate_around_axis, the positive angle
+         * being the sense the sky turns (src/render/starfield.h's rotation
+         * contract).  Each frozen vector is rotated into a local and the
+         * rotated vector projected through this frame's basis with the same
+         * starfield_project_vector the static pass uses, so the cull and the
+         * visible rule are the two paths' shared ones: the frozen g_star_draw
+         * table is never rewritten, no star position entry point -- no
+         * precession, no horizon conversion, no unit vector -- runs here, and
+         * the frame's per-star work while time runs is the rotation and the
+         * projection and nothing else. */
+        uint32_t added_tick;
+        float delta_hours = g_time.lst_hours - g_frozen_sidereal_angle;
+
+        /* g_time.lst_hours and the freeze anchor are both normalized local
+         * sidereal times in [0, 24) hours, so their difference lies in
+         * (-24, 24) and this single +-24 adjustment always lands it in
+         * [-12, 12); no delta two normalized LSTs can produce ever needs a
+         * second wrap. */
+        if (delta_hours >= 12.0f) {
+            delta_hours -= 24.0f;
+        } else if (delta_hours < -12.0f) {
+            delta_hours += 24.0f;
+        }
+
+        /* The added-work window around the rotation and projection pass
+         * (docs/specs/N64P-8-prd.yaml EPIC-2 / US-2): the rotate-and-project
+         * loop below is the work this ticket adds over the static pass, so the
+         * window opens before the first star and closes after the last, summed
+         * into the frame's accumulator.  The loop strides the kept stars at the
+         * rotation cadence STARS_ROTATE_CADENCE names -- one cadence-th of them
+         * per running frame, round-robin from g_rotate_phase -- because the
+         * budget the added_ticks field is judged on does not fit a pass that
+         * turns every kept star every frame; the cadence's cost in drawn-place
+         * staleness is written down at the define.  The live rung never enters
+         * this branch, so an idle frame adds nothing here and the N64P-9 early
+         * return above stays the whole pass. */
+        added_tick = TICKS_READ();
+
+        for (int i = g_rotate_phase; i < g_sky_star_count; i += STARS_ROTATE_CADENCE) {
+            struct star_unit_vector rotated;
+
+            starfield_rotate_around_axis(&g_star_draw[i].vector, &g_pole_axis,
+                                         delta_hours * 15.0f, &rotated);
+            starfield_project_vector(&rotated, &g_basis, &g_star_screen[i]);
+        }
+
+        g_rotate_phase = (g_rotate_phase + 1) & (STARS_ROTATE_CADENCE - 1);
+        g_ticks_added += TICKS_SINCE(added_tick);
+    } else {
+        for (int i = 0; i < g_sky_star_count; i++) {
+            starfield_project_vector(&g_star_draw[i].vector, &g_basis, &g_star_screen[i]);
+        }
     }
 
     /* The bodies join the same rebuild: each body's startup unit vector -- the
@@ -2608,22 +3191,39 @@ static void draw_constellations(void)
  * STARS_DISC_MIN_SIZE or under, a stack of filled strips for a bigger one.
  *
  * The positions are read from g_star_screen, the cache view_cache_refresh keeps for
- * the look direction of g_view: this loop projects nothing, does no trig and calls no
- * starfield entry point -- it walks the cached star_screen of each star in the same
- * index order as g_star_draw, skips the ones the projection reported visible 0, and
- * queues the rest.  The values it reads are the ones starfield_project_vector wrote
- * for this view, and starfield_project_vector reports the same star_screen
- * starfield_project would (src/render/starfield.h's contract for the cached path,
- * paired case by case in tests/c/starfield_main.c and over the packed catalog in
- * tests/c/pipeline_main.c), so the cull and the visible rule below are the same ones
- * the uncached drawing used.
+ * the look direction of g_view: this loop projects nothing and does no trig -- it
+ * walks the cached star_screen of each star in the same index order as g_star_draw,
+ * skips the ones the projection reported visible 0, and queues the rest.  The values
+ * it reads are the ones starfield_project_vector wrote for this view, and
+ * starfield_project_vector reports the same star_screen starfield_project would
+ * (src/render/starfield.h's contract for the cached path, paired case by case in
+ * tests/c/starfield_main.c and over the packed catalog in tests/c/pipeline_main.c),
+ * so the cull and the visible rule below are the same ones the uncached drawing used.
  *
- * The size and the tinted channels come from g_star_draw, i.e. from
- * starfield_magnitude_scale and starfield_bv_to_rgb evaluated at startup: star_screen.size
- * is left at the minimum the projection reports it at, in both paths, because sizing is
- * this layer's step and a magnitude-scaled dot must be the same dot in every frame of a
- * fixed night.  The fill colour is set once per star, from that star's own rgb triple and
- * before any primitive of it is queued, so the star next to a red one is still blue.
+ * The size comes from g_star_draw, i.e. from starfield_magnitude_scale evaluated at
+ * startup: star_screen.size is left at the minimum the projection reports it at, in
+ * both paths, because sizing is this layer's step and a magnitude-scaled dot must be
+ * the same dot in every frame of a fixed night.
+ *
+ * The colour is the EPIC-3 fade of docs/specs/N64P-8-prd.yaml, and it rides in this
+ * loop and nowhere else.  Each visible star's factor is starfield_star_fade of the
+ * latest *recomputed* sun altitude -- the g_sun_altitude_degrees static
+ * sky_phase_state_refresh records at every recompute, never a per-frame sun call --
+ * and that star's own vmag, the pair the render layer's fade contract names; the
+ * factor is computed once per star per frame, after the visibility skip, so a culled
+ * star pays nothing for it.  A star the factor reports as 0 is skipped whole and
+ * queues no primitive at all, so a vanished star costs the loop one comparison and
+ * no draw queue entry.  The rest are filled with the draw table's tinted triple
+ * scaled by that same factor: each channel rounded to the nearest whole channel and
+ * kept inside [0, 255], the bound starfield_bv_to_rgb's own channels live in, so no
+ * faded channel can leave the byte range.  The triple's Rec. 601 luma is the grey
+ * draw_precompute tinted from, so scaling its channels dims the star's grey and its
+ * tint together and proportionally -- a grey-only star and a coloured one dim the
+ * same way -- while the size and the size ramp stay untouched: the fade scales
+ * colour only.  The fill colour is still set once per star, from that star's own
+ * faded channels and before any primitive of it is queued, so the star next to a red
+ * one is still blue.  The constellation lines and the labels keep their current
+ * brightness: no fade reaches them.
  *
  * Which of the two shapes a star gets is decided by disc_geometry_for_size alone: a star
  * that gets no disc is the single rectangle it has always been, drawn at x..x+size with
@@ -2651,6 +3251,8 @@ static void draw_stars(void)
     for (int i = 0; i < g_sky_star_count; i++) {
         const struct star_screen screen = g_star_screen[i];
         const struct star_disc_geometry *disc;
+        float factor;
+        uint8_t faded[3];
         float x0;
         float y0;
         float x1;
@@ -2658,17 +3260,55 @@ static void draw_stars(void)
         float disc_x;
         float disc_y;
         float size;
+        uint32_t fade_tick;
 
         if (!screen.visible) {
             continue;
         }
 
+        /* The added-work window around this star's fade scaling (docs/specs/
+         * N64P-8-prd.yaml EPIC-2 / US-2): the factor call and the channel
+         * scaling below are the fade's whole per-star cost, so the window opens
+         * after the visibility skip -- a culled star pays nothing for it, as
+         * before -- and closes on either path out of the fade: the vanished skip
+         * and the drawn star alike, each summed into the frame's accumulator. */
+        fade_tick = TICKS_READ();
+
+        /* The star's own fade window at the latest recomputed sun altitude: 1 below
+         * the window (undimmed), 0 above it (vanished), linear between.  The factor
+         * is clamped into [0, 1] by starfield_star_fade itself and a NaN altitude
+         * takes the undimmed side there, so the skip below and the multiplication
+         * below that can never see a NaN or an out-of-band factor. */
+        factor = starfield_star_fade(g_sun_altitude_degrees, g_sky_stars[i].vmag);
+        if (factor <= 0.0f) {
+            g_ticks_added += TICKS_SINCE(fade_tick);
+            continue;
+        }
+
+        /* The draw table's tinted triple scaled by the factor: rounded to the
+         * nearest whole channel and clamped into the [0, 255] byte range the triple
+         * lives in, so a faded channel is a whole channel inside the range.  The
+         * triple's luma is the grey draw_precompute tinted from, so this dims the
+         * star's grey and its tint together; the size above is untouched. */
+        for (int channel = 0; channel < 3; channel++) {
+            int scaled = (int)((float)g_star_draw[i].rgb[channel] * factor + 0.5f);
+
+            if (scaled > 255) {
+                scaled = 255;
+            }
+            if (scaled < 0) {
+                scaled = 0;
+            }
+            faded[channel] = (uint8_t)scaled;
+        }
+
+        g_ticks_added += TICKS_SINCE(fade_tick);
+
         size = g_star_draw[i].size;
         x0 = screen.x;
         y0 = screen.y;
 
-        rdpq_set_fill_color(RGBA32(g_star_draw[i].rgb[0], g_star_draw[i].rgb[1],
-                                   g_star_draw[i].rgb[2], 255));
+        rdpq_set_fill_color(RGBA32(faded[0], faded[1], faded[2], 255));
 
         disc = disc_geometry_for_size(size);
         if (disc == NULL) {
@@ -2712,18 +3352,132 @@ static void draw_stars(void)
     }
 }
 
-/* Every visible body of the fixed night, as its marker: one filled rectangle at the
- * body's table size, in the body's table colour.
+/* Queue one rectangle of the Moon's disc, clipped to the 320x240 surface: the
+ * far edges are pulled back onto it, and a piece whose clipped extent holds less
+ * than one pixel in either axis is skipped rather than queued.  A rectangle under
+ * a pixel is the shape rdpq_fill_rectangle drops by its own subpixel rule -- the
+ * rule the star discs are built never to hit -- and every row and span the Moon
+ * is drawn from is at least one pixel before any clipping, so the only pieces
+ * this can skip are the slivers a row or a span loses to the screen edge: the
+ * disc's rows and spans are clipped onto the surface (docs/specs/N64P-8-prd.yaml
+ * EPIC-4 / US-4), never queued off it and never dropped as subpixel rectangles. */
+static void queue_moon_rectangle(float x0, float y0, float x1, float y1)
+{
+    if (x0 < 0.0f) {
+        x0 = 0.0f;
+    }
+    if (y0 < 0.0f) {
+        y0 = 0.0f;
+    }
+    if (x1 > (float)STARS_SCREEN_WIDTH) {
+        x1 = (float)STARS_SCREEN_WIDTH;
+    }
+    if (y1 > (float)STARS_SCREEN_HEIGHT) {
+        y1 = (float)STARS_SCREEN_HEIGHT;
+    }
+    if (x1 - x0 < 1.0f || y1 - y0 < 1.0f) {
+        return;
+    }
+    rdpq_fill_rectangle(x0, y0, x1, y1);
+}
+
+/* The Moon's marker, as the phase-shaded disc of docs/specs/N64P-8-prd.yaml
+ * EPIC-4 / US-4: the dark disc first, then the lit strips overdrawn on it.
+ *
+ * The lit rows come from starfield_moon_lit_rows -- the render layer's helper,
+ * no astronomy here -- fed the Moon's phase state the recompute chain records
+ * (g_moon_illuminated_fraction and g_moon_bright_side above) and the marker's
+ * own table size as the disc's radius, exactly the radius the harness's rows
+ * hold the strips at.  The helper's clamps keep the radius inside
+ * [1, STARFIELD_MOON_MAX_RADIUS_PX] and a NaN or out-of-band fraction on the
+ * dark end, so the disc it cuts is always on-screen-sized and no NaN reaches a
+ * span.
+ *
+ * The dark disc is every row of the disc's box filled to the disc's own chord,
+ * sampled at pixel centres the way the helper samples them -- the row at offset
+ * row covers [row, row + 1) with its centre line at row + 0.5, the chord
+ * half-width is sqrt(r^2 - (row + 0.5)^2) and the chord's columns run over
+ * [-last - 1, last] for last the floor of (half-width - 0.5), the disc's centre
+ * sitting on the grid corner above the rows -- so the lit strips below overdraw
+ * dark-disc pixels exactly and no strip ever hangs past the limb the dark side
+ * closes.  It is queued in BODY_MOON_DISC_COLOR_* first, then the lit strips in
+ * the Moon's own table fill colour (BODY_MOON_MARKER_COLOR through the body
+ * row), on the side g_moon_bright_side names: the limb facing the Sun, so a
+ * waxing and a waning quarter light opposite sides.  Near f = 0 the helper
+ * emits no spans and the Moon is the dark disc alone; near f = 1 the strips are
+ * the full chord and the Moon is the bright disc.
+ *
+ * Every rectangle of both passes goes through queue_moon_rectangle, so the rows
+ * and spans are clipped onto the 320x240 surface where the marker runs off an
+ * edge -- the one body whose disc is clipped rather than left to the RDP
+ * scissor, because a 12 px disc hangs further past a visible placement's edge
+ * than the marker rectangles do. */
+static void draw_moon_disc(const struct star_screen screen,
+                           const struct body_start *body)
+{
+    struct moon_lit_rows *rows = &g_moon_rows;
+    uint32_t added_tick;
+    int radius;
+    int row;
+
+    /* The added-work window around the moon phase strips (docs/specs/N64P-8-prd.yaml
+     * EPIC-4): the whole disc -- the lit-rows helper call, the dark-disc rows and
+     * the lit strips -- is the work this ticket added over the Moon's single
+     * marker rectangle, so the window is the two ticks around all of it, summed
+     * into the frame's accumulator at the end. */
+    added_tick = TICKS_READ();
+
+    starfield_moon_lit_rows(g_moon_illuminated_fraction, g_moon_bright_side,
+                            (int)body->marker_size_px, rows);
+    radius = rows->radius_px;
+
+    rdpq_set_fill_color(RGBA32(BODY_MOON_DISC_COLOR_R, BODY_MOON_DISC_COLOR_G,
+                               BODY_MOON_DISC_COLOR_B, 255));
+    for (row = -radius; row < radius; ++row) {
+        const float row_centre = (float)row + 0.5f;
+        const float chord_square = (float)(radius * radius) - row_centre * row_centre;
+        float chord_half_width;
+        int last_column;
+
+        /* Unreachable for a radius of at least one -- the helper's own bound --
+         * but kept so the square root is never asked for a negative chord. */
+        if (!(chord_square > 0.0f)) {
+            continue;
+        }
+        chord_half_width = sky_sqrtf(chord_square);
+        last_column = (int)floorf(chord_half_width - 0.5f);
+        queue_moon_rectangle(screen.x + (float)(-last_column - 1),
+                             screen.y + (float)row,
+                             screen.x + (float)last_column + 1.0f,
+                             screen.y + (float)row + 1.0f);
+    }
+
+    rdpq_set_fill_color(RGBA32(body->color_rgba[0], body->color_rgba[1],
+                               body->color_rgba[2], body->color_rgba[3]));
+    for (int j = 0; j < rows->count; ++j) {
+        queue_moon_rectangle(screen.x + (float)rows->rows[j].x0,
+                             screen.y + (float)rows->rows[j].row,
+                             screen.x + (float)rows->rows[j].x1 + 1.0f,
+                             screen.y + (float)rows->rows[j].row + 1.0f);
+    }
+
+    g_ticks_added += TICKS_SINCE(added_tick);
+}
+
+/* Every visible body of the fixed night: the Moon as its phase-shaded disc
+ * (draw_moon_disc above), and the other six as their marker -- one filled
+ * rectangle at the body's table size, in the body's table colour.
  *
  * The positions are read from g_body_screen, the cache view_cache_refresh keeps for
  * the look direction of g_view -- the same table and the same rule the star stage
  * reads g_star_screen from: this loop projects nothing, does no trig and calls no
- * starfield entry point.  A body the projection reported visible 0 -- culled behind
- * the view or off the 320x240 screen, the two cases the star_screen's visible flag
- * covers -- is skipped and queues no primitive at all, and a body is never clamped
- * onto the screen the way a star's bounding box is: a marker pushed back on-screen
- * would mark a place the body is not in, so a body near an edge runs off it and the
- * RDP scissor clips what is outside.
+ * starfield projection entry point.  A body the projection reported visible 0 --
+ * culled behind the view or off the 320x240 screen, the two cases the star_screen's
+ * visible flag covers -- is skipped and queues no primitive at all, and a body is
+ * never clamped onto the screen the way a star's bounding box is: a marker pushed
+ * back on-screen would mark a place the body is not in, so a body near an edge runs
+ * off it and the RDP scissor clips what is outside -- the Moon's disc excepted,
+ * whose rows and spans queue_moon_rectangle clips onto the surface instead.
  *
  * The size and the colour are the body table's own row -- the marker size and the
  * RGBA colour g_bodies carries beside the vector bodies_precompute projected -- and
@@ -2744,6 +3498,15 @@ static void draw_bodies(void)
         const struct star_screen screen = g_body_screen[i];
 
         if (!screen.visible) {
+            continue;
+        }
+
+        /* The one body whose marker is not the fill rectangle: the Moon, as the
+         * phase-shaded disc of docs/specs/N64P-8-prd.yaml EPIC-4, dispatched by
+         * the catalog name the same way bodies_precompute picks its entry point.
+         * The other six keep the rectangle path below unchanged. */
+        if (strcmp(g_bodies[i].catalog_name, "moon") == 0) {
+            draw_moon_disc(screen, &g_bodies[i]);
             continue;
         }
 
@@ -2910,6 +3673,28 @@ int main(void)
      * readout line the frame loop prints carries whatever this resolved. */
     time_source_boot();
 
+    /* The DE421 JD bounds, computed once at boot from skytime_jd_from_utc
+     * (docs/specs/N64P-8-prd.yaml's US-1: "the DE421 JD bounds come from
+     * skytime_jd_from_utc once at boot"): the 1900-01-01 and 2050-01-01
+     * midnights the library calendar's RANGE fixes -- the years
+     * SKY_RTC_YEAR_MIN and SKY_RTC_YEAR_MAX name -- are the window
+     * skytime_advance_jd clamps the speed ladder's per-frame advance into, so
+     * the bounds are the calendar's own entry points' answer and never a pair
+     * of literals restated here.  The advance that reads them lands with the
+     * running clock. */
+    g_de421_min_jd = skytime_jd_from_utc(SKY_RTC_YEAR_MIN, 1, 1, 0, 0, 0); /* double: JD spacing at 2.4e6 */
+    g_de421_max_jd = skytime_jd_from_utc(SKY_RTC_YEAR_MAX, 1, 1, 0, 0, 0); /* double: JD spacing at 2.4e6 */
+
+    /* The pole axis of the per-frame star rotation, built once here from the
+     * observer latitude (docs/specs/N64P-8-prd.yaml EPIC-2's Decision: the
+     * north celestial pole axis "fixed at altitude = observer latitude,
+     * azimuth north"): starfield_unit_vector of (latitude, 0) writes exactly
+     * that direction in the site frame -- the same star render path a star's
+     * vector is built with -- and the frame loop reads it unchanged every
+     * frame, so the axis is neither hand-computed from sin/cos components
+     * nor rebuilt while the night runs. */
+    starfield_unit_vector(SKY_OBSERVER_BEACON.latitude_degrees, 0.0f, &g_pole_axis);
+
     /* The night is computed by the one recompute chain: the five stages in
      * their order above, each stage's log line riding on the stage it
      * reports.  The frame loop runs the same chain again -- and only again --
@@ -2943,7 +3728,9 @@ int main(void)
         uint32_t proj_tick;
         uint32_t cpu_end_tick;
         uint32_t text_tick;
+        uint32_t twilight_tick;
         int measure;
+        uint8_t background_rgb[3];
 
         joypad_poll();
         inputs = joypad_get_inputs(JOYPAD_PORT_1);
@@ -3058,6 +3845,45 @@ int main(void)
             }
         }
 
+        /* The R/L shoulder-button time-speed ladder (docs/specs/N64P-8-prd.yaml
+         * EPIC-1 / US-1), on the same pressed-edge snapshot as every branch
+         * above -- the same joypad_get_buttons_pressed read, so one press is
+         * one rung and a button held through several frames steps once,
+         * because the later frames report the button as held rather than as
+         * pressed.  The whole branch is inert outside the pannable night:
+         * the set-time screen and the tonight panel ignore the controls
+         * (the PRD's Q01c), the same guard the Start and Z branches wear.
+         *
+         * Both bits in the same snapshot are the reset and never also a step:
+         * live_time_reset returns the ladder to the live-time rung, re-reads
+         * the boot source and resumes the clock poll.  Exactly one bit is a
+         * step on the ladder through the library's own clamped step -- R
+         * steps up a rung (+1), L steps down (-1), and the step clamps into
+         * [0, 3], so time never runs backward and L only ever lowers the
+         * speed magnitude (the PRD's Q01a): no rung is negative and the
+         * ladder's rungs are skytime_speed_steps in src/sky/time.c -- the
+         * readout prints the rung's tag out of that table and the step
+         * branches hold only its index.  Every single-bit
+         * step -- any manual step, up or down -- also marks the scrubbed
+         * flag, so the clock poll's suspension (docs/specs/N64P-8-prd.yaml's
+         * Decision) holds from the first rung the session moves under manual
+         * control and the poll can never fight a scrubbed instant, even after
+         * L walks the ladder back to the live rung: only the L+R reset, which
+         * clears the flag, hands the session back to the live source. */
+        if (pressed.l || pressed.r) {
+            if (g_ui_mode == UI_MODE_SKY) {
+                if (pressed.l && pressed.r) {
+                    live_time_reset();
+                } else if (pressed.r) {
+                    g_time_speed_index = skytime_speed_index_step(g_time_speed_index, 1);
+                    g_scrubbed = 1;
+                } else {
+                    g_time_speed_index = skytime_speed_index_step(g_time_speed_index, -1);
+                    g_scrubbed = 1;
+                }
+            }
+        }
+
         /* The D-pad edits the field under the cursor while the set-time screen
          * is open (docs/specs/N64P-7-prd.yaml EPIC-2): left and right move the
          * cursor across the six fields and wrap, up and down move the field by
@@ -3144,11 +3970,39 @@ int main(void)
          * rather than deprecated. */
         delta_time = display_get_delta_time();
 
+        /* The running clock (docs/specs/N64P-8-prd.yaml's EPIC-1 / US-1):
+         * while the speed ladder is above the live-time rung, advance the
+         * applied instant by the rung's speed times this frame's delta_time
+         * through sky_time_run_advance -- clamped at the DE421 bounds, so a
+         * stuck instant advances nothing and the ladder stays selectable --
+         * and mark the sky dirty through the EPIC-2 15-frame throttle every
+         * time the instant moved, which the recompute gate above turns into
+         * the chain at 4 Hz; the flag a later frame consumes costs one frame
+         * of lag the cadence already accepts.  The advance is paused while
+         * the set-time screen is open, the same pause the clock poll above
+         * wears: the drawn sky is unchanged while the screen is open (the
+         * PRD's US-3), and an advancing instant would recompute the sky
+         * behind it.  In the tonight mode the advance keeps running, as the
+         * poll does, so the panel's list rebuilds at the newer instant on
+         * the recompute. */
+        if (g_ui_mode != UI_MODE_SET_TIME) {
+            sky_time_run_advance(delta_time);
+        }
+
         /* The frame's start tick, and the once-per-second decision made from it
          * before any of the frame's own work: see the rate-limiting comment above
          * the statics. */
         frame_tick = TICKS_READ();
         measure = TICKS_SINCE(g_tick_last_timing_log) >= TICKS_PER_SECOND;
+
+        /* This frame's added-work accumulator starts empty ahead of the first
+         * window (docs/specs/N64P-8-prd.yaml EPIC-2 / US-2): the four windows
+         * this ticket's addition pays for -- the running rotation and projection
+         * pass, the per-star fade scaling, the twilight colour and the moon
+         * phase strips -- sum their tick distances into g_ticks_added from
+         * inside the stages that run them, and the measurement frame reports the
+         * sum as the line's added_ticks field. */
+        g_ticks_added = 0;
 
         /* One statement per axis, azimuth first: the simulated pan names its axis by the
          * parity of the calls stick_delta_degrees has already made, and two calls packed
@@ -3166,16 +4020,21 @@ int main(void)
         }
         starfield_apply_view(stick_azimuth, stick_altitude, &g_view);
 
-        /* The frame's projection stage: move the look direction, then let the view
-         * cache decide whether this frame has to see the field through a new look
-          * direction at all.  When it does, view_cache_refresh rebuilds g_basis from
-          * g_view once and re-projects every kept star and every loaded segment through
-          * it -- the frame's only view maths, and the reason the frame loop does no trig
-          * per star or per segment (docs/specs/N64P-9-prd.yaml "Steady-state per-star
-          * work", docs/specs/N64P-5-prd.yaml's rule that the segment table is rebuilt
-          * only when the cached view is stale).  When the look
-          * direction is the one the cache already holds, it returns having read two
-          * floats, and this frame projects nothing. */
+         /* The frame's projection stage: move the look direction, then let the view
+          * cache decide whether this frame has to see the field through a new look
+           * direction at all.  When it does, view_cache_refresh rebuilds g_basis from
+           * g_view once and re-projects every kept star and every loaded segment through
+           * it -- the frame's only view maths, and the reason the frame loop does no trig
+           * per star or per segment (docs/specs/N64P-9-prd.yaml "Steady-state per-star
+           * work", docs/specs/N64P-5-prd.yaml's rule that the segment table is rebuilt
+           * only when the cached view is stale).  While the speed ladder runs the same
+           * stage also invalidates the cache and turns the kept star vectors by the
+           * sidereal angle accrued since the freeze before projecting them
+           * (docs/specs/N64P-8-prd.yaml EPIC-2), still with no star position entry
+           * point in the frame.  When the look
+           * direction is the one the cache already holds and time is at the live rung,
+           * it returns having read two
+           * floats, and this frame projects nothing. */
         view_cache_refresh();
 
         /* The projection stage ends here: what precedes this read is the look
@@ -3184,8 +4043,14 @@ int main(void)
         proj_tick = TICKS_READ();
         g_ticks_proj = TICKS_DISTANCE(frame_tick, proj_tick);
 
-        /* The pattern savedoodle.c draws: attach and clear (which fills the
-         * surface with opaque black), the stick figures as thin quads in the standard
+        /* The pattern savedoodle.c draws, with the twilight background of
+         * docs/specs/N64P-8-prd.yaml's EPIC-3 in place of the opaque-black clear:
+         * attach the surface, clear it with the background colour the latest
+         * recomputed sun altitude walks the five rungs of starfield_twilight_rgb
+         * to -- the altitude sky_phase_state_refresh records at every recompute,
+         * never a per-frame sun call, and pure black at the night rung, so the
+         * fixed deep-night smoke frame's background is unchanged -- then the stick
+         * figures as thin quads in the standard
          * mode with the flat combiner, fill-mode rectangles for the stars and the
          * bodies, the label text, then hand the surface to the VI.  The lines come
          * first so the stars overwrite the crossings (docs/specs/N64P-5-prd.yaml's
@@ -3199,7 +4064,22 @@ int main(void)
          * is the pre-ticket frame, so standard mode is still entered -- it is the mode
          * the frame is written for, and skipping it for one stage would make the draw
          * order depend on the toggle. */
-        rdpq_attach_clear(surface, NULL);
+        /* The clear colour is recomputed from the recorded sun altitude every
+         * frame -- starfield_twilight_rgb clamps the altitude into the rung band
+         * and answers a NaN with the night colour, so no altitude the recompute
+         * chain can record escapes into a fill channel -- and the fill itself is
+         * rdpq's explicit clear to that colour, inside the draw stage's tick
+         * window like the clear it replaces. */
+        /* The added-work window around the twilight colour (docs/specs/
+         * N64P-8-prd.yaml EPIC-3): the ramp call is the whole of the colour's
+         * per-frame cost, so the window is the two ticks around it, summed into
+         * the frame's accumulator. */
+        twilight_tick = TICKS_READ();
+        starfield_twilight_rgb(g_sun_altitude_degrees, background_rgb);
+        g_ticks_added += TICKS_SINCE(twilight_tick);
+        rdpq_attach(surface, NULL);
+        rdpq_clear(RGBA32(background_rgb[0], background_rgb[1],
+                          background_rgb[2], 255));
         rdpq_set_mode_standard();
         if (g_lines_on) {
             draw_constellations();
@@ -3228,11 +4108,24 @@ int main(void)
          * (docs/specs/N64P-6-prd.yaml US-6's decision).  The time-source line
          * is the one docs/specs/N64P-7-prd.yaml US-1 asks for: one short line
          * naming the source the boot resolution chose -- joybus, dd, bb or
-         * "fixed" -- beside the applied instant's own date and time, the
-         * offset in hours that was applied and the DST state it comes from,
-         * printed at (8, 24) below the frame-time readout and inside the
-         * reserved readout rectangle src/render/starfield.h declares, so the
-         * label stage's collision rule keeps label text off it too.  The
+         * "fixed" -- beside the applied instant's date and time, the offset in
+         * hours that was applied and the DST state it comes from, printed at
+         * (8, 24) below the frame-time readout.  docs/specs/N64P-8-prd.yaml
+         * EPIC-1 / US-1 extends that same line with the speed tag the shoulder
+         * ladder is at: the rung's own speed printed out of
+         * skytime_speed_steps itself -- 1x, 60x, 600x, 3600x -- never a
+         * duplicated literal list of the rungs, and the date and time are the
+         * applied instant's civil reading, g_readout_local, which
+         * sky_local_time_from_jd fills from g_time.jd and the session offset
+         * and readout_local_refresh keeps current wherever the instant
+         * changes -- the boot resolution, the fixed-source build, the running
+         * clock's advance (a clamped instant keeping the fields of the bound
+         * it stuck at), the clock poll and the set-time apply.  The whole
+         * string stays the one line at (8, 24) inside the reserved readout
+         * rectangle src/render/starfield.h's STARFIELD_LABEL_RESERVED_MAX_X /
+         * _MAX_Y bounds pin -- the band the label stage's collision rule keeps
+         * label text off -- with no second text block and no growth down into
+         * the band the set-time screen and the tonight panel print in.  The
          * set-time screen prints between the labels and the readouts while it
          * is open (docs/specs/N64P-7-prd.yaml EPIC-2), below the reserved
          * rectangle's band, so the readouts stay the last text written and the
@@ -3250,11 +4143,12 @@ int main(void)
         if (g_ui_mode == UI_MODE_TONIGHT) {
             draw_tonight_panel();
         }
-        rdpq_text_printf(NULL, STARS_FONT_ID, 8, 24, "%s %04d-%02d-%02d %02d:%02d %+.0fh %s",
+        rdpq_text_printf(NULL, STARS_FONT_ID, 8, 24, "%s %04d-%02d-%02d %02d:%02d %+.0fh %s %.0fx",
                          g_time_source_name,
-                         g_applied_local.year, g_applied_local.month, g_applied_local.day,
-                         g_applied_local.hour, g_applied_local.minute,
-                         g_applied_offset_hours, g_applied_dst ? "DST" : "STD");
+                         g_readout_local.year, g_readout_local.month, g_readout_local.day,
+                         g_readout_local.hour, g_readout_local.minute,
+                         g_applied_offset_hours, g_applied_dst ? "DST" : "STD",
+                         skytime_speed_steps[g_time_speed_index]);
         rdpq_text_printf(NULL, STARS_FONT_ID, 8, 12, "%.1f ms",
                          delta_time * 1000.0f);
         g_ticks_text = TICKS_SINCE(text_tick);
@@ -3267,7 +4161,8 @@ int main(void)
                    TICKS_TO_MS(g_ticks_cpu), g_ticks_proj, TICKS_TO_MS(g_ticks_proj),
                    g_ticks_rdp, TICKS_TO_MS(g_ticks_rdp), g_ticks_text,
                    TICKS_TO_MS(g_ticks_text), g_ticks_total,
-                   TICKS_TO_MS(g_ticks_total), delta_time * 1000.0f);
+                   TICKS_TO_MS(g_ticks_total), delta_time * 1000.0f,
+                   g_ticks_added, TICKS_TO_MS(g_ticks_added));
             g_tick_last_timing_log = frame_tick;
 #if SIMULATED_PAN_FRAMES > 0
             sim_pan_log();

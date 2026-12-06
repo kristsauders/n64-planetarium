@@ -20,6 +20,13 @@ the shape of the port:
 * the Python reference answers the same: skymodel.localtime's offset is -4.0
   inside each committed DST window and -5.0 outside, and its jd_from_local
   lands on the committed jd inside the same band.
+* the whole-library harness tests/c/main.c also carries the N64P-8 JD-to-local
+  readout rows -- nine local readings that round-trip through
+  skytime_jd_from_local and sky_local_time_from_jd, the instants one hour and
+  one second to either side of every 2026-2030 DST transition, and the clamped
+  DE421 bound JDs -- and the tests below re-derive every one of those rows from
+  skymodel.localtime's rule at a 1 s tolerance, so the readout cannot drift
+  around the transitions.
 
 Run with `python3 -m pytest -q tests/test_sky_utc_c.py` or as part of `make test`.
 Only the host compiler is used: `make cross` is where the MIPS toolchain is
@@ -28,10 +35,13 @@ stub half of that gate's text here.
 """
 
 import json
+import math
 import re
 import shutil
 import subprocess
 import sys
+from calendar import monthrange
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -41,6 +51,8 @@ SRC = ROOT / "src"
 
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
+
+from skymodel import localtime, timeutils  # noqa: E402
 
 LOCALTIME_C = ROOT / "src" / "sky" / "localtime.c"
 TEST_MAIN_C = ROOT / "tests" / "c" / "utc_main.c"
@@ -395,3 +407,306 @@ def test_the_cross_stub_calls_both_localtime_entry_points() -> None:
     assert "skytime_jd_from_local(" in stub, stub
     assert re.search(r"volatile float \w+;", stub), stub
     assert re.search(r"volatile double \w+;", stub), stub
+
+
+# ---------------------------------------------------------------------------
+# The N64P-8 JD-to-local readout rows in tests/c/main.c, judged against the
+# skymodel.localtime reference.
+# ---------------------------------------------------------------------------
+
+SKY_H = ROOT / "src" / "sky" / "sky.h"
+HARNESS_MAIN_C = ROOT / "tests" / "c" / "main.c"
+
+# Every src/sky/ unit `make test-c` links into tests/c/main.c, in the order the
+# whole-library build names them.
+SKY_SOURCES = (
+    ROOT / "src" / "sky" / "time.c",
+    ROOT / "src" / "sky" / "localtime.c",
+    ROOT / "src" / "sky" / "coords.c",
+    ROOT / "src" / "sky" / "observer.c",
+    ROOT / "src" / "sky" / "sun.c",
+    ROOT / "src" / "sky" / "moon.c",
+    ROOT / "src" / "sky" / "planets.c",
+    ROOT / "src" / "sky" / "twilight.c",
+)
+
+# The row tolerances: the JD pairing band in days and the field comparison the
+# bead states in seconds.  The fields are whole numbers, so the 1-second band
+# is room for the double's own noise in the JD, not a real slack.
+JD_LOCAL_JD_TOLERANCE_DAYS = 1e-6
+JD_LOCAL_FIELD_TOLERANCE_SECONDS = 1.0
+
+# The DE421 bounds the clamp rows convert, as sky.h's RANGE calendar names them.
+DE421_MIN_JD = 2415020.5
+DE421_MAX_JD = 2469807.5
+
+ROUNDTRIP_ROW = re.compile(
+    r"^jd-to-local roundtrip (\S+) base (-?[0-9.]+) jd ([0-9.]+) "
+    r"fields (\d+)-(\d+)-(\d+) (\d+):(\d+):(\d+)$",
+    re.MULTILINE,
+)
+ADJACENT_ROW = re.compile(
+    r"^jd-to-local adjacent year (\d+) kind (spring|fall) side (before|after) "
+    r"delta (-?\d+) jd ([0-9.]+) fields (\d+)-(\d+)-(\d+) (\d+):(\d+):(\d+) "
+    r"offset (-?[0-9.]+)$",
+    re.MULTILINE,
+)
+CLAMP_ROW = re.compile(
+    r"^jd-to-local clamp (edge min|edge max|stuck) jd ([0-9.]+) "
+    r"fields (\d+)-(\d+)-(\d+) (\d+):(\d+):(\d+)$",
+    re.MULTILINE,
+)
+JD_LOCAL_CHECKS_ROW = re.compile(r"^jd-to-local checks (\d+) failures (\d+)$", re.MULTILINE)
+
+# The nine round-trip readings tests/c/main.c walks, as
+# label -> ((year, month, day, hour, minute, second), base offset).  The
+# expectations below are re-derived from skymodel.localtime, never read back
+# from the harness.
+JD_LOCAL_ROUNDTRIP_READINGS = {
+    "summer-evening": ((2026, 7, 15, 21, 30, 0), -5.0),
+    "winter-noon": ((2025, 1, 15, 12, 0, 0), -5.0),
+    "pre-jump": ((2026, 3, 8, 1, 30, 0), -5.0),
+    "post-jump": ((2026, 3, 8, 3, 30, 0), -5.0),
+    "fold": ((2026, 11, 1, 1, 30, 0), -5.0),
+    "post-fall": ((2026, 11, 1, 2, 30, 0), -5.0),
+    "leap-day": ((2028, 2, 29, 12, 0, 0), -5.0),
+    "last-rule-year": ((2030, 6, 1, 8, 45, 30), -5.0),
+    "session-override": ((2026, 1, 15, 6, 0, 0), -8.0),
+}
+
+# The day number datetime's first day carries under the March-origin count the
+# C unit splits JDs on: derived from the reference itself, never restated.
+_MARCH_ORIGIN_DAY_NUMBER = round(
+    timeutils.julian_date_from_utc(datetime(1, 1, 1)) - timeutils.JD_AT_MARCH_ORIGIN
+)
+
+
+@pytest.fixture(scope="session")
+def jd_local_harness(tmp_path_factory: pytest.TempPathFactory) -> str:
+    """Build and run the whole-library harness once per session.
+
+    tests/c/main.c linked against every src/sky/ unit, exactly how `make
+    test-c` builds it, because the N64P-8 JD-to-local readout rows live in that
+    harness; the returned stdout carries those rows for the tests below to
+    parse.
+    """
+    build = tmp_path_factory.mktemp("sky_jd_local")
+    objects = []
+    for source in (*SKY_SOURCES, HARNESS_MAIN_C):
+        obj = build / f"{source.stem}.o"
+        _compile_clean(build, source, obj, (ROOT,))
+        objects.append(obj)
+    executable = build / "sky_harness"
+    link = subprocess.run(
+        [_compiler(), *HOST_CFLAGS, "-o", str(executable),
+         *(str(obj) for obj in objects), "-lm"],
+        capture_output=True, text=True, check=False,
+    )
+    assert link.returncode == 0, (
+        f"linking the whole-library harness failed:\n{link.stdout}{link.stderr}"
+    )
+    # The harness writes its worst-error report to build/worst_errors.txt under
+    # its working directory; run it from a temp directory with a build/ inside
+    # so a pytest-only run never rewrites the repository-root artifact that
+    # `make test-c` records.
+    run_dir = build / "run"
+    (run_dir / "build").mkdir(parents=True)
+    run = subprocess.run(
+        [str(executable)], capture_output=True, text=True, check=False, cwd=run_dir
+    )
+    assert run.returncode == 0, (
+        f"the whole-library harness failed:\n{run.stdout}\n{run.stderr}"
+    )
+    return run.stdout
+
+
+def _jd_local_expected_fields(jd: float, base: float) -> tuple[int, ...]:
+    """The civil reading skymodel.localtime's rule gives a UTC JD, as
+    (year, month, day, hour, minute, second).
+
+    The two-candidate resolution src/sky/localtime.c's sky_local_time_from_jd
+    owns: split the JD at the base offset and at the DST offset, and take the
+    DST side when the rule puts both splits inside the 2026-2030 window, the
+    base side otherwise -- which is the civil reading the site's clock shows at
+    the instant, the spring-forward gap hour resolving to the real hour before
+    the jump and the hour the rule's map skips after the fall-back to the
+    clock's second pass through the fold.  The window question is answered by
+    localtime.is_dst, the reference the local-to-JD gate is judged by, and the
+    civil date by :mod:`datetime` arithmetic: no calendar code of the port's
+    own is restated here.
+    """
+
+    def split(offset_hours: float) -> tuple[int, ...]:
+        day_value = jd + offset_hours / 24.0 - timeutils.JD_AT_MARCH_ORIGIN
+        day_number = math.floor(day_value)
+        seconds_of_day = (day_value - day_number) * timeutils.SECONDS_PER_DAY
+        whole_seconds = math.floor(seconds_of_day + 0.5)
+        if whole_seconds >= timeutils.SECONDS_PER_DAY:
+            whole_seconds -= timeutils.SECONDS_PER_DAY
+            day_number += 1
+        civil = date(1, 1, 1) + timedelta(days=day_number - _MARCH_ORIGIN_DAY_NUMBER)
+        return (
+            civil.year,
+            civil.month,
+            civil.day,
+            whole_seconds // 3600,
+            whole_seconds % 3600 // 60,
+            whole_seconds % 60,
+        )
+
+    standard = split(base)
+    dst = split(localtime.DST_OFFSET_HOURS)
+    standard_in_window = localtime.is_dst(standard[0], standard[1], standard[2], standard[3])
+    dst_in_window = localtime.is_dst(dst[0], dst[1], dst[2], dst[3])
+    return dst if standard_in_window and dst_in_window else standard
+
+
+def _fields_as_datetime(fields: tuple[int, ...]) -> datetime:
+    return datetime(fields[0], fields[1], fields[2], fields[3], fields[4], fields[5])
+
+
+def _field_seconds_delta(got: tuple[int, ...], expected: tuple[int, ...]) -> float:
+    """The absolute difference between two civil readings, in seconds."""
+    return abs((_fields_as_datetime(got) - _fields_as_datetime(expected)).total_seconds())
+
+
+def test_sky_h_declares_the_jd_to_local_readout_helper() -> None:
+    """The acceptance criterion in words: the helper exists in
+    src/sky/localtime.c and is declared beside the localtime family of
+    src/sky/sky.h, taking the UTC JD, the base offset and the output reading."""
+    header = SKY_H.read_text(encoding="utf-8")
+    assert "void sky_local_time_from_jd(double jd, float base_offset_hours," in header, (
+        "src/sky/sky.h does not declare sky_local_time_from_jd beside the "
+        "localtime family"
+    )
+    source = LOCALTIME_C.read_text(encoding="utf-8")
+    assert "void sky_local_time_from_jd(" in source, (
+        "src/sky/localtime.c does not define sky_local_time_from_jd"
+    )
+
+
+def test_jd_to_local_roundtrip_rows_return_the_readings(jd_local_harness: str) -> None:
+    """Every round-trip row: a known local instant converts through
+    skytime_jd_from_local to a JD and back through sky_local_time_from_jd to
+    the same calendar fields, and the row's JD is the reference jd_from_local's
+    own for that reading at that base offset."""
+    rows = ROUNDTRIP_ROW.findall(jd_local_harness)
+    labels = {row[0] for row in rows}
+    assert labels == set(JD_LOCAL_ROUNDTRIP_READINGS), labels
+    for label, base_text, jd_text, year, month, day, hour, minute, second in rows:
+        reading, base = JD_LOCAL_ROUNDTRIP_READINGS[label]
+        assert float(base_text) == base, (label, base_text, base)
+        got = (int(year), int(month), int(day), int(hour), int(minute), int(second))
+        assert got == reading, (label, got, reading)
+        expected_jd = localtime.jd_from_local(reading, base)
+        # Tolerance: the 1e-6-day pairing band; both sides build the JD from
+        # the same whole-second reading, so the delta is the double's noise.
+        assert abs(float(jd_text) - expected_jd) <= JD_LOCAL_JD_TOLERANCE_DAYS, label
+
+
+def test_jd_to_local_adjacent_rows_match_the_python_reference(jd_local_harness: str) -> None:
+    """Every 2026-2030 transition, one hour and one second to either side: the
+    row's JD and civil fields are the reference's own inside the 1-second
+    tolerance, and at a whole hour the offset the fields imply is the side the
+    instant sits on -- standard before the spring-forward, DST after it, DST on
+    the fold before the fall-back and standard an hour after it."""
+    rows = ADJACENT_ROW.findall(jd_local_harness)
+    assert len(rows) == 40, f"expected 40 adjacent rows, the harness printed {len(rows)}"
+    seen: set[tuple[int, str, str, int]] = set()
+    for year_text, kind, side, delta_text, jd_text, y, m, d, h, mi, s, offset_text in rows:
+        year = int(year_text)
+        delta = int(delta_text)
+        spring = kind == "spring"
+        assert 2026 <= year <= 2030, year
+        assert (side == "before") == (delta < 0), (kind, side, delta)
+        transition_day = (
+            localtime.second_sunday_of_march(year)
+            if spring
+            else localtime.first_sunday_of_november(year)
+        )
+        # Both transitions happen at 02:00 local wall-clock: 07:00 UTC on the
+        # spring-forward Sunday (02:00 EST before the jump) and 06:00 UTC on
+        # the fall-back Sunday (02:00 EDT before the turn-back).
+        transition_utc = datetime(year, transition_day.month, transition_day.day,
+                                  7 if spring else 6, 0, 0)
+        expected_jd = timeutils.julian_date_from_utc(transition_utc) + delta / 86400.0
+        # Tolerance: the 1e-6-day pairing band between the harness's JD and
+        # the reference's own for the same instant.
+        assert abs(float(jd_text) - expected_jd) <= JD_LOCAL_JD_TOLERANCE_DAYS, (
+            year, kind, side, delta, jd_text, expected_jd
+        )
+        got = (int(y), int(m), int(d), int(h), int(mi), int(s))
+        expected = _jd_local_expected_fields(expected_jd, -5.0)
+        # Tolerance: the bead's 1 second, the band a whole-second field
+        # comparison carries against the double's JD noise.
+        assert _field_seconds_delta(got, expected) <= JD_LOCAL_FIELD_TOLERANCE_SECONDS, (
+            year, kind, side, delta, got, expected
+        )
+        if abs(delta) == 3600:
+            if spring:
+                wanted = (
+                    localtime.US_EASTERN_STANDARD_OFFSET_HOURS
+                    if delta < 0
+                    else localtime.DST_OFFSET_HOURS
+                )
+            else:
+                wanted = (
+                    localtime.DST_OFFSET_HOURS
+                    if delta < 0
+                    else localtime.US_EASTERN_STANDARD_OFFSET_HOURS
+                )
+            assert float(offset_text) == wanted, (year, kind, side, offset_text, wanted)
+        seen.add((year, kind, side, delta))
+    # The side names the sign of the delta: "before" carries -3600 and -1,
+    # "after" carries 1 and 3600, so the walked set is the four signed deltas
+    # over the five rule years and the two transitions.
+    expected_keys = {
+        (year, kind, side, delta)
+        for year in range(2026, 2031)
+        for kind in ("spring", "fall")
+        for side, delta in (("before", -3600), ("before", -1), ("after", 1), ("after", 3600))
+    }
+    assert seen == expected_keys, sorted(expected_keys - seen)
+
+
+def test_jd_to_local_clamp_rows_convert_the_de421_bounds(jd_local_harness: str) -> None:
+    """The two clamped bound JDs and the stuck instant the advance returns at
+    the upper bound: the fields are the reference's civil reading of the bound
+    inside the 1-second tolerance, and no field is garbage -- month 1-12, day a
+    real day of that month, hour 0-23, minute and second 0-59."""
+    rows = CLAMP_ROW.findall(jd_local_harness)
+    assert len(rows) == 3, f"expected 3 clamp rows, the harness printed {len(rows)}"
+    by_edge = {row[0]: row for row in rows}
+    assert set(by_edge) == {"edge min", "edge max", "stuck"}, sorted(by_edge)
+    for edge, jd_text, y, m, d, h, mi, s in rows:
+        jd = float(jd_text)
+        bound = DE421_MIN_JD if edge == "edge min" else DE421_MAX_JD
+        assert abs(jd - bound) <= JD_LOCAL_JD_TOLERANCE_DAYS, (edge, jd, bound)
+        got = (int(y), int(m), int(d), int(h), int(mi), int(s))
+        expected = _jd_local_expected_fields(jd, -5.0)
+        # Tolerance: the bead's 1 second against the reference's reading.
+        assert _field_seconds_delta(got, expected) <= JD_LOCAL_FIELD_TOLERANCE_SECONDS, (
+            edge, got, expected
+        )
+        assert 1 <= got[1] <= 12, (edge, got)
+        assert 1 <= got[2] <= monthrange(got[0], got[1])[1], (edge, got)
+        assert 0 <= got[3] <= 23, (edge, got)
+        assert 0 <= got[4] <= 59, (edge, got)
+        assert 0 <= got[5] <= 59, (edge, got)
+
+
+def test_jd_to_local_rows_are_walked_whole(jd_local_harness: str) -> None:
+    """The anti-vacuity rule: the harness reports zero failures over a check
+    count that covers every row's fields, so a pass above is a measurement and
+    not an empty walk."""
+    found = JD_LOCAL_CHECKS_ROW.search(jd_local_harness)
+    assert found is not None, f"the harness printed no jd-to-local count line:\n{jd_local_harness}"
+    checks, failures = int(found.group(1)), int(found.group(2))
+    assert failures == 0, found.group(0)
+    assert checks >= 9 * 6 + 40 * 6 + 3 * 6, (
+        f"the harness ran {checks} jd-to-local checks, fewer than the rows' "
+        "fields alone account for"
+    )
+    assert len(ROUNDTRIP_ROW.findall(jd_local_harness)) == len(JD_LOCAL_ROUNDTRIP_READINGS)
+    assert len(ADJACENT_ROW.findall(jd_local_harness)) == 40
+    assert len(CLAMP_ROW.findall(jd_local_harness)) == 3

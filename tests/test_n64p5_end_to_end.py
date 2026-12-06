@@ -591,13 +591,16 @@ def test_cdown_and_the_build_knob_drive_the_one_line_flag() -> None:
 
 def _draw_stars_body(text: str) -> str:
     """draw_stars' body, sliced from its definition to the start of ``main``, or to the
-    body-marker stage N64P-6 now inserts between the two: this gate is about the star
-    stage alone."""
+    body-marker stage N64P-6 inserts between the two -- with the Moon disc's
+    queue_moon_rectangle() and draw_moon_disc() N64P-8 puts ahead of it: this gate is
+    about the star stage alone."""
     start = text.index("static void draw_stars(void)")
     end = text.index("\nint main(void)", start)
-    bodies_at = text.find("\nstatic void draw_bodies(void)", start)
-    if bodies_at != -1 and bodies_at < end:
-        end = bodies_at
+    for marker in ("\nstatic void draw_bodies(void)", "\nstatic void queue_moon_rectangle(",
+                   "\nstatic void draw_moon_disc("):
+        at = text.find(marker, start)
+        if at != -1 and at < end:
+            end = at
     return text[start:end]
 
 
@@ -722,9 +725,8 @@ def test_the_round_disc_shape_is_one_contract_across_the_render_layer_the_rom_an
         "draw_stars does not set exactly one fill colour per drawn star"
     )
     assert re.search(
-        r"rdpq_set_fill_color\(RGBA32\(g_star_draw\[i\]\.rgb\[0\],\s*g_star_draw\[i\]\.rgb\[1\],"
-        r"\s*g_star_draw\[i\]\.rgb\[2\],\s*255\)\)", stars
-    ), "draw_stars does not fill from the tinted triple the draw table carries"
+        r"rdpq_set_fill_color\(RGBA32\(faded\[0\],\s*faded\[1\],\s*faded\[2\],\s*255\)\)", stars
+    ), "draw_stars does not fill from the faded channels scaled from the draw table's tinted triple"
     skip = stars.index("if (!screen.visible) {")
     colour = stars.index("rdpq_set_fill_color(")
     assert skip < colour, (
@@ -890,9 +892,11 @@ def test_the_rom_tints_each_star_with_the_render_mapping_of_its_own_packed_bv() 
 
     stars = _draw_stars_body(main)
     assert re.search(
-        r"rdpq_set_fill_color\(RGBA32\(g_star_draw\[i\]\.rgb\[0\],\s*g_star_draw\[i\]\.rgb\[1\],"
-        r"\s*g_star_draw\[i\]\.rgb\[2\],\s*255\)\)", stars
-    ), "draw_stars fills from other than the packed-B-V tint draw_precompute left in the draw table"
+        r"rdpq_set_fill_color\(RGBA32\(faded\[0\],\s*faded\[1\],\s*faded\[2\],\s*255\)\)", stars
+    ), (
+        "draw_stars fills from other than the fade-scaled channels of the packed-B-V tint "
+        "draw_precompute left in the draw table"
+    )
 
 
 # ---------------------------------------------------------------------------

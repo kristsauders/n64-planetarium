@@ -33,7 +33,8 @@ TICKET_ARTIFACTS = ROOT / ".ticket"
 
 # The recorded tickets: the index rows and the spec copies must move together.
 RECORDED_TICKETS = (
-    "N64P-3", "N64P-4", "N64P-9", "N64P-5", "N64P-13", "N64P-10", "N64P-6", "N64P-7"
+    "N64P-3", "N64P-4", "N64P-9", "N64P-5", "N64P-13", "N64P-10", "N64P-6", "N64P-7",
+    "N64P-8"
 )
 
 # The one-sentence summary each index row carries, as approved for that ticket.
@@ -78,6 +79,12 @@ EXPECTED_SUMMARY = {
         "with compass direction and altitude, aimed with A and recomputed only when the "
         "applied time changes."
     ),
+    "N64P-8": (
+        "Adds a shoulder-button time-speed ladder (1x/60x/600x/3600x) with an on-screen "
+        "time and speed readout, drives the background from the sun's altitude through "
+        "the twilight gradient with magnitude-ordered star fading, and draws the moon "
+        "with its illuminated fraction and correct bright limb."
+    ),
 }
 
 # The title each index row carries for its ticket.
@@ -90,6 +97,7 @@ EXPECTED_TITLE = {
     "N64P-10": "Round, gently coloured stars",
     "N64P-6": "Sun, Moon, planets and labels (build order step 4, part 2)",
     "N64P-7": "Real time and a 'what's up tonight' mode (build order step 4, part 3)",
+    "N64P-8": "Time flow, twilight and moon phases",
 }
 
 # SHA-256 of every committed spec copy, taken from the `.ticket/` artifacts at
@@ -111,6 +119,8 @@ RECORDED_SHA256 = {
     "N64P-6-interview.yaml": "8de795be83c58eb789facc95c0ae7202e2f0e176d8edb82a81779c47579d2e9d",
     "N64P-7-prd.yaml": "40651b88c1ab61f3eed843ffddc8311e7ba017929669edda3ec44d6b5cb17fe4",
     "N64P-7-interview.yaml": "8cb6fa371d472f5c95b5a0a10b22be0e5bebaa3aed50279306b0932afdec2ad5",
+    "N64P-8-prd.yaml": "f0bacfcf54795819e2909bfa77bbeca6fedae23f5c5f71bc27e061c9fefc8bf5",
+    "N64P-8-interview.yaml": "9c73e1b9e2f0b93a30a1e0bb1386abd13c67c2020330d6c297a9f7c2360aa25a",
 }
 
 TICKET_ID_RE = re.compile(r"N64P-\d+")

@@ -120,6 +120,30 @@ static long days_from_civil(int year, int month, int day) {
     return (long)era * 146097L + (long)day_of_era;
 }
 
+/* The civil date of a March-origin day number: the inverse of
+ * days_from_civil, Howard Hinnant's civil_from_days run on the day number
+ * days_from_civil already produces.  His += 719468 shift from 1970-01-01 to
+ * the March origin is already inside that number, so the shift is not repeated
+ * here; the era, year-of-era and day-of-year arithmetic is the same shape the
+ * forward direction above runs. */
+static void civil_from_day_number(long day_number, int *year, int *month, int *day) {
+    long era = (day_number >= 0) ? day_number / 146097
+                                 : (day_number - 146096) / 146097;
+    long day_of_era = day_number - era * 146097; /* [0, 146096] */
+    long year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
+    long full_year = year_of_era + era * 400;
+    long day_of_year =
+        day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100); /* [0, 365] */
+    long month_pair = (5 * day_of_year + 2) / 153; /* [0, 11], March = 0 */
+    long day_of_month = day_of_year - (153 * month_pair + 2) / 5 + 1; /* [1, 31] */
+    long month_of_year = month_pair + ((month_pair < 10) ? 3 : -9); /* [1, 12] */
+    full_year += (month_of_year <= 2) ? 1 : 0;
+    *year = (int)full_year;
+    *month = (int)month_of_year;
+    *day = (int)day_of_month;
+}
+
 /* The leap rule of the proleptic Gregorian calendar: a year is a leap year
  * when it divides by 4 and not by 100, or divides by 400. */
 static int sky_local_is_leap_year(int year) {
@@ -190,8 +214,37 @@ static int sky_local_dst_in_effect(const struct sky_local_time *local) {
     return in_rule_year && after_start && before_end;
 }
 
+/* Splits a UTC Julian date into the civil reading it names at an offset: the
+ * local JD is the UTC JD shifted by the offset, its March-origin day number is
+ * the floor of that shift, and the carried fraction is the seconds of the UTC
+ * day at 86400 seconds per day.  The seconds are rounded to the nearest whole
+ * second -- the resolution the readout shows -- so an instant built from
+ * whole seconds comes back as the same whole seconds despite the double
+ * noise of the JD itself; a round-up past the end of the day carries into the
+ * next day number. */
+static void sky_local_split_jd(double jd, float offset_hours,
+                               struct sky_local_time *out) {
+    double local_jd = /* double: JD spacing at 2.4e6, the shift the offset adds */
+        jd + (double)offset_hours / 24.0;
+    double day_value = /* double: JD spacing at 2.4e6 */
+        local_jd - SKY_LOCALTIME_JD_AT_MARCH_ORIGIN;
+    long day_number = (long)floor(day_value);
+    double seconds_of_day = /* double: the carried fraction of the day at JD spacing */
+        (day_value - (double)day_number) * SKY_LOCALTIME_SECONDS_PER_DAY;
+    long whole_seconds = (long)floor(seconds_of_day + 0.5);
+    if (whole_seconds >= SKY_LOCALTIME_SECONDS_PER_DAY) {
+        whole_seconds -= SKY_LOCALTIME_SECONDS_PER_DAY;
+        day_number += 1;
+    }
+    civil_from_day_number(day_number, &out->year, &out->month, &out->day);
+    out->hour = (int)(whole_seconds / 3600);
+    out->minute = (int)((whole_seconds % 3600) / 60);
+    out->second = (int)(whole_seconds % 60);
+}
+
 /* ---------------------------------------------------------------------------
- * The public surface: the offsets and the local-to-JD step.
+ * The public surface: the offsets, the local-to-JD step and the JD-to-local
+ * readout step.
  * ------------------------------------------------------------------------- */
 
 float sky_us_eastern_offset_hours(const struct sky_local_time *local) {
@@ -217,6 +270,36 @@ double skytime_jd_from_local( /* double: JD spacing at 2.4e6 */
     long utc_day = civil_day + (long)day_shift;
     return SKY_LOCALTIME_JD_AT_MARCH_ORIGIN + (double)utc_day
         + seconds_of_day / SKY_LOCALTIME_SECONDS_PER_DAY;
+}
+
+/* The JD-to-local readout step, the inverse of skytime_jd_from_local for every
+ * instant its map reaches: the reading it converts to a JD comes back as the
+ * same fields.  The UTC instant is read against two candidate offsets -- the
+ * base offset and the DST offset -- and the DST rule of this file decides
+ * which candidate is the reading: the base side when the base-split reading is
+ * outside the window, the DST side when both splits are inside it.  The two
+ * instants where that decision is not a single answer resolve to the civil
+ * reading the site's clock shows: on the start Sunday the hour the spring-forward
+ * gap maps onto also carries the real hour before the jump, and the base side
+ * (the real one) is the earlier reading; in the hour the rule's map skips after
+ * the fall-back -- no wall-clock reading converts to it -- the base split is
+ * the clock's second pass through the fold hour and is shown as given.  A
+ * clamped instant, the JD skytime_advance_jd sticks at, converts as given, to
+ * fields that may name a day or a year outside the accepted RTC range: the
+ * civil reading of that instant is still the reading. */
+void sky_local_time_from_jd( /* double: JD spacing at 2.4e6 */
+    double jd, float base_offset_hours, struct sky_local_time *out) {
+    struct sky_local_time standard_reading;
+    struct sky_local_time dst_reading;
+    sky_local_split_jd(jd, base_offset_hours, &standard_reading);
+    sky_local_split_jd(jd, SKY_LOCALTIME_DST_OFFSET_HOURS, &dst_reading);
+    const int standard_in_window = sky_local_dst_in_effect(&standard_reading);
+    const int dst_in_window = sky_local_dst_in_effect(&dst_reading);
+    if (standard_in_window && dst_in_window) {
+        *out = dst_reading;
+    } else {
+        *out = standard_reading;
+    }
 }
 
 /* ---------------------------------------------------------------------------

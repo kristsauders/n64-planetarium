@@ -1,0 +1,483 @@
+schema_version: 1
+ticket_id: N64P-8
+artifact: prd
+status: approved
+source_interview:
+  content_sha256: 9c73e1b9e2f0b93a30a1e0bb1386abd13c67c2020330d6c297a9f7c2360aa25a
+product:
+  problem_statement: >-
+    The ROM shows a single frozen instant or live real time, so the sky never appears to move: there is no way to watch
+    twilight fall, stars fade or the moon wax and wane. Add a shoulder-button time-speed ladder with an on-screen time
+    and speed readout, keep the sky recomputing at 60 fps while time runs within a bounded added tick budget, drive the
+    background colour from the sun's altitude through the N64P-2 twilight classes with magnitude-ordered star fading,
+    and draw the moon with its illuminated fraction and correct bright limb.
+  target_users:
+    - N64 players on an EverDrive or in ares who want to scrub time and watch daylight and moon phases change
+    - Testers and developers who gate the speed, fade and phase maths with host tests and make smoke
+    - Maintainers who need the frame-time report and gate upkeep recorded in README.md and docs/specs
+scope:
+  in_scope:
+    - >-
+      R/L shoulder-button speed ladder (1x/60x/600x/3600x) in the normal sky view, L+R together resetting to 1x and
+      snapping the clock to the live wall-clock source
+    - On-screen time and speed readout in the normal sky view
+    - >-
+      Per-frame sidereal rotation of precomputed star vectors; Sun/Moon/planets/twilight recomputed at most a few times
+      per second while time runs; measured and reported frame times
+    - Twilight background gradient over the N64P-2 classes (day, civil, nautical, astronomical, night)
+    - Magnitude-ordered star fading as the sky brightens, faint stars first
+    - Moon phase drawing with illuminated fraction and correct bright limb
+    - Host tests for the speed steps, fading and phase maths; make smoke still passes; README and spec-record updates
+  out_of_scope:
+    - Negative time flow or sky rewinding (L only steps the speed magnitude downward, interview Q01a)
+    - Wrapping the clock at the ephemeris boundaries (clamping instead, interview Q02)
+    - Horizon silhouette and any horizon/compass work (belongs to N64P-11, interview QFF)
+    - Constellation-line fading (ticket is silent; lines stay as they are)
+    - Changing set-time or tonight mode behaviour
+    - Additional deterministic twilight or moon-phase smoke frames (single deep-night frame kept, interview Q03)
+    - >-
+      Fixing the pre-existing at-rest/moving frame overrun (follow-up optimisation ticket, interview CFU1) and
+      re-deriving the 781,250/1,562,500-tick gates
+technical_requirements:
+  architecture_constraints:
+    - >-
+      src/sky/ stays plain C99 with no OS/console headers; the speed ladder and clamped JD advance are pure arithmetic
+      in src/sky/time.c and the JD-to-calendar helper lives in src/sky/localtime.c beside its existing calendar and DST
+      rules, all declared in src/sky/sky.h, so ROM and host harness compile the same units.
+    - >-
+      Decision: the twilight colour ramp, per-star fade curve and moon phase drawing maths land in
+      src/render/starfield.c/h beside starfield_magnitude_scale, following N64P-7's Decision that render helpers live
+      there; plain float32 C99, no libdragon include, trig only through the sky_ wrappers, as
+      tests/test_render_starfield_c.py's source scan enforces.
+    - >-
+      Only rom/main.c may reach joypad.h and the libdragon draw APIs; the frame loop keeps the
+      joypad_get_buttons_pressed one-flip-per-press pattern, with joypad.h's l and r bits joining start/z/a/c_*/d_*.
+    - >-
+      Decision: star unit vectors stay precomputed once; while speed > 1x each frame rotates them around the north
+      celestial pole axis (fixed at altitude = observer latitude, azimuth north) by the sidereal angle since they were
+      frozen and re-projects through the cached basis, so no star position entry point runs per frame.
+    - >-
+      Decision: Sun, Moon, planets, twilight altitude and moon phase recompute at most every 15 frames (4 Hz) while time
+      runs; at 1x the N64P-7 minute-stamp plus 60-frame sky_clock_poll path is unchanged.
+    - >-
+      Decision: sky_clock_poll's RTC application is suspended while speed > 1x or the instant is scrubbed, so the poll
+      never fights a scrubbed instant; L+R re-anchors to the live source and resumes it.
+    - >-
+      Decision: the 4-step ladder {1, 60, 600, 3600} and its step/clamp logic live in src/sky/time.c so host tests cover
+      the speed steps; rom/main.c holds only the index.
+    - >-
+      Decision: rom/Makefile gains a TIME_SPEED knob (rung index 0..3, default 0 = 1x) with a stamp file, mirroring
+      LINES and UTC_OFFSET, so make smoke TIME_SPEED=<rung> measures a running frame.
+  data_model:
+    - >-
+      rom/main.c statics: g_time_speed_index (0..3), a scrubbed flag, the sidereal angle the star vectors were frozen
+      at, the latest recomputed sun altitude, and the moon's illuminated fraction plus bright-limb side from the 4 Hz
+      recompute.
+    - >-
+      struct sky_local_time (src/sky/sky.h) is reused as the output shape of the new JD-to-calendar helper for the
+      readout.
+    - >-
+      The g_star_draw unit vectors stay the precompute output; rotation is fused into the per-frame projection pass and
+      the frozen table is never rewritten.
+    - >-
+      The sky stamp (minute-resolution key) and g_sky_dirty keep N64P-7 semantics at 1x; while running, the 15-frame
+      throttle sets the same dirty flag.
+  api_contracts:
+    - >-
+      New in src/sky/sky.h / src/sky/time.c: const float skytime_speed_steps[4] = {1, 60, 600, 3600}; int
+      skytime_speed_index_step(int index, int direction) clamped to 0..3; double skytime_advance_jd(double jd, float
+      speed, float delta_seconds, double min_jd, double max_jd) clamped to the DE421 bounds.
+    - >-
+      Decision: the JD-to-calendar readout helper is sky_local_time_from_jd(double jd, float base_offset_hours, struct
+      sky_local_time *out) in src/sky/localtime.c, reusing that file's 2026-2030 DST rules instead of new civil-day
+      arithmetic in time.c; localtime.c already owns those rules in the local-to-JD direction.
+    - >-
+      New in src/render/starfield.h: a Rodrigues rotation-around-axis helper (float32), void starfield_twilight_rgb
+      (float sun_altitude_degrees, uint8_t out[3]) interpolating piecewise-linearly between named rung colours at the
+      src/sky/twilight.c thresholds -0.8333/-6/-12/-18, float starfield_star_fade(float sun_altitude_degrees, float
+      vmag), and a moon phase helper returning per-row lit x-extents for a disc of a given radius from
+      (illuminated_fraction, bright_side).
+    - >-
+      Decision: the fade window maps vmag linearly into the sun-altitude band -18 deg to -0.8333 deg: the faintest star
+      (vmag 6.5) fades over [-18, -12] (astronomical to nautical), the brightest (vmag 0) over [-6, -0.8333] (civil to
+      day), the factor linear 1 to 0 inside the window and clamped outside, so faint stars vanish first.
+    - >-
+      Decision: the night rung colour is pure black (0,0,0), so the fixed deep-night smoke frame's background stays
+      unchanged (interview Q03).
+    - >-
+      Decision: the bright limb is the limb facing the sun, derived from the Sun-Moon position angle computed at the 4
+      Hz recompute; waxing and waning quarters light the correct side.
+    - >-
+      tools/check_screenshot.py keeps its exit codes 0/1/2 and all rules; thresholds change only where a measured make
+      smoke shift requires it, recorded as a Decision in README.md.
+  security_constraints:
+    - 'No new hardware writes: no RTC write path, no settimeofday; the live re-anchor only re-reads the boot source.'
+    - 'No network: no gate or runtime path downloads anything.'
+  performance_constraints:
+    - >-
+      Console math stays single precision (float, sinf, cosf); doubles only in the JD layer with the existing
+      reason-comment rule.
+    - >-
+      Decision: the work this ticket adds per frame (sidereal rotation fused into projection, twilight colour, per-star
+      fade scaling, moon phase strips, amortised 4 Hz recompute) is measured with a new stage tick field and must stay
+      at or under 156,250 ticks per frame, one fifth of the 781,250-tick 60 fps budget; the 781,250/1,562,500 gates are
+      not re-derived.
+    - >-
+      No star position, sun, moon or planet entry point runs per frame while time runs; bodies recompute at 4 Hz and
+      stars rotate only through the cached-axis transform.
+    - >-
+      The pre-existing at-rest overrun (about 930K ticks against 781,250, interview CFU1) and the moving-frame overrun
+      stay as they are; this ticket bounds only its own addition.
+  reliability_constraints:
+    - >-
+      Time clamps at the DE421 1900-2050 bounds: the clock sticks, speed steps stay selectable, and no out-of-range
+      ephemeris call is ever made (interview Q02).
+    - >-
+      The single fixed deep-night smoke frame is kept; any lit-pixel shift from the moon disc is measured and recorded
+      in README.md as a Decision, and checker thresholds are touched only if the measurement forces it (interview Q03).
+    - >-
+      make rom and make smoke pass from a clean checkout, and make test adds no new failures: the two pre-existing
+      N64P-9 frame-cost tests in tests/test_n64p9_frame_cost.py (at-rest frames about 930K ticks against the
+      781,250-tick budget) stay failing and belong to the follow-up optimisation ticket (interview CFU1).
+  error_handling_rules:
+    - skytime_advance_jd clamps at min_jd/max_jd and never returns out of range; the readout shows the stuck instant.
+    - >-
+      starfield_twilight_rgb and starfield_star_fade clamp sun altitude outside the rung band and their factors to
+      [0,1]; no NaN can reach a fill colour.
+    - >-
+      Moon disc strips are at least 1 px so the rdpq subpixel rule drops none (N64P-10 precedent); an illuminated
+      fraction outside [0,1] clamps.
+  tooling_assumptions:
+    - >-
+      Decision: source_interview.content_sha256 carries the winning interview record's hash as supplied to this session;
+      LoopTroop must keep it matching when the record is copied into docs/specs/ (N64P-7 and N64P-10 precedent).
+    - >-
+      Gates are the existing ones: make test (lint, vectors-check, python3 -m pytest -q tests, make test-c), make rom,
+      make smoke; no new target is added.
+    - >-
+      Decision: this ticket's done criterion is scoped to no-new-gate-failures -- make rom and make smoke pass and make
+      test introduces no failure beyond the two pre-existing N64P-9 frame-cost tests in tests/test_n64p9_frame_cost.py
+      -- because interview CFU1 leaves the frame overrun to the follow-up optimisation ticket and a fully green make
+      test would contradict that deferral.
+    - >-
+      New host rows extend tests/c/render_main.c (driven by tests/test_render_starfield_c.py and make test-c) and the
+      whole-library harness tests/c/main.c; no root Makefile source list changes are needed because the helpers land in
+      the already-linked starfield.c, time.c and localtime.c.
+    - >-
+      tests/test_rom_source.py, tests/test_readme.py and tests/test_spec_records.py are updated deliberately in the same
+      change as the code they gate.
+    - libdragon at $(N64_INST) provides joypad.h's l/r button bits; ares, Xvfb and ImageMagick provide make smoke.
+epics:
+  - id: EPIC-1
+    title: Shoulder-button time ladder and readout
+    objective: >-
+      R and L step the speed ladder in the sky view, L+R returns to live time, the clock clamps at the ephemeris bounds,
+      and the readout shows the applied time and speed.
+    implementation_steps:
+      - >-
+        Add the ladder and clamped JD advance to src/sky/time.c and the JD-to-calendar helper to src/sky/localtime.c,
+        declared in src/sky/sky.h.
+      - >-
+        Add pressed.r / pressed.l / both-together branches gated on g_ui_mode == UI_MODE_SKY beside the existing
+        pressed-edge branches in rom/main.c.
+      - >-
+        Advance g_time.jd by speed x delta_time per frame through the clamped helper while speed > 1x, rebuild struct
+        sky_time through the existing skytime_* chain, and suspend the clock poll's RTC application while scrubbed.
+      - >-
+        Extend the (8,24) readout with the speed tag and refresh the displayed local fields from the new JD-to-calendar
+        helper.
+    user_stories:
+      - id: US-1
+        title: Speed ladder, live-time reset and clamped time travel
+        acceptance_criteria:
+          - >-
+            R steps 1x -> 60x -> 600x -> 3600x and L steps the same ladder downward; one press is one rung; time never
+            runs backward (Q01a).
+          - The controls are ignored in set-time and tonight mode (Q01c).
+          - >-
+            L and R pressed together reset speed to 1x and snap the display clock back to the live wall-clock source
+            (Q01b).
+          - >-
+            Time clamps at 1900/2050 while the clock sticks; speed steps stay selectable and no out-of-range ephemeris
+            call is made (Q02).
+          - >-
+            The (8,24) line shows the applied local time and the current speed tag inside the reserved readout
+            rectangle.
+        implementation_steps:
+          - >-
+            skytime_speed_steps[4], skytime_speed_index_step and skytime_advance_jd in src/sky/time.c with RANGE
+            comments and double reason comments; sky_local_time_from_jd in src/sky/localtime.c; host rows assert the
+            ladder values, both-end clamping, the advance and a DST-adjacent JD-to-calendar instant within tolerance.
+          - >-
+            rom/main.c reads the pressed snapshot's l and r bits; a both-bits frame is the reset, single-bit frames are
+            steps, only when g_ui_mode == UI_MODE_SKY.
+          - >-
+            The reset re-reads the boot source (RTC or the fixed 2026-11-29 fallback), rebuilds g_time and the stamp,
+            sets g_sky_dirty once, and resumes the poll; the DE421 JD bounds come from skytime_jd_from_utc once at boot.
+          - >-
+            While speed > 1x each frame advances g_time.jd and marks the sky dirty through the EPIC-2 throttle; the
+            readout prints the speed tag from skytime_speed_steps.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - rom
+  - id: EPIC-2
+    title: Sky recomputation while time runs
+    objective: >-
+      Hold 60 fps while time runs within the bounded added budget: rotate the precomputed star vectors per frame by
+      sidereal time, recompute bodies at 4 Hz, and measure the added cost.
+    implementation_steps:
+      - >-
+        Add the rotation-around-axis helper to src/render/starfield.c/h and freeze the sidereal angle with the
+        precompute.
+      - >-
+        While speed > 1x, rotate kept star vectors around the pole axis each frame and re-project through the cached
+        basis; keep the N64P-9 cached path when time and view are static.
+      - Throttle the body/twilight recompute to every 15 frames while running, reusing the existing dirty-flag chain.
+      - >-
+        Add a stage tick field for the added work to STAGE_LOG_TIMING_FORMAT and measure with make smoke at each
+        TIME_SPEED rung.
+    user_stories:
+      - id: US-2
+        title: Per-frame sidereal rotation and few-Hz body recompute within the added tick budget
+        acceptance_criteria:
+          - >-
+            While time runs, star positions advance by rotation around the north-celestial-pole axis with no star
+            position entry point called per frame; a host row matches the rotated vectors against a Python oracle within
+            tolerance.
+          - >-
+            Sun, Moon, planets, twilight altitude and moon phase recompute at most every 15 frames while running; at 1x
+            the N64P-7 poll and stamp behaviour is unchanged.
+          - >-
+            The new stage field measures the ticket's added per-frame work at or under 156,250 ticks at every speed
+            rung.
+          - >-
+            Idle frames keep zero per-star work: the view cache still returns after reading its stamp when time and view
+            are static.
+        implementation_steps:
+          - >-
+            starfield_rotate_around_axis (Rodrigues form, float32) in starfield.c; the ROM builds the pole axis once
+            from the observer latitude.
+          - >-
+            Fuse rotation into the per-frame projection pass while speed > 1x, invalidating the view cache each running
+            frame; the frozen g_star_draw vectors are never rewritten.
+          - >-
+            A 15-frame counter sets g_sky_dirty while running so sky_recompute_chain runs at 4 Hz; the tonight list
+            rebuilds only while its panel is open, as today.
+          - >-
+            Add the added-work tick window around the rotation, fade, twilight and moon work and print it on the
+            measurement frame.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test-c
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+                - TIME_SPEED=3
+  - id: EPIC-3
+    title: Twilight gradient and magnitude-ordered star fading
+    objective: >-
+      The background follows the sun's altitude through the five twilight classes and stars fade out as the sky
+      brightens, faint ones first.
+    implementation_steps:
+      - >-
+        Add starfield_twilight_rgb and starfield_star_fade to src/render/starfield.c/h with named rung colours at the
+        twilight.c thresholds.
+      - >-
+        Compute the clear colour each frame from the latest recomputed sun altitude and replace the black
+        rdpq_attach_clear fill with it.
+      - Scale each drawn star's grey/tint channels by its fade factor in draw_stars and skip stars at factor 0.
+      - Extend the render harness and its pytest gate with ramp and fade rows against a Python oracle.
+    user_stories:
+      - id: US-3
+        title: Twilight background and faint-first star fading
+        acceptance_criteria:
+          - >-
+            The background interpolates piecewise-linearly between the five rung colours at -0.8333/-6/-12/-18 degrees,
+            the same thresholds sky_twilight_class uses, and the class decisions themselves are unchanged.
+          - The night rung is pure black, so the fixed deep-night smoke frame's background is unchanged (Q03).
+          - >-
+            Stars fade with rising sun altitude faint-first: the vmag 6.5 star is fully faded by -12 degrees and the
+            vmag 0 star not before -6 degrees, with the linear-in-vmag window of the Decision.
+          - Faded stars dim proportionally in both grey and tint channels; constellation lines do not fade.
+          - Host rows match the ramp and fade against an independently written Python oracle within stated tolerances.
+        implementation_steps:
+          - >-
+            Rung colours as named constants in starfield.c documented in README.md; the ramp clamps below -18 and above
+            -0.8333.
+          - >-
+            Fade factor computed per frame per star from its vmag and the recomputed sun altitude; the draw colour
+            scales by it without touching size.
+          - >-
+            Expectations are re-derived inline in tests/test_render_starfield_c.py the way its existing oracle rows are;
+            no new committed vector file is needed.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_render_starfield_c.py
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+  - id: EPIC-4
+    title: Moon phase drawing
+    objective: >-
+      Draw the moon as a phase-shaded disc whose lit fraction matches sky_moon_illuminated_fraction and whose bright
+      limb faces the sun.
+    implementation_steps:
+      - Add the per-row lit-extent helper to src/render/starfield.c/h.
+      - >-
+        Compute the Sun-Moon position angle at the 4 Hz recompute and store the bright-limb side with the moon's phase
+        state.
+      - Replace the moon's fill rectangle in draw_bodies with a dark disc plus lit strips built from the helper.
+      - Extend the render harness with phase rows at committed instants.
+    user_stories:
+      - id: US-4
+        title: Phase-shaded moon disc with the correct bright limb
+        acceptance_criteria:
+          - >-
+            The drawn lit area matches sky_moon_illuminated_fraction at the applied instant within the stated tolerance;
+            f near 0 draws only the dark disc and f near 1 the full bright disc.
+          - >-
+            The bright limb is on the sun-facing side: host rows at committed instants agree with a Python oracle
+            deriving the side from the Sun-Moon position angle.
+          - >-
+            Every strip is at least 1 px so none is dropped by the rdpq subpixel rule, and the disc stays inside the
+            320x240 surface.
+          - make smoke passes; any measured pixel shift of the moon marker is recorded in README.md as a Decision.
+        implementation_steps:
+          - >-
+            starfield_moon_lit_rows(f, bright_side, radius_px) returning per-row lit x-extents; the ROM keeps the moon's
+            marker size as the disc radius.
+          - >-
+            draw_bodies queues the dark disc first, then the lit strips in the moon's fill colour, only for the moon
+            body; the other six markers are unchanged.
+          - >-
+            Harness rows at the fixed instant and two committed phase instants compare strip areas and side against the
+            oracle.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test-c
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+  - id: EPIC-5
+    title: Docs, gates and spec record
+    objective: >-
+      Record the controls, the daylight behaviour and the measured frame times, and keep the source, README and
+      spec-record gates true.
+    implementation_steps:
+      - Add README sections for the speed controls, twilight fading, moon phase and the per-speed-step frame-time table.
+      - >-
+        Update tests/test_rom_source.py for the new pressed branches and stage field, and tests/test_readme.py for the
+        new claims.
+      - >-
+        Add the N64P-8 row to docs/specs/README.md beside the copies LoopTroop records and extend
+        tests/test_spec_records.py.
+      - Run the full gate chain from a clean checkout.
+    user_stories:
+      - id: US-5
+        title: README report, gate upkeep and spec record
+        acceptance_criteria:
+          - >-
+            README.md reports measured total_ticks per speed rung (1x/60x/600x/3600x) from the stage timing lines, the
+            added-work budget result, the rung colours and the fade rule, and the smoke pixel-shift Decision.
+          - tests/test_readme.py passes with the new claims checked.
+          - >-
+            docs/specs/README.md carries the N64P-8 row and tests/test_spec_records.py's recorded-ticket lists include
+            it.
+          - >-
+            make rom and make smoke pass from a clean checkout, and make test shows no failures beyond the two
+            pre-existing N64P-9 frame-cost tests in tests/test_n64p9_frame_cost.py; this ticket introduces no new
+            failure.
+        implementation_steps:
+          - >-
+            Copy measured numbers from fresh make smoke runs at each TIME_SPEED rung, never estimates; restore the
+            default-build ares log afterwards so the N64P-9 live-log gate keeps reading an idle log (N64P-5 addendum
+            precedent).
+          - >-
+            Update tests/test_rom_source.py's frame-loop assertions to name the l/r branches and the new stage field
+            without weakening existing pins.
+          - Add the spec index row in the existing table format.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+risks:
+  - >-
+    The at-rest frame already measures about 930K ticks against the 781,250-tick 60 fps budget and two N64P-9 gate tests
+    fail on it pre-existing (interview CFU1); this ticket bounds only its own addition, and the overrun is left to the
+    follow-up optimisation ticket the user was advised to create.
+  - >-
+    A running frame re-projects the field every frame like N64P-9's moving frame (783,936..819,823 ticks for the
+    4161-star rebuild); if the added-work measurement exceeds 156,250 ticks, the implementation must cut back (rotate
+    only stars passing the cull, lower the recompute cadence) rather than re-derive the gates.
+  - >-
+    At 3600x the 4 Hz body recompute lags the displayed instant by up to about 15 simulated minutes, so the twilight
+    colour and body markers step visibly while star rotation stays smooth; inherent to the ticket's few-times-per-second
+    cadence.
+  - >-
+    The moon disc changes build/smoke.png pixels; Q03 allows the shift only with a recorded Decision and threshold edits
+    only where a measurement forces them.
+  - >-
+    Running make smoke with TIME_SPEED > 0 leaves build/ares_stdout.log holding running-frame lines that
+    tests/test_n64p9_frame_cost.py's live-log gate reads; the default-build log must be restored after measurement runs.
+  - >-
+    tests/test_rom_source.py pins the frame-loop structure; the new l/r branches and stage field require a deliberate
+    update in the same change.
+  - >-
+    The new JD-to-calendar helper has no existing test vectors and src/sky/localtime.c's DST rules are only exercised
+    from the local-to-JD side, so the readout could drift around the 2026-2030 DST transitions until a host row covers a
+    DST-adjacent instant.
+  - >-
+    Per-frame rotation moves star screen places relative to N64P-9's frozen one-instant cache; the 0.05 px
+    cached-versus-direct pairing band in tests/test_render_starfield_c.py and the committed star rows may need
+    deliberate re-derivation if any of them run with time advancing.
+approval:
+  approved_by: user
+  approved_at: '2026-12-06T04:47:58.930Z'

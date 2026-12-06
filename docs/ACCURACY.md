@@ -461,6 +461,11 @@ fails.
 | `src/sky/time.c` | `skytime_julian_centuries` | `epoch_jd`: the epoch it is measured about, J2000 here |
 | `src/sky/time.c` | `skytime_lst_hours` | `skytime_lst_hours` returns double: the sidereal sum before the 24-hour wrap |
 | `src/sky/time.c` | `skytime_lst_hours` | `gmst_hours`: the GMST handed in by `sky_time_build` |
+| `src/sky/time.c` | `skytime_advance_jd` | `skytime_advance_jd` returns double: the clamped JD advance at 2.4e6 spacing |
+| `src/sky/time.c` | `skytime_advance_jd` | `jd`: the Julian date being advanced, 15 significant digits of it |
+| `src/sky/time.c` | `skytime_advance_jd` | `min_jd`: the DE421 lower bound the advance clamps to |
+| `src/sky/time.c` | `skytime_advance_jd` | `max_jd`: the DE421 upper bound the advance clamps to |
+| `src/sky/time.c` | `skytime_advance_jd` | `advanced`: jd + speed·Δt / 86 400, before the clamp |
 | `src/sky/coords.c` | `psi_a_arcseconds` | `psi_a_arcseconds` returns double: the IAU 2006 quartic in T |
 | `src/sky/coords.c` | `psi_a_arcseconds` | `t_centuries`: T to 1e-12, the same century the matrix is a polynomial of |
 | `src/sky/coords.c` | `psi_a_arcseconds` | `total`: the accumulator for a series value of 1e3 arcsec |
@@ -526,15 +531,25 @@ fails.
 | `src/sky/localtime.c` | `skytime_jd_from_local` | `utc_seconds`: the UTC seconds of the reading, whose offset term a float32 cannot hold |
 | `src/sky/localtime.c` | `skytime_jd_from_local` | `day_shift`: the whole-day carry, the floor in the double seconds domain the JD is built in |
 | `src/sky/localtime.c` | `skytime_jd_from_local` | `seconds_of_day`: the carried seconds of the UTC day, the fraction added to the 2.46e6-day JD |
+| `src/sky/localtime.c` | `sky_local_split_jd` | `jd`: the UTC Julian date being split, JD spacing at 2.4e6 |
+| `src/sky/localtime.c` | `sky_local_split_jd` | `local_jd`: the UTC JD shifted by the offset, the reading's own JD |
+| `src/sky/localtime.c` | `sky_local_split_jd` | `day_value`: that minus the March origin, whose floor is the day number |
+| `src/sky/localtime.c` | `sky_local_split_jd` | `seconds_of_day`: the carried fraction at 86 400 s/day, rounded to the whole second |
+| `src/sky/localtime.c` | `sky_local_time_from_jd` | `jd`: the UTC Julian date the readout converts, JD spacing at 2.4e6 |
 | `src/sky/sky.h` | `file scope` | `skytime_jd_from_utc` returns double: a 2.46e6 Julian date holding 40 microseconds |
 | `src/sky/sky.h` | `file scope` | `skytime_julian_centuries` returns double: T at 1e-12 |
 | `src/sky/sky.h` | `file scope` | `skytime_gmst_hours` returns double: the sidereal sum before the 24-hour wrap |
 | `src/sky/sky.h` | `file scope` | `skytime_lst_hours` returns double: the same sum with Beacon's longitude added |
 | `src/sky/sky.h` | `file scope` | `skytime_jd_from_local` returns double: the local-to-UTC Julian date, 40 microseconds of it |
+| `src/sky/sky.h` | `file scope` | `skytime_advance_jd` returns double: the clamped JD advance at 2.4e6 spacing |
 | `src/sky/sky.h` | `skytime_julian_centuries` | `jd` (prototype parameter): the date to measure |
 | `src/sky/sky.h` | `skytime_julian_centuries` | `epoch_jd` (prototype parameter): the epoch to measure about |
 | `src/sky/sky.h` | `skytime_gmst_hours` | `jd` (prototype parameter): the double-only time interface's argument |
 | `src/sky/sky.h` | `skytime_lst_hours` | `gmst_hours` (prototype parameter): the GMST the longitude is added to |
+| `src/sky/sky.h` | `skytime_advance_jd` | `jd` (prototype parameter): the Julian date to advance |
+| `src/sky/sky.h` | `skytime_advance_jd` | `min_jd` (prototype parameter): the DE421 lower bound |
+| `src/sky/sky.h` | `skytime_advance_jd` | `max_jd` (prototype parameter): the DE421 upper bound |
+| `src/sky/sky.h` | `sky_local_time_from_jd` | `jd` (prototype parameter): the UTC Julian date the readout converts |
 | `src/sky/sky.h` | `struct sky_time` | `jd`: the frame's Julian date, 0.25 day spacing in float32 |
 | `src/sky/sky.h` | `struct sky_time` | `t_centuries`: the frame's T, computed once and read by every series |
 
@@ -542,7 +557,7 @@ fails.
 
 `make test-c` compares the cross-compiled `src/sky/` against the same committed vectors
 the Python oracles use, prints one worst error per band, and writes `build/worst_errors.txt`.
-This table is those numbers as printed on the run recorded here (16 400 checks, 0 failures),
+This table is those numbers as printed on the run recorded here (16 787 checks, 0 failures),
 with the band from `tests/vectors/sky_vectors.h` beside each and the sample the worst came
 from.  `abs` and `rel` say which kind of error the harness measured, and the band cells are
 the committed literals, which `tests/test_accuracy_doc.py::test_c_worst_errors_are_recorded_inside_the_committed_bands`

@@ -62,7 +62,14 @@ What is asserted:
   tangents of the fixed view stored in the basis;
 * starfield_project_vector does no trig: its body holds no sine, cosine, tangent,
   atan2, square root or double, only dot products, one forward-component cull and the
-  two tangent-plane divisions.
+  two tangent-plane divisions;
+* the moon phase lit rows -- starfield_moon_lit_rows' half-ellipse terminator
+  pixelisation -- hold the summed lit area to the analytic pi*r^2*f, clamp a
+  fraction outside [0, 1] and a NaN fraction to the ends they are past, keep every
+  span at least 1 px wide and inside the disc's box, mirror the two bright sides as
+  exact pixel mirrors, and light the waxing quarter on the right limb and the
+  waning quarter on the left, the phase state at the three committed instants held
+  against skymodel.moon within the committed vector bands.
 
 Run with `python3 -m pytest -q tests/test_render_starfield_c.py` or as part of
 `make test`.  Only the host compiler is used.
@@ -75,9 +82,12 @@ import shutil
 import struct
 import subprocess
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+
+from skymodel import coordinates, moon, sun, timeutils
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -3184,5 +3194,1073 @@ def test_starfield_luma_is_the_weighting_the_tint_keeps_at_grey(
                 "the weights do not sum to 1, so an untinted star is not at the grey the "
                 "magnitude layer gave it"
             )
+
+
+# ---- the sidereal rotation helper (starfield_rotate_around_axis) -------------------
+#
+# tests/c/render_main.c prints the four rotation cases of docs/specs/N64P-8-prd.yaml
+# EPIC-2 as `rotate` data rows: the input vector, the pole axis and the angle each
+# case was asked at, the vector starfield_rotate_around_axis wrote, and the length
+# of that output.  The oracle below is written independently of the C code -- the
+# Rodrigues formula v' = v cos a + (k x v) sin a + k (k.v) (1 - cos a) in Python
+# double -- and holds every printed component to TOL_ROTATE_COMPONENT, the 1e-5 band
+# the bead names.  The rows come out of the same render_main.c build the B-V oracle
+# section above runs, so this section reuses its fixture.
+#
+# The pole axis is the north celestial pole direction of the project's 41.4897 N
+# observer.  The PRD's Decision fixes it "at altitude = observer latitude, azimuth
+# north", which in the site frame is (cos latitude, 0, sin latitude): the direction
+# starfield_unit_vector(latitude, 0) writes, and the direction the
+# rotate-star-vectors-per-frame bead builds the axis with.  The bead text for the
+# helper spelled the axis as (sin latitude, 0, cos latitude), which swaps the two
+# components: that vector stands at altitude 90 - 41.4897 = 48.51 degrees, not at
+# the observer's latitude, and is not the pole.  The PRD and the astronomy settle
+# it, and test_rotate_rows_hold_the_pole_axis_to_the_prd_direction below pins the
+# printed axis to (cos latitude, 0, sin latitude).
+
+OBSERVER_LATITUDE_DEGREES = 41.4897
+
+# The band on one printed component of a rotated vector against the double oracle,
+# in units of one vector: the rows print 6 decimals (5e-7 of print rounding on each
+# input and on each output), the oracle works from those rounded components, and
+# the C side computes in float32 (a few ulp per term).  1e-5 covers all three and
+# stays two orders below the 0.2475 chord a 15 degree rotation moves the vector,
+# so a wrong sign, a cross product taken the wrong way round or a wrong axis
+# cannot hide inside it.
+TOL_ROTATE_COMPONENT = 1e-5
+
+# The band on a printed output length, in units of one vector: the harness computes
+# the length in float32 and prints it, so the band covers that rounding and the
+# print rounding alone -- a Rodrigues rotation of a unit vector is a unit vector,
+# and the band is the bead's 1e-6.
+TOL_ROTATE_NORM = 1e-6
+
+# The rotation cases the harness prints, in the order it prints them.
+ROTATE_KINDS = ("identity", "axis", "pole15", "pole90")
+
+ROTATE_RE = re.compile(
+    r"^rotate index=(?P<index>\d+) kind=(?P<kind>\w+)"
+    r" vn=(?P<vn>-?[0-9.]+) ve=(?P<ve>-?[0-9.]+) vu=(?P<vu>-?[0-9.]+)"
+    r" an=(?P<an>-?[0-9.]+) ae=(?P<ae>-?[0-9.]+) au=(?P<au>-?[0-9.]+)"
+    r" angle=(?P<angle>-?[0-9.]+)"
+    r" on=(?P<on>-?[0-9.]+) oe=(?P<oe>-?[0-9.]+) ou=(?P<ou>-?[0-9.]+)"
+    r" norm=(?P<norm>-?[0-9.]+)$",
+    re.MULTILINE,
+)
+
+
+def _rotate_rows(run: str) -> dict[str, dict[str, object]]:
+    """One entry per `rotate` data row, keyed by kind: the input vector, the axis,
+    the angle the case was asked at, the output vector and the printed output
+    length."""
+    rows: dict[str, dict[str, object]] = {}
+    for match in ROTATE_RE.finditer(run):
+        kind = match["kind"]
+        assert kind not in rows, f"the render harness printed two {kind} rotation rows"
+        rows[kind] = {
+            "index": int(match["index"]),
+            "kind": kind,
+            "vec": (float(match["vn"]), float(match["ve"]), float(match["vu"])),
+            "axis": (float(match["an"]), float(match["ae"]), float(match["au"])),
+            "angle": float(match["angle"]),
+            "out": (float(match["on"]), float(match["oe"]), float(match["ou"])),
+            "norm": float(match["norm"]),
+        }
+    assert sorted(rows) == sorted(ROTATE_KINDS), (
+        f"the render harness printed the rotation cases {sorted(rows)}, not the fixed set"
+        f" {sorted(ROTATE_KINDS)}"
+    )
+    assert [rows[kind]["index"] for kind in ROTATE_KINDS] == list(range(len(ROTATE_KINDS))), (
+        "the rotation rows are not printed in one unbroken run"
+    )
+    return rows
+
+
+def _oracle_rotate(vec: tuple[float, ...], axis: tuple[float, ...],
+                   angle_degrees: float) -> tuple[float, ...]:
+    """The Rodrigues rotation the helper must write for its inputs, evaluated
+    independently of the C code: the standard formula v' = v cos a + (k x v) sin
+    a + k (k.v)(1 - cos a) in the right-handed (east, north, up) frame with the
+    true physical cross product, at the negated angle.
+
+    The site frame struct star_unit_vector stores -- (north, east, up) -- is
+    left-handed (north cross east is minus up), so the componentwise cross
+    product in storage order is the negative of the true physical cross product,
+    and the helper's positive angle_degrees is a right-handed rotation by minus
+    angle_degrees about the axis.  That sense is the one the sky turns: a star's
+    hour angle grows with time and it sweeps counterclockwise about the pole as
+    seen facing north (checked against this project's own alt/az reference in
+    src/skymodel/coordinates.py), so the per-frame sidereal rotation feeds the
+    positive sidereal angle straight in.  The oracle evaluates the formula here
+    in the right-handed frame and negates the angle to land on the same
+    rotation, so a C helper that flipped its cross product to the true physical
+    one -- or spun the other way -- would print the mirror image of these rows
+    and fail the comparison."""
+    # (north, east, up) -> (east, north, up), the right-handed frame.
+    vex, ven, vu = vec[1], vec[0], vec[2]
+    kex, ken, ku = axis[1], axis[0], axis[2]
+    angle_radians = math.radians(-angle_degrees)
+    cos_angle = math.cos(angle_radians)
+    sin_angle = math.sin(angle_radians)
+    one_minus_cos = 1.0 - cos_angle
+    axis_dot = kex * vex + ken * ven + ku * vu
+    # The true physical cross product k x v in the right-handed frame, where
+    # east cross north is up.
+    cross_e = ken * vu - ku * ven
+    cross_n = ku * vex - kex * vu
+    cross_u = kex * ven - ken * vex
+    out_e = vex * cos_angle + cross_e * sin_angle + kex * axis_dot * one_minus_cos
+    out_n = ven * cos_angle + cross_n * sin_angle + ken * axis_dot * one_minus_cos
+    out_u = vu * cos_angle + cross_u * sin_angle + ku * axis_dot * one_minus_cos
+    # (east, north, up) -> (north, east, up), the storage order the rows print.
+    return (out_n, out_e, out_u)
+
+
+def test_rotate_rows_hold_the_pole_axis_to_the_prd_direction(bvcase_run: str) -> None:
+    """The axis every row prints is the north celestial pole direction of the
+    41.4897 N observer -- (cos latitude, 0, sin latitude), the PRD's Decision
+    "altitude = observer latitude, azimuth north" -- and not the (sin latitude, 0,
+    cos latitude) the bead text swapped the two components into.  Tolerance:
+    TOL_ROTATE_COMPONENT per component (the rows print 6 decimals and the harness
+    builds the axis through starfield_unit_vector in float32)."""
+    latitude_radians = math.radians(OBSERVER_LATITUDE_DEGREES)
+    want = (math.cos(latitude_radians), 0.0, math.sin(latitude_radians))
+    for kind, row in _rotate_rows(bvcase_run).items():
+        axis = row["axis"]
+        for component in range(3):
+            assert abs(axis[component] - want[component]) <= TOL_ROTATE_COMPONENT, (
+                f"the {kind} row's axis {axis} is not the pole direction {want} of the"
+                f" {OBSERVER_LATITUDE_DEGREES} N observer"
+            )
+
+
+def test_rotate_identity_row_reproduces_the_input_vector(bvcase_run: str) -> None:
+    """The zero-degree rotation reproduces the input vector per component, and the
+    double oracle at angle 0 agrees with it.  Tolerance: TOL_ROTATE_COMPONENT."""
+    row = _rotate_rows(bvcase_run)["identity"]
+    assert row["angle"] == 0.0, row
+    want = _oracle_rotate(row["vec"], row["axis"], row["angle"])
+    for component in range(3):
+        assert abs(row["out"][component] - want[component]) <= TOL_ROTATE_COMPONENT, (
+            f"the identity row printed {row['out']}, the double rotation says {want}"
+        )
+        assert abs(row["out"][component] - row["vec"][component]) <= TOL_ROTATE_COMPONENT, (
+            f"the identity row printed {row['out']} instead of its input {row['vec']}"
+        )
+
+
+def test_rotate_a_vector_on_the_axis_is_unchanged(bvcase_run: str) -> None:
+    """A vector on the axis is unchanged by the rotation: the axis row takes the
+    axis itself as its input vector and prints the axis back, and the double oracle
+    at the row's angle agrees.  Tolerance: TOL_ROTATE_COMPONENT."""
+    row = _rotate_rows(bvcase_run)["axis"]
+    for component in range(3):
+        assert abs(row["vec"][component] - row["axis"][component]) <= TOL_ROTATE_COMPONENT, (
+            f"the axis row's input {row['vec']} is not the axis {row['axis']}"
+        )
+    want = _oracle_rotate(row["vec"], row["axis"], row["angle"])
+    for component in range(3):
+        assert abs(row["out"][component] - want[component]) <= TOL_ROTATE_COMPONENT, (
+            f"the axis row printed {row['out']}, the double rotation says {want}"
+        )
+        assert abs(row["out"][component] - row["vec"][component]) <= TOL_ROTATE_COMPONENT, (
+            f"the axis row printed {row['out']} instead of the axis {row['vec']}"
+        )
+
+
+def test_rotate_pole_rows_match_the_double_oracle(bvcase_run: str) -> None:
+    """The 15 and 90 degree pole rotations match the independently written double
+    Rodrigues formula per component -- the acceptance criterion the bead names.
+    The oracle evaluates the standard formula in the right-handed (east, north,
+    up) frame with the true cross product at the negated angle (see
+    _oracle_rotate), so it pins the sense of the rotation as well as its size:
+    a C helper that flipped its cross product to the true physical one would
+    print the mirror image of these two rows and fail here.  Tolerance:
+    TOL_ROTATE_COMPONENT per component."""
+    rows = _rotate_rows(bvcase_run)
+    for kind, angle in (("pole15", 15.0), ("pole90", 90.0)):
+        row = rows[kind]
+        assert row["angle"] == angle, row
+        want = _oracle_rotate(row["vec"], row["axis"], angle)
+        for component in range(3):
+            assert abs(row["out"][component] - want[component]) <= TOL_ROTATE_COMPONENT, (
+                f"the {kind} row printed {row['out']} at {angle} degrees, the double"
+                f" Rodrigues formula says {want}"
+            )
+
+
+def test_rotate_keeps_the_output_length_at_one(bvcase_run: str) -> None:
+    """Every rotation row prints the length of its output, and every one stays 1
+    within TOL_ROTATE_NORM: the Rodrigues rotation of a unit vector is a unit
+    vector."""
+    for kind, row in _rotate_rows(bvcase_run).items():
+        assert abs(row["norm"] - 1.0) <= TOL_ROTATE_NORM, (
+            f"the {kind} row's output length is {row['norm']}, not 1 within"
+            f" {TOL_ROTATE_NORM}"
+        )
+
+
+# ---- the twilight background ramp (starfield_twilight_rgb) -----------------------
+#
+# tests/c/render_main.c prints the ramp rows as `twilight index=... alt=...
+# r=... g=... b=...` data rows: ten fixed altitudes -- the two clamp rows the
+# PRD's error handling rule names (-30 below the rung band, +20 above it) and
+# the eight rung and band rows (-20, -18, -15, -12, -9, -6, -4, 0).  The
+# expectations below are re-derived inline from a Python ramp written
+# independently of the C branch structure: the five rung colours are restated
+# here -- and the source check below pins them to the named constants of
+# src/render/starfield.c -- the four band limits are the doubles of the C
+# file's float32 thresholds, and each row's colour is the piecewise-linear
+# walk between the two rungs whose limits bracket the altitude, rounded to
+# the nearest byte.  Tolerance: TWILIGHT_BYTE_TOL per channel; the night and
+# clamp rows are additionally asserted exact (tolerance 0), because the C
+# side writes those bytes straight from the constants.
+#
+# The ramp's knot placement is the ticket's: night sits at the bottom limit
+# -18 -- so -18 degrees and below are exactly (0, 0, 0) and the fixed
+# deep-night smoke frame's background is unchanged (interview Q03) --
+# astronomical at -12, nautical at -6, civil approached up to the top limit
+# -0.8333 from below, and day the clamp at or above -0.8333, the brighter
+# class owning each boundary the way sky_twilight_class owns it.  The class
+# decisions and their double thresholds stay in src/sky/twilight.c,
+# untouched.
+
+#: The four rung limits, in degrees of geometric Sun altitude: the same
+#: numbers src/sky/twilight.c's ladder uses.  The C file restates them as
+#: float32 literals -- that file holds no double -- and the float32 rounding
+#: moves a colour knot by about 2e-8 degrees, a millionth of a byte per
+#: channel, far under the half the byte rounding spends, so the double
+#: restatement here is the same ramp as the compiled one within
+#: TWILIGHT_BYTE_TOL.
+TWILIGHT_NIGHT_LIMIT_DEGREES = -18.0
+TWILIGHT_ASTRONOMICAL_LIMIT_DEGREES = -12.0
+TWILIGHT_NAUTICAL_LIMIT_DEGREES = -6.0
+TWILIGHT_DAY_LIMIT_DEGREES = -0.8333
+
+#: The five rung colours, in red, green, blue order.  Night is pure black by
+#: the PRD's Decision (docs/specs/N64P-8-prd.yaml EPIC-3); the other four are
+#: the sky's darkening-to-brightening blues along the ladder, every channel
+#: rising from rung to rung.
+TWILIGHT_NIGHT_RGB = (0, 0, 0)
+TWILIGHT_ASTRONOMICAL_RGB = (2, 4, 12)
+TWILIGHT_NAUTICAL_RGB = (6, 12, 32)
+TWILIGHT_CIVIL_RGB = (24, 52, 104)
+TWILIGHT_DAY_RGB = (96, 152, 216)
+
+#: The three interpolation bands, ascending: (lower limit, upper limit, lower
+#: rung colour, upper rung colour).  Below the first limit the ramp is the
+#: night clamp; at or above the last limit, the day clamp.
+TWILIGHT_BANDS = (
+    (TWILIGHT_NIGHT_LIMIT_DEGREES, TWILIGHT_ASTRONOMICAL_LIMIT_DEGREES,
+     TWILIGHT_NIGHT_RGB, TWILIGHT_ASTRONOMICAL_RGB),
+    (TWILIGHT_ASTRONOMICAL_LIMIT_DEGREES, TWILIGHT_NAUTICAL_LIMIT_DEGREES,
+     TWILIGHT_ASTRONOMICAL_RGB, TWILIGHT_NAUTICAL_RGB),
+    (TWILIGHT_NAUTICAL_LIMIT_DEGREES, TWILIGHT_DAY_LIMIT_DEGREES,
+     TWILIGHT_NAUTICAL_RGB, TWILIGHT_CIVIL_RGB),
+)
+
+#: The altitudes the harness prints rows at, ascending: the two clamp rows
+#: and the eight rung and band-centre rows the ticket's gate names.
+TWILIGHT_ROW_ALTITUDES = (-30.0, -20.0, -18.0, -15.0, -12.0, -9.0, -6.0, -4.0,
+                          0.0, 20.0)
+
+#: The band a printed channel may sit from the Python ramp, in bytes per
+#: channel: the ticket's tolerance.  The compiled ramp's float32 walk against
+#: the double one here differs by less than a hundredth of a byte at these
+#: altitudes, so the band is slack for the compiler, not for a ramp that is
+#: off -- moving a knot a whole degree shifts the mid-band channels by tens
+#: of bytes, far outside it.
+TWILIGHT_BYTE_TOL = 1
+
+TWILIGHT_RE = re.compile(
+    r"^twilight index=(?P<index>\d+) alt=(?P<alt>-?[0-9.]+)"
+    r" r=(?P<r>\d+) g=(?P<g>\d+) b=(?P<b>\d+)$",
+    re.MULTILINE,
+)
+
+
+def _twilight_ramp_reference(altitude_degrees: float) -> tuple[int, int, int]:
+    """The background colour starfield_twilight_rgb must give a Sun altitude,
+    in double and written as a band walk rather than the C file's branches:
+    below the band -- or NaN, which `not altitude >= limit` catches exactly
+    as the C negated clamp test sends it to the night side -- the night
+    colour; at or above the top limit, the day colour; inside the band, the
+    two rungs whose limits bracket the altitude interpolated by the fraction
+    of the band climbed, each channel clamped onto [0, 255] and rounded to
+    the nearest byte the way the C file rounds one."""
+    if not altitude_degrees >= TWILIGHT_BANDS[0][0]:
+        return TWILIGHT_NIGHT_RGB
+    if altitude_degrees >= TWILIGHT_BANDS[-1][1]:
+        return TWILIGHT_DAY_RGB
+    for low_limit, high_limit, low_colour, high_colour in TWILIGHT_BANDS:
+        if altitude_degrees < high_limit:
+            fraction = (altitude_degrees - low_limit) / (high_limit - low_limit)
+            return tuple(
+                int(min(max(low + fraction * (high - low), 0.0), 255.0) + 0.5)
+                for low, high in zip(low_colour, high_colour, strict=True)
+            )
+    raise AssertionError("unreachable: every in-band altitude sits in a band")
+
+
+def _twilight_rows(run: str) -> list[dict[str, object]]:
+    """One entry per `twilight` data row: the altitude the row was asked at
+    and the three channels starfield_twilight_rgb wrote."""
+    rows = [
+        {
+            "index": int(match["index"]),
+            "altitude": float(match["alt"]),
+            "rgb": (int(match["r"]), int(match["g"]), int(match["b"])),
+        }
+        for match in TWILIGHT_RE.finditer(run)
+    ]
+    assert rows, f"the render harness printed no twilight rows:\n{run}"
+    return rows
+
+
+def test_the_twilight_rows_are_the_ones_the_ticket_names(bvcase_run: str) -> None:
+    """The harness row set is not vacuous: the ten fixed altitudes in one
+    unbroken run -- the two clamp rows and the eight rung and band rows."""
+    rows = _twilight_rows(bvcase_run)
+    assert [row["index"] for row in rows] == list(range(len(rows))), (
+        "the twilight rows are not printed in one unbroken run"
+    )
+    assert [row["altitude"] for row in rows] == list(TWILIGHT_ROW_ALTITUDES), (
+        f"the harness ran altitudes {[row['altitude'] for row in rows]}, not the"
+        f" ticket's {list(TWILIGHT_ROW_ALTITUDES)}"
+    )
+
+
+def test_the_twilight_rows_match_the_python_ramp(bvcase_run: str) -> None:
+    """Every printed channel of every ramp row, against the independently
+    written Python ramp: exact rung colours at the thresholds, midpoint
+    colours at the band centres, the clamps at both ends.  Tolerance:
+    TWILIGHT_BYTE_TOL per channel."""
+    for row in _twilight_rows(bvcase_run):
+        want = _twilight_ramp_reference(row["altitude"])
+        for got, expected in zip(row["rgb"], want, strict=True):
+            assert abs(got - expected) <= TWILIGHT_BYTE_TOL, (
+                f"altitude {row['altitude']} gives {row['rgb']}, the Python ramp"
+                f" says {want}, tolerance {TWILIGHT_BYTE_TOL} per channel"
+            )
+
+
+def test_the_night_rows_are_exactly_black(bvcase_run: str) -> None:
+    """The PRD's Decision row: -18 degrees and below are exactly (0, 0, 0) --
+    the night clamp and the night limit itself, so the fixed deep-night
+    smoke frame's background is unchanged.  Tolerance: exact byte equality
+    (0): the C side writes the night constant's bytes straight."""
+    rows = [row for row in _twilight_rows(bvcase_run) if row["altitude"] <= -18.0]
+    assert [row["altitude"] for row in rows] == [-30.0, -20.0, -18.0], rows
+    for row in rows:
+        assert row["rgb"] == TWILIGHT_NIGHT_RGB, (
+            f"altitude {row['altitude']} gives {row['rgb']}, not the pure-black"
+            " night colour the deep-night smoke frame's background depends on"
+        )
+
+
+def test_the_clamp_rows_take_the_end_colours_exactly(bvcase_run: str) -> None:
+    """The clamp rows: -30 the night colour, and 0 and +20 -- at or above the
+    day limit -0.8333 -- the day colour itself.  Tolerance: exact byte
+    equality (0): the C side writes those constants' bytes without
+    arithmetic."""
+    rows = {row["altitude"]: row for row in _twilight_rows(bvcase_run)}
+    assert rows[-30.0]["rgb"] == TWILIGHT_NIGHT_RGB, rows[-30.0]
+    for altitude in (0.0, 20.0):
+        assert rows[altitude]["rgb"] == TWILIGHT_DAY_RGB, (
+            f"altitude {altitude} is at or above the day limit and gives"
+            f" {rows[altitude]['rgb']}, not the day colour {TWILIGHT_DAY_RGB}"
+        )
+
+
+def test_the_rung_knots_and_band_centres_are_reached_exactly(bvcase_run: str) -> None:
+    """The ramp's fixed points: the threshold rows land on their rung colours
+    exactly (the night limit on night, -12 on astronomical, -6 on nautical --
+    the fraction is exactly 0 or 1 there and the colours are small integers),
+    and the two band-centre rows land on the midpoints of the rung pairs the
+    bands join (the fraction is exactly 1/2).  Tolerance: exact byte equality
+    (0)."""
+    rows = {row["altitude"]: row for row in _twilight_rows(bvcase_run)}
+    assert rows[-18.0]["rgb"] == TWILIGHT_NIGHT_RGB, rows[-18.0]
+    assert rows[-12.0]["rgb"] == TWILIGHT_ASTRONOMICAL_RGB, rows[-12.0]
+    assert rows[-6.0]["rgb"] == TWILIGHT_NAUTICAL_RGB, rows[-6.0]
+    assert rows[-15.0]["rgb"] == tuple(
+        (low + high) // 2
+        for low, high in zip(TWILIGHT_NIGHT_RGB, TWILIGHT_ASTRONOMICAL_RGB,
+                             strict=True)
+    ), rows[-15.0]
+    assert rows[-9.0]["rgb"] == tuple(
+        (low + high) // 2
+        for low, high in zip(TWILIGHT_ASTRONOMICAL_RGB, TWILIGHT_NAUTICAL_RGB,
+                             strict=True)
+    ), rows[-9.0]
+
+
+def test_the_rung_constants_are_the_ones_the_source_names() -> None:
+    """The acceptance criterion's API half: src/render/starfield.c names the
+    five rung colours as constants and carries the four limits as float32
+    literals, and they are the colours and limits this gate's Python ramp
+    runs on -- a drift between the two would make the row checks above
+    measure a ramp the build does not implement."""
+    source = STARFIELD_C.read_text(encoding="utf-8")
+    for name, expected in (
+        ("night", TWILIGHT_NIGHT_RGB),
+        ("astronomical", TWILIGHT_ASTRONOMICAL_RGB),
+        ("nautical", TWILIGHT_NAUTICAL_RGB),
+        ("civil", TWILIGHT_CIVIL_RGB),
+        ("day", TWILIGHT_DAY_RGB),
+    ):
+        match = re.search(
+            rf"^static const uint8_t starfield_twilight_{name}_rgb\[3\] ="
+            rf" \{{ (\d+)u, (\d+)u, (\d+)u \}};$",
+            source,
+            re.MULTILINE,
+        )
+        assert match is not None, (
+            f"src/render/starfield.c names no starfield_twilight_{name}_rgb"
+            " constant"
+        )
+        found = (int(match[1]), int(match[2]), int(match[3]))
+        assert found == expected, (
+            f"starfield_twilight_{name}_rgb is {found}, this gate's ramp runs on"
+            f" {expected}"
+        )
+    for name, value in (
+        ("NIGHT", TWILIGHT_NIGHT_LIMIT_DEGREES),
+        ("ASTRONOMICAL", TWILIGHT_ASTRONOMICAL_LIMIT_DEGREES),
+        ("NAUTICAL", TWILIGHT_NAUTICAL_LIMIT_DEGREES),
+        ("DAY", TWILIGHT_DAY_LIMIT_DEGREES),
+    ):
+        match = re.search(
+            rf"^#define STARFIELD_TWILIGHT_{name}_LIMIT_DEGREES"
+            rf" \((-?[0-9.]+)f\)$",
+            source,
+            re.MULTILINE,
+        )
+        assert match is not None, (
+            f"src/render/starfield.c names no STARFIELD_TWILIGHT_{name}_"
+            "LIMIT_DEGREES"
+        )
+        assert float(match[1]) == value, (
+            f"STARFIELD_TWILIGHT_{name}_LIMIT_DEGREES is {match[1]}, this"
+            f" gate's ramp runs on {value}"
+        )
+
+
+# ---- the per-star fade factor (starfield_star_fade) ----------------------------
+#
+# tests/c/render_main.c prints the fade rows as `fade index=... alt=...
+# vmag=... factor=...` data rows: the four magnitudes the ticket names -- the
+# two packed range ends 0.0 and 6.5 and the intermediates 2.5 and 4.5 -- at
+# nine altitudes: -30 below the whole fade band, the window rows -18, -14,
+# -12 and -9, the bright star's lower edge -6, the in-bright-window rows -4
+# and -0.8333, and 0 above the band.  The expectations below are re-derived
+# inline from a Python window walk written independently of the C file's
+# branches: each magnitude's fade window is the pair of twilight limits the
+# PRD's Decision names -- the lower edge running from -18 degrees at vmag 6.5
+# to -6 degrees at vmag 0, the upper edge from -12 degrees at vmag 6.5 to
+# -0.8333 degrees at vmag 0, both linear in the magnitude's place on the
+# [0, 6.5] axis -- and the factor is the fraction of that window still left
+# above the Sun altitude, clamped onto [0, 1]: the single ratio
+# (upper - altitude) / (upper - lower), not the C file's below-window /
+# in-window / above-window branches.  Tolerance: FADE_FACTOR_TOL per row.
+#
+# The window's knot placement is the ticket's: the faintest packed star (vmag
+# 6.5) fades over [-18, -12] -- astronomical to nautical twilight -- and the
+# brightest (vmag 0) over [-6, -0.8333] -- civil to day -- so faint stars
+# vanish first, and the band clamps are flat: below -18 every star is
+# undimmed and at or above -0.8333 every star has vanished.
+
+#: The magnitudes the harness prints rows at, ascending: the two packed range
+#: ends and the two intermediates between them.
+FADE_ROW_VMAGS = (0.0, 2.5, 4.5, 6.5)
+
+#: The altitudes the harness prints rows at, ascending: the below-band clamp
+#: row, the four window rows, the bright star's lower edge, the two
+#: in-bright-window rows and the above-band clamp row.
+FADE_ROW_ALTITUDES = (-30.0, -18.0, -14.0, -12.0, -9.0, -6.0, -4.0, -0.8333,
+                      0.0)
+
+#: The band a printed factor may sit from the Python window walk: the
+#: ticket's tolerance.  The compiled walk's float32 arithmetic differs from
+#: the double one here by around 1e-7 at these magnitudes and altitudes, so
+#: the band is slack for the compiler, not for a window that is off -- moving
+#: a window edge a whole degree shifts an in-window factor by a tenth or
+#: more, far outside it.
+FADE_FACTOR_TOL = 1e-4
+
+FADE_RE = re.compile(
+    r"^fade index=(?P<index>\d+) alt=(?P<alt>-?[0-9.]+)"
+    r" vmag=(?P<vmag>-?[0-9.]+) factor=(?P<factor>-?[0-9.]+)$",
+    re.MULTILINE,
+)
+
+
+def _star_fade_reference(sun_altitude_degrees: float, vmag: float) -> float:
+    """The draw factor starfield_star_fade must give a star of vmag at a Sun
+    altitude, in double and as the fraction of the star's fade window still
+    left above the Sun: clamp vmag onto the packed
+    [MAG_DIM_LIMIT, MAG_BRIGHT_LIMIT] axis, map its place on that axis linearly
+    onto the two window edges -- the lower from the nautical limit (-6) at the
+    bright end to the night limit (-18) at the faint end, the upper from the
+    day limit (-0.8333) at the bright end to the astronomical limit (-12) at
+    the faint end -- and return (upper - altitude) / (upper - lower) clamped
+    onto [0, 1].  That ratio is 1 at and below the lower edge (the star is
+    undimmed), 0 at and above the upper edge (the star has vanished) and
+    linear between, the PRD's Decision window."""
+    clamped = min(max(vmag, MAG_DIM_LIMIT), MAG_BRIGHT_LIMIT)
+    faint = (clamped - MAG_DIM_LIMIT) / (MAG_BRIGHT_LIMIT - MAG_DIM_LIMIT)
+    lower = (TWILIGHT_NAUTICAL_LIMIT_DEGREES
+             + faint * (TWILIGHT_NIGHT_LIMIT_DEGREES - TWILIGHT_NAUTICAL_LIMIT_DEGREES))
+    upper = (TWILIGHT_DAY_LIMIT_DEGREES
+             + faint * (TWILIGHT_ASTRONOMICAL_LIMIT_DEGREES - TWILIGHT_DAY_LIMIT_DEGREES))
+    return min(max((upper - sun_altitude_degrees) / (upper - lower), 0.0), 1.0)
+
+
+def _fade_rows(run: str) -> list[dict[str, object]]:
+    """One entry per `fade` data row: the Sun altitude and magnitude the row
+    was asked at and the factor starfield_star_fade gave."""
+    rows = [
+        {
+            "index": int(match["index"]),
+            "altitude": float(match["alt"]),
+            "vmag": float(match["vmag"]),
+            "factor": float(match["factor"]),
+        }
+        for match in FADE_RE.finditer(run)
+    ]
+    assert rows, f"the render harness printed no fade rows:\n{run}"
+    return rows
+
+
+def test_the_fade_rows_are_the_ones_the_ticket_names(bvcase_run: str) -> None:
+    """The harness row set is not vacuous: the four magnitudes at each of the
+    nine fixed altitudes, in one unbroken run, altitude-major."""
+    rows = _fade_rows(bvcase_run)
+    assert [row["index"] for row in rows] == list(range(len(rows))), (
+        "the fade rows are not printed in one unbroken run"
+    )
+    expected = [
+        (altitude, vmag)
+        for altitude in FADE_ROW_ALTITUDES
+        for vmag in FADE_ROW_VMAGS
+    ]
+    found = [(row["altitude"], row["vmag"]) for row in rows]
+    assert found == expected, (
+        f"the harness ran {found}, not the ticket's {expected}"
+    )
+
+
+def test_the_fade_rows_match_the_python_window_walk(bvcase_run: str) -> None:
+    """Every printed factor of every fade row, against the independently
+    written Python window walk: undimmed below each star's window, vanished
+    above it, linear 1 to 0 inside.  Tolerance: FADE_FACTOR_TOL per row."""
+    for row in _fade_rows(bvcase_run):
+        want = _star_fade_reference(row["altitude"], row["vmag"])
+        assert abs(row["factor"] - want) <= FADE_FACTOR_TOL, (
+            f"altitude {row['altitude']} at vmag {row['vmag']} gives factor"
+            f" {row['factor']}, the Python window walk says {want}, tolerance"
+            f" {FADE_FACTOR_TOL}"
+        )
+
+
+def test_the_fade_window_endpoints_are_exact(bvcase_run: str) -> None:
+    """The PRD's Decision rows: the vmag 6.5 star is undimmed at its window's
+    lower edge -18 and gone at its upper edge -12, and the vmag 0 star is
+    undimmed at -6 and gone at -0.8333.  Tolerance: exact -- the C side
+    returns the literals 1.0f and 0.0f at those edges, the walk at t = 0 and
+    the clamps writing the bounds straight."""
+    rows = {(row["altitude"], row["vmag"]): row["factor"] for row in _fade_rows(bvcase_run)}
+    assert rows[(-18.0, 6.5)] == 1.0, rows[(-18.0, 6.5)]
+    assert rows[(-12.0, 6.5)] == 0.0, rows[(-12.0, 6.5)]
+    assert rows[(-6.0, 0.0)] == 1.0, rows[(-6.0, 0.0)]
+    assert rows[(-0.8333, 0.0)] == 0.0, rows[(-0.8333, 0.0)]
+
+
+def test_the_faint_star_fades_first_at_minus_fourteen(bvcase_run: str) -> None:
+    """The ticket's faint-first row at -14 degrees -- inside the faintest
+    star's window and below the brightest star's: the vmag 6.5 star is
+    strictly the more faded of the two, the vmag 0 star is undimmed, and the
+    vmag 6.5 factor sits where the linear [-18, -12] window puts it, two
+    thirds of the way up at 1/3.  Tolerance: the vmag 0 row is exact (the C
+    side returns 1.0f below the window); the vmag 6.5 row is within
+    FADE_FACTOR_TOL of 1/3."""
+    rows = {(row["altitude"], row["vmag"]): row["factor"] for row in _fade_rows(bvcase_run)}
+    assert rows[(-14.0, 0.0)] == 1.0, rows[(-14.0, 0.0)]
+    assert 0.0 < rows[(-14.0, 6.5)] < 1.0, rows[(-14.0, 6.5)]
+    assert rows[(-14.0, 6.5)] < rows[(-14.0, 0.0)], rows[(-14.0, 6.5)]
+    assert abs(rows[(-14.0, 6.5)] - 1.0 / 3.0) <= FADE_FACTOR_TOL, rows[(-14.0, 6.5)]
+
+
+def test_the_fade_band_clamps_are_flat(bvcase_run: str) -> None:
+    """The band clamps: -30 degrees is below every star's window, so every
+    magnitude is undimmed there, and -0.8333 and 0 are at or above every
+    window's upper edge, so every magnitude has vanished there.  Tolerance:
+    exact -- the C side returns the literals 1.0f and 0.0f on those clamp
+    branches."""
+    rows = _fade_rows(bvcase_run)
+    below = [row for row in rows if row["altitude"] == -30.0]
+    assert len(below) == len(FADE_ROW_VMAGS), below
+    for row in below:
+        assert row["factor"] == 1.0, row
+    above = [row for row in rows if row["altitude"] in (-0.8333, 0.0)]
+    assert len(above) == 2 * len(FADE_ROW_VMAGS), above
+    for row in above:
+        assert row["factor"] == 0.0, row
+
+
+def test_the_fade_entry_point_is_declared_and_defined() -> None:
+    """The acceptance criterion's API half: src/render/starfield.h declares
+    starfield_star_fade with the signature the PRD names, and
+    src/render/starfield.c defines it."""
+    header = STARFIELD_H.read_text(encoding="utf-8")
+    declaration = re.sub(r"\s+", " ", header)
+    assert (
+        "float starfield_star_fade(float sun_altitude_degrees, float vmag);"
+        in declaration
+    ), "src/render/starfield.h does not declare starfield_star_fade(float, float)"
+
+    code = _source_code()
+    assert re.search(r"\bfloat\s+starfield_star_fade\s*\(", code), (
+        "src/render/starfield.c does not define starfield_star_fade"
+    )
+
+
+def test_the_fade_window_limits_are_the_twilight_rungs() -> None:
+    """The fade window's four edges are the twilight ramp's four rung limits
+    referenced, not retyped: src/render/starfield.c names the lower edge's
+    faint and bright ends as the night (-18) and nautical (-6) limits and the
+    upper edge's faint and bright ends as the astronomical (-12) and day
+    (-0.8333) limits, so the fade band and the background band cannot drift
+    apart."""
+    source = STARFIELD_C.read_text(encoding="utf-8")
+    for name, rung in (
+        ("LOWER_FAINTEST", "NIGHT"),
+        ("LOWER_BRIGHTEST", "NAUTICAL"),
+        ("UPPER_FAINTEST", "ASTRONOMICAL"),
+        ("UPPER_BRIGHTEST", "DAY"),
+    ):
+        match = re.search(
+            rf"^#define STARFIELD_FADE_{name}_DEGREES"
+            rf" STARFIELD_TWILIGHT_{rung}_LIMIT_DEGREES$",
+            source,
+            re.MULTILINE,
+        )
+        assert match is not None, (
+            f"src/render/starfield.c does not define STARFIELD_FADE_{name}_"
+            f"DEGREES as STARFIELD_TWILIGHT_{rung}_LIMIT_DEGREES"
+        )
+
+
+# ---- the moon phase lit rows (starfield_moon_lit_rows) -----------------------
+
+# tests/c/render_main.c prints the moon rows as `moonarea index=...
+# fraction=... radius=... area=...`, `moonedge index=... fraction=...
+# count=... area=...`, `moonphase inst=... fraction=... phase=... side=...
+# area=... radius=...` and per-row `moonspan inst=... row=... x0=... x1=...`
+# data rows.  The harness holds the summed area to the analytic pi*r^2*f and
+# the sides at the committed instants to the waxing-right / waning-left rule
+# itself; this oracle re-derives the phase state at those instants from
+# skymodel.moon -- the same series src/sky/moon.c is transcribed from -- and
+# holds the printed fraction, phase angle and side against it, the side
+# derived from the printed spans as well as from the phase angle, the spans
+# themselves pixel by pixel against the lit-region criterion, and the area
+# and clamp rows against the double reference.
+
+#: The disc radius the rows are built at: the ROM's moon marker size,
+#: BODY_MOON_MARKER_SIZE in rom/main.c, which the draw stage keeps as the
+#: disc's radius (docs/specs/N64P-8-prd.yaml EPIC-4).
+MOON_ROW_RADIUS_PX = 6
+
+#: The illuminated fractions the harness prints area rows at, ascending: the
+#: dark end, the quarter crescent and gibbous rows either side of the halves
+#: and the full chord.
+MOON_AREA_FRACTIONS = (0.0, 0.25, 0.5, 0.75, 1.0)
+
+#: The fractions the harness prints clamp rows at: below the dark end, above
+#: the full end, and a crescent too thin for any pixel centre to fall on the
+#: lit side of the terminator.
+MOON_EDGE_FRACTIONS = (-0.2, 1.2, 0.02)
+
+#: The band the summed lit area may sit from the analytic pi*r^2*f, as a
+#: fraction of the analytic area: the pixel-centre sampling of a 6 px disc
+#: misses the curved limb by around one percent at every fraction, so 5
+#: percent is slack for the sampling, not for a terminator that is off --
+#: moving the terminator a whole row changes the area by a sixth or more.
+MOON_AREA_TOL = 0.05
+
+#: The committed vector bands (tests/vectors/sky_vectors.h) the printed phase
+#: state may sit from skymodel.moon's: moon.phase_angle_degrees 0.01 degrees
+#: and moon.illuminated_fraction 0.001.  The C side reads both from
+#: src/sky/moon.c, the transcription of the same series, so the band is the
+#: porting slack, not a re-derivation.
+MOON_PHASE_TOL_DEGREES = 0.01
+MOON_FRACTION_TOL = 1e-3
+
+#: The committed phase instants the harness prints rows at, keyed by the tag
+#: the rows carry: the fixed instant rom/main.c builds every frame at -- a
+#: waning gibbous -- and the two committed principal-phase instants of
+#: tests/test_oracle_sun_moon.py, the 2026 waxing quarter (2026-11-17 11:47
+#: UTC) and waning quarter (2026-12-01 06:08 UTC).  The two quarters stand a
+#: half phase apart, so the right/left pair witnesses the side derivation
+#: against the position angle, not against itself.
+MOON_PHASE_INSTANTS = {
+    "fixed": (2026, 11, 29, 3, 0, 0),
+    "waxquarter": (2026, 11, 17, 11, 47, 0),
+    "wanquarter": (2026, 12, 1, 6, 8, 0),
+}
+
+#: The order the rows print in.
+MOON_INSTANT_ORDER = ("fixed", "waxquarter", "wanquarter")
+
+MOONAREA_RE = re.compile(
+    r"^moonarea index=(?P<index>\d+) fraction=(?P<fraction>-?[0-9.]+)"
+    r" radius=(?P<radius>\d+) area=(?P<area>-?\d+)$",
+    re.MULTILINE,
+)
+MOONEDGE_RE = re.compile(
+    r"^moonedge index=(?P<index>\d+) fraction=(?P<fraction>-?[0-9.]+)"
+    r" count=(?P<count>-?\d+) area=(?P<area>-?\d+)$",
+    re.MULTILINE,
+)
+MOONPHASE_RE = re.compile(
+    r"^moonphase inst=(?P<inst>\w+) fraction=(?P<fraction>-?[0-9.]+)"
+    r" phase=(?P<phase>-?[0-9.]+) side=(?P<side>\d+)"
+    r" area=(?P<area>-?\d+) radius=(?P<radius>\d+)$",
+    re.MULTILINE,
+)
+MOONSPAN_RE = re.compile(
+    r"^moonspan inst=(?P<inst>\w+) row=(?P<row>-?\d+)"
+    r" x0=(?P<x0>-?\d+) x1=(?P<x1>-?\d+)$",
+    re.MULTILINE,
+)
+
+
+def _moon_area_reference(fraction: float) -> float:
+    """The lit area of the disc in double: the analytic pi*r^2*f the
+    half-ellipse terminator model gives at every fraction, the number the
+    pixel-centre sampling of the disc is held to."""
+    return math.pi * MOON_ROW_RADIUS_PX * MOON_ROW_RADIUS_PX * fraction
+
+
+def _moon_phase_side(jd: float) -> int:
+    """The bright-limb side from the Sun-Moon position angle, derived the way
+    rom/main.c's recompute chain derives the side it stores: the east
+    component of the unit Sun direction in the Moon's local north/east frame
+    -- the Sun's and the Moon's equatorial places of date through
+    coordinates.unit_vector, the Moon's components crossed with the Sun's,
+    over the Moon's cosine of declination -- split at zero.  A Sun west of
+    the Moon (east component negative) puts the bright limb on the west limb,
+    the right one, 1; a Sun east of it the left, 0.  The bright limb is the
+    limb facing the Sun (the PRD's Decision), so a waxing quarter lights the
+    right and a waning quarter the left."""
+    sun_ra, sun_dec, _ = sun.sun_apparent_position(jd)
+    moon_ra, moon_dec, _ = moon.moon_geocentric_position(jd)
+    sun_vector = coordinates.unit_vector(sun_ra, sun_dec)
+    moon_vector = coordinates.unit_vector(moon_ra, moon_dec)
+    east = (moon_vector[0] * sun_vector[1] - moon_vector[1] * sun_vector[0]) / math.cos(
+        math.radians(moon_dec)
+    )
+    return 1 if east < 0.0 else 0
+
+
+def _moon_phase_oracle(inst: str) -> tuple[float, float, int]:
+    """The phase state skymodel puts the Moon at one committed instant: the
+    illuminated fraction, the phase angle in degrees, and the bright-limb
+    side derived from the Sun-Moon position angle by :func:`_moon_phase_side`
+    -- the same derivation rom/main.c's recompute chain runs and the C
+    harness mirrors, so the row witnesses the stored side against the
+    oracle's."""
+    jd = timeutils.julian_date_from_utc(
+        datetime(*MOON_PHASE_INSTANTS[inst], tzinfo=UTC))
+    phase = moon.moon_phase_angle_degrees(jd)
+    fraction = moon.illuminated_fraction(jd)
+    side = _moon_phase_side(jd)
+    return fraction, phase, side
+
+
+def _moonarea_rows(run: str) -> list[dict[str, object]]:
+    """One entry per `moonarea` data row: the fraction the disc was lit at
+    and the summed lit area starfield_moon_lit_rows gave."""
+    rows = [
+        {
+            "index": int(match["index"]),
+            "fraction": float(match["fraction"]),
+            "radius": int(match["radius"]),
+            "area": int(match["area"]),
+        }
+        for match in MOONAREA_RE.finditer(run)
+    ]
+    assert rows, f"the render harness printed no moonarea rows:\n{run}"
+    return rows
+
+
+def _moonedge_rows(run: str) -> list[dict[str, object]]:
+    """One entry per `moonedge` data row: the fraction the disc was asked at
+    and the span count and summed area the clamp gave."""
+    rows = [
+        {
+            "index": int(match["index"]),
+            "fraction": float(match["fraction"]),
+            "count": int(match["count"]),
+            "area": int(match["area"]),
+        }
+        for match in MOONEDGE_RE.finditer(run)
+    ]
+    assert rows, f"the render harness printed no moonedge rows:\n{run}"
+    return rows
+
+
+def _moonphase_rows(run: str) -> list[dict[str, object]]:
+    """One entry per `moonphase` data row: the instant tag, the phase state
+    the two sky.h entry points reported, the side derived from it, the summed
+    lit area and the disc radius the rows were built at."""
+    rows = [
+        {
+            "inst": match["inst"],
+            "fraction": float(match["fraction"]),
+            "phase": float(match["phase"]),
+            "side": int(match["side"]),
+            "area": int(match["area"]),
+            "radius": int(match["radius"]),
+        }
+        for match in MOONPHASE_RE.finditer(run)
+    ]
+    assert rows, f"the render harness printed no moonphase rows:\n{run}"
+    return rows
+
+
+def _moonspan_rows(run: str) -> dict[str, list[dict[str, object]]]:
+    """The per-row `moonspan` rows grouped by the instant tag they carry, in
+    print order."""
+    grouped: dict[str, list[dict[str, object]]] = {
+        inst: [] for inst in MOON_INSTANT_ORDER
+    }
+    for match in MOONSPAN_RE.finditer(run):
+        inst = match["inst"]
+        assert inst in grouped, (
+            f"the harness printed moonspan rows for unknown instant {inst!r}"
+        )
+        grouped[inst].append({
+            "row": int(match["row"]),
+            "x0": int(match["x0"]),
+            "x1": int(match["x1"]),
+        })
+    for inst, rows in grouped.items():
+        assert rows, f"the render harness printed no moonspan rows for {inst!r}"
+    return grouped
+
+
+def test_the_moon_rows_are_the_ones_the_ticket_names(bvcase_run: str) -> None:
+    """The harness row set is not vacuous: the five area fractions in one
+    unbroken run at the marker radius, the three clamp fractions, the three
+    committed phase instants in order, and the full 2*radius rows of spans
+    each instant prints -- at these fractions and phases every row of the
+    disc holds a lit span."""
+    area_rows = _moonarea_rows(bvcase_run)
+    assert [row["index"] for row in area_rows] == list(range(len(area_rows))), (
+        "the moonarea rows are not printed in one unbroken run"
+    )
+    assert [row["fraction"] for row in area_rows] == list(MOON_AREA_FRACTIONS), (
+        f"the harness ran fractions {[row['fraction'] for row in area_rows]}, not"
+        f" the ticket's {list(MOON_AREA_FRACTIONS)}"
+    )
+    assert all(row["radius"] == MOON_ROW_RADIUS_PX for row in area_rows), area_rows
+
+    edge_rows = _moonedge_rows(bvcase_run)
+    assert [row["index"] for row in edge_rows] == list(range(len(edge_rows))), (
+        "the moonedge rows are not printed in one unbroken run"
+    )
+    assert [row["fraction"] for row in edge_rows] == list(MOON_EDGE_FRACTIONS), (
+        f"the harness ran fractions {[row['fraction'] for row in edge_rows]}, not"
+        f" the ticket's {list(MOON_EDGE_FRACTIONS)}"
+    )
+
+    phase_rows = _moonphase_rows(bvcase_run)
+    assert [row["inst"] for row in phase_rows] == list(MOON_INSTANT_ORDER), (
+        f"the harness ran instants {[row['inst'] for row in phase_rows]}, not"
+        f" the ticket's {list(MOON_INSTANT_ORDER)}"
+    )
+    assert all(row["radius"] == MOON_ROW_RADIUS_PX for row in phase_rows), phase_rows
+
+    spans = _moonspan_rows(bvcase_run)
+    for inst, rows in spans.items():
+        assert [row["row"] for row in rows] == list(
+            range(-MOON_ROW_RADIUS_PX, MOON_ROW_RADIUS_PX)
+        ), f"{inst} printed rows {[row['row'] for row in rows]}, not the disc's"
+
+
+def test_the_moonphase_rows_match_the_phase_oracle(bvcase_run: str) -> None:
+    """Every printed phase state against skymodel.moon at the committed
+    instant: the illuminated fraction, the phase angle and the derived side,
+    plus the summed lit area against the analytic band.  Tolerance:
+    MOON_FRACTION_TOL on the fraction, MOON_PHASE_TOL_DEGREES on the phase
+    angle -- the committed vector bands -- and     MOON_AREA_TOL of the analytic
+    area; the side is exact, both sides deriving it from the Sun-Moon position
+    angle's east component the way the PRD's Decision names."""
+    for row in _moonphase_rows(bvcase_run):
+        fraction, phase, side = _moon_phase_oracle(row["inst"])
+        assert abs(row["fraction"] - fraction) <= MOON_FRACTION_TOL, (
+            f"{row['inst']} reports fraction {row['fraction']}, skymodel.moon says"
+            f" {fraction}, tolerance {MOON_FRACTION_TOL}"
+        )
+        assert abs(row["phase"] - phase) <= MOON_PHASE_TOL_DEGREES, (
+            f"{row['inst']} reports phase {row['phase']}, skymodel.moon says"
+            f" {phase}, tolerance {MOON_PHASE_TOL_DEGREES} degrees"
+        )
+        assert row["side"] == side, (
+            f"{row['inst']} at phase {row['phase']} lights side {row['side']}, the"
+            f" position angle says {side}"
+        )
+        want = _moon_area_reference(row["fraction"])
+        assert abs(row["area"] - want) <= MOON_AREA_TOL * want, (
+            f"{row['inst']} lights {row['area']} px, the analytic area says"
+            f" {want}, tolerance {MOON_AREA_TOL} of it"
+        )
+
+
+def test_the_moonspan_rows_light_the_side_the_position_angle_names(
+    bvcase_run: str,
+) -> None:
+    """The bright side measured from the printed spans themselves, not only
+    from the phase angle: the sum of the span ends over the rows is the side
+    the lit rows sit on -- positive for the right-lit waxing quarter,
+    negative for the left-lit waning quarter and the fixed waning gibbous --
+    and it agrees with the side the position angle gives.  Every span is held
+    to the disc's box and to at least 1 px width.  Tolerance: the sign is
+    exact -- the spans are integers the C side writes straight."""
+    for inst, rows in _moonspan_rows(bvcase_run).items():
+        _, _, want_side = _moon_phase_oracle(inst)
+        for row in rows:
+            assert -MOON_ROW_RADIUS_PX <= row["x0"] <= row["x1"] <= (
+                MOON_ROW_RADIUS_PX - 1
+            ), f"{inst} row {row['row']} span [{row['x0']}, {row['x1']}] is outside"
+            " the disc's box"
+            assert row["x1"] - row["x0"] + 1 >= 1, (
+                f"{inst} row {row['row']} span [{row['x0']}, {row['x1']}] is"
+                " narrower than 1 px"
+            )
+        measured = sum(row["x0"] + row["x1"] for row in rows)
+        if want_side == 1:
+            assert measured > 0, (
+                f"{inst} is right-lit per the position angle, but its spans sum to"
+                f" {measured}, on the left"
+            )
+        else:
+            assert measured < 0, (
+                f"{inst} is left-lit per the position angle, but its spans sum to"
+                f" {measured}, on the right"
+            )
+
+
+def test_the_moonspan_rows_are_exactly_the_lit_pixels(bvcase_run: str) -> None:
+    """The per-row spans, held pixel by pixel against the defining property
+    of the lit region written out from the model rather than from the C
+    floorf walk: a pixel is lit when its centre lies strictly inside the disc
+    and strictly on the lit side of the half-ellipse terminator -- right-lit
+    past it, left-lit before its mirror -- and the emitted spans must hold
+    exactly those pixels, no lit pixel missing from a span and no unlit pixel
+    inside one.  This is the check a mirror or an edge formula that kept the
+    area but shifted a span would fail.  The fraction is the one the harness
+    row reports, held against skymodel.moon separately within
+    MOON_FRACTION_TOL.  Tolerance: exact -- the criterion is a strict
+    inequality on integer pixel centres against the double chord and
+    terminator, and at these three instants the nearest pixel centre to
+    either edge is about 0.017 px (the terminator) and 0.04 px (the disc
+    limb), thousands of times the float32-vs-double slack, so no boundary
+    can flip."""
+    radius = MOON_ROW_RADIUS_PX
+    spans = _moonspan_rows(bvcase_run)
+    for phase_row in _moonphase_rows(bvcase_run):
+        inst = phase_row["inst"]
+        fraction = phase_row["fraction"]
+        side = phase_row["side"]
+        emitted = {
+            (column, span["row"])
+            for span in spans[inst]
+            for column in range(span["x0"], span["x1"] + 1)
+        }
+        expected: set[tuple[int, int]] = set()
+        for span_row in range(-radius, radius):
+            centre_y = span_row + 0.5
+            chord_square = radius * radius - centre_y * centre_y
+            if chord_square <= 0.0:
+                continue
+            chord = math.sqrt(chord_square)
+            terminator = (1.0 - 2.0 * fraction) * chord
+            for column in range(-radius, radius):
+                centre_x = column + 0.5
+                if centre_x * centre_x + centre_y * centre_y >= radius * radius:
+                    continue
+                lit = centre_x > terminator if side == 1 else centre_x < -terminator
+                if lit:
+                    expected.add((column, span_row))
+        assert emitted == expected, (
+            f"{inst}'s spans differ from the lit-region criterion at the pixels"
+            f" {sorted(emitted ^ expected)}"
+        )
+
+
+def test_the_moonarea_rows_match_the_analytic_area(bvcase_run: str) -> None:
+    """Every printed summed area against the analytic pi*r^2*f in double,
+    written independently of the C pixelisation.  Tolerance: MOON_AREA_TOL of
+    the analytic area; the dark end is exact -- zero spans, zero area."""
+    for row in _moonarea_rows(bvcase_run):
+        want = _moon_area_reference(row["fraction"])
+        assert abs(row["area"] - want) <= MOON_AREA_TOL * want, (
+            f"fraction {row['fraction']} lights {row['area']} px, the analytic"
+            f" area says {want}, tolerance {MOON_AREA_TOL} of it"
+        )
+
+
+def test_the_moonedge_rows_hold_the_clamp_contract(bvcase_run: str) -> None:
+    """The clamp rows: below 0 the fraction takes the dark end and emits no
+    span at all, above 1 it takes the full chord exactly -- the same area as
+    the f = 1 area row and inside the analytic band -- and the near-dark
+    crescent at 0.02 is still only the dark disc.  Tolerance: exact counts
+    and areas -- the C side writes the clamped rows straight."""
+    edges = {row["fraction"]: row for row in _moonedge_rows(bvcase_run)}
+    areas = {row["fraction"]: row["area"] for row in _moonarea_rows(bvcase_run)}
+    assert edges[-0.2]["count"] == 0 and edges[-0.2]["area"] == 0, (
+        f"fraction -0.2 is below the dark end and gives {edges[-0.2]}, not no"
+        " spans at all"
+    )
+    want_full = _moon_area_reference(1.0)
+    assert edges[1.2]["area"] == areas[1.0], (
+        f"fraction 1.2 is above the full end and lights {edges[1.2]['area']} px,"
+        f" not the full chord's {areas[1.0]} px"
+    )
+    assert abs(edges[1.2]["area"] - want_full) <= MOON_AREA_TOL * want_full, (
+        f"fraction 1.2 lights {edges[1.2]['area']} px, the analytic area says"
+        f" {want_full}, tolerance {MOON_AREA_TOL} of it"
+    )
+    assert edges[0.02]["count"] == 0 and edges[0.02]["area"] == 0, (
+        "fraction 0.02 is a crescent too thin for any pixel centre and gives"
+        f" {edges[0.02]}, not only the dark disc"
+    )
+
+
+def test_the_moon_lit_rows_entry_point_is_declared_and_defined() -> None:
+    """The acceptance criterion's API half: src/render/starfield.h declares
+    starfield_moon_lit_rows with the row-span structs and the maximum radius
+    the PRD's 320x240 screen bounds the disc by, and src/render/starfield.c
+    defines it."""
+    header = STARFIELD_H.read_text(encoding="utf-8")
+    declaration = re.sub(r"\s+", " ", header)
+    assert (
+        "void starfield_moon_lit_rows(float illuminated_fraction, int"
+        " bright_side, int radius_px, struct moon_lit_rows *out);" in declaration
+    ), (
+        "src/render/starfield.h does not declare starfield_moon_lit_rows"
+        "(float, int, int, struct moon_lit_rows *)"
+    )
+    for piece in ("struct moon_row_span {", "struct moon_lit_rows {",
+                  "rows[2 * STARFIELD_MOON_MAX_RADIUS_PX]",
+                  "#define STARFIELD_MOON_MAX_RADIUS_PX 120"):
+        assert piece in header, f"src/render/starfield.h does not state {piece}"
+
+    code = _source_code()
+    assert re.search(r"\bvoid\s+starfield_moon_lit_rows\s*\(", code), (
+        "src/render/starfield.c does not define starfield_moon_lit_rows"
+    )
 
 

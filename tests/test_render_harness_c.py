@@ -311,6 +311,114 @@ TONIGHT_CHECKS = (
     *_tonight_group_checks("tonight dst", "below", "below-horizon"),
     *_tonight_group_checks("tonight day", "above", "Sun-up"),
 )
+
+# The sidereal rotation rows of docs/specs/N64P-8-prd.yaml EPIC-2: the pole axis
+# the harness builds from the observer latitude (unit length, north and up), the
+# identity row, the vector-on-the-axis row, the two "the rotation moved the
+# vector" rows that keep a do-nothing rotation from passing, the two "turns with
+# the sky" rows that pin the sense of the rotation in the left-handed storage
+# frame (a flipped cross product would mirror both outputs and fail them), and
+# the four length rows.  The per-component comparison against the Rodrigues
+# formula itself lives in tests/test_render_starfield_c.py's rotation oracle over
+# the same rows.
+ROTATION_CHECKS = (
+    "rotation: the pole axis is a unit vector north and up",
+    "rotation: angle 0 reproduces the input vector",
+    "rotation: the identity rotation keeps unit length",
+    "rotation: a vector on the axis is unchanged",
+    "rotation: the axis rotation keeps unit length",
+    "rotation: the 15 degree rotation moves the vector",
+    "rotation: the 15 degree pole rotation turns with the sky",
+    "rotation: the 15 degree rotation keeps unit length",
+    "rotation: the 90 degree rotation moves the vector",
+    "rotation: the 90 degree pole rotation turns with the sky",
+    "rotation: the 90 degree rotation keeps unit length",
+)
+
+# The sidereal projection parity rows of docs/specs/N64P-8-prd.yaml EPIC-2 /
+# US-2: the per-frame rotation fused into the projection must land the frozen
+# star vector, turned by the sidereal angle accrued since the freeze, on the
+# same pixel the place recomputed directly at the later instant gives (within
+# the 0.05 px pairing band), and the accrued delta must move each place well
+# off where the frozen vector projects, so a missing or sign-flipped rotation
+# cannot pass.  The parity is measured over three J2000 places near the opening
+# view at the two committed instants 2026-11-29 03:00 UTC and 04:00 UTC.
+SIDEREAL_PARITY_CHECKS = (
+    "sidereal parity: the rotated vector projects onto the place the later"
+    " instant computes",
+    "sidereal parity: the accrued delta moves each place off the vector the"
+    " freeze holds",
+)
+
+# The twilight background ramp rows of docs/specs/N64P-8-prd.yaml EPIC-3 /
+# US-3: the ramp
+# starfield_twilight_rgb walks for the clear-sky background must be pure black
+# at and below the night limit -18 (the deep-night smoke frame's background,
+# the PRD's Decision), flat at the day colour above the day limit -0.8333,
+# strictly inside the band between the night colour and the day colour (so a
+# ramp collapsed onto one end cannot pass), non-decreasing channel by channel
+# as the altitude climbs (so a flipped rung cannot pass), and the night branch
+# for a NaN altitude, which the header's finite-angle rule lets through to the
+# render layer only because the ramp must never paint a sky it cannot classify.
+# The per-row byte comparison against the ramp restated in double lives in
+# tests/test_render_starfield_c.py's twilight oracle over the same rows.
+TWILIGHT_CHECKS = (
+    "twilight: -18 degrees and below are exactly the night colour",
+    "twilight: the day clamp is flat above the day limit",
+    "twilight: the ramp leaves the night colour inside the band",
+    "twilight: every channel is non-decreasing as the altitude climbs",
+    "twilight: a NaN altitude takes the night branch",
+)
+
+# The per-star fade factor rows of docs/specs/N64P-8-prd.yaml EPIC-3 /
+# US-3: the fade curve starfield_star_fade walks must stay within [0, 1],
+# never grow as vmag grows at a fixed altitude (faint stars vanish first,
+# the PRD's Decision), fade the vmag 6.5 star at -14 degrees while leaving
+# the vmag 0 star undimmed there, hit the four window-endpoint rows the
+# Decision names exactly (vmag 6.5: 1 at -18 and 0 at -12; vmag 0: 1 at -6
+# and 0 at -0.8333), clamp the band flat (below -18 every vmag undimmed, at
+# or above -0.8333 every vmag gone), take the endpoint's window for a vmag
+# outside the packed range, and take the undimmed side for a NaN altitude so
+# no NaN can reach a drawn channel.  The per-row factor comparison against
+# the window walk restated in double lives in
+# tests/test_render_starfield_c.py's fade oracle over the same rows.
+FADE_CHECKS = (
+    "fade: every factor is within [0, 1]",
+    "fade: the factor is non-increasing in vmag at every altitude",
+    "fade: at -14 degrees the faint star is faded and the bright one is not",
+    "fade: vmag 6.5 is 1 at -18 and 0 at -12",
+    "fade: vmag 0 is 1 at -6 and 0 at -0.8333",
+    "fade: below -18 every vmag is undimmed and at or above -0.8333 every "
+    "vmag is gone",
+    "fade: vmags outside the packed range take the endpoint's window",
+    "fade: a NaN altitude takes the undimmed side",
+)
+
+# The moon phase lit-row rows of docs/specs/N64P-8-prd.yaml EPIC-4: the
+# half-ellipse terminator pixelisation starfield_moon_lit_rows walks must
+# hold the summed lit area to the analytic pi*r^2*f within 5 percent at the
+# five area fractions (the dark end emitting no span at all), clamp a
+# fraction outside [0, 1] to the end it is past and a NaN fraction to the
+# dark end so no NaN can reach a fill rectangle, keep every emitted span at
+# least 1 px wide and inside the disc's box over a 0.05-step fraction sweep,
+# mirror the two bright sides about the centre column exactly, light the waxing
+# quarter on the right limb and the waning quarter and the fixed waning gibbous
+# on the left, hold the lit area at the three committed phase instants to the
+# same analytic band, and keep the full chord on the 320x240 screen at the
+# marker placement.  The phase state at those instants and the per-row span
+# comparison against skymodel.moon live in tests/test_render_starfield_c.py's
+# moon oracle over the same rows.
+MOON_CHECKS = (
+    "moon phase: the lit area matches pi r^2 f at the five area fractions",
+    "moon phase: every span is at least 1 px wide and inside the disc box",
+    "moon phase: the two bright sides mirror each other",
+    "moon phase: a fraction outside [0, 1] clamps to the end it is past",
+    "moon phase: a NaN fraction takes the dark end",
+    "moon phase: the waxing quarter lights the right limb, the waning quarter "
+    "and the fixed instant the left",
+    "moon phase: the lit area at the three committed instants matches pi r^2 f",
+    "moon phase: the disc stays on the 320x240 screen at the marker placement",
+)
 CHECK_GROUPS = (
     ("centre", CENTRE_CHECKS),
     ("fov", FOV_CHECKS),
@@ -323,6 +431,11 @@ CHECK_GROUPS = (
     ("bodies", BODY_CHECKS),
     ("label", LABEL_CHECKS),
     ("tonight", TONIGHT_CHECKS),
+    ("rotation", ROTATION_CHECKS),
+    ("sidereal parity", SIDEREAL_PARITY_CHECKS),
+    ("twilight", TWILIGHT_CHECKS),
+    ("fade", FADE_CHECKS),
+    ("moon phase", MOON_CHECKS),
 )
 ALL_CHECKS = tuple(name for _group, names in CHECK_GROUPS for name in names)
 
@@ -590,7 +703,8 @@ def test_render_harness_is_self_contained_portable_c() -> None:
         assert forbidden not in text, f"tests/c/render_main.c reaches {forbidden}"
     for entry_point in ("starfield_project(", "starfield_apply_view(",
                         "starfield_magnitude_scale(", "starfield_bv_to_rgb(",
-                        "starfield_luma_order_pass(", "starfield_tonight_build("):
+                        "starfield_luma_order_pass(", "starfield_tonight_build(",
+                        "starfield_twilight_rgb(", "starfield_star_fade("):
         assert entry_point in text, f"the harness never calls {entry_point[:-1]}"
 
 

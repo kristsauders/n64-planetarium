@@ -271,8 +271,8 @@ ares under `Xvfb` and hands the captured frame to `tools/check_screenshot.py`. T
 deliberately separate from `make test`: `smoke` is not a prerequisite of `test`, so the host
 gates stay runnable where an emulator cannot run while the screen is still checked where one
 can. It passes on the current ROM. No gate asserts how fast it runs; the frame-time tables in
-`### Frame time before and after (N64P-9)` and `### Frame time with the lines on and off (N64P-5)` are reported
-measurements, not a gate.
+`### Frame time before and after (N64P-9)`, `### Frame time with the lines on and off (N64P-5)` and
+`### Frame time per speed rung (N64P-8)` are reported measurements, not a gate.
 
 `rom/Makefile` also takes a build-time measurement input, `SIMULATED_PAN_FRAMES` (its own
 default `0`): `make rom SIMULATED_PAN_FRAMES=120` builds a ROM in which the first 120 frames
@@ -707,6 +707,207 @@ colour that carries neither hue: the blue-white and orange-red counts are unchan
 in `tools/check_screenshot.py` was recalibrated: per the N64P-4 rule a gate constant
 moves only for a proven cause that breaks a gate, and no rule broke.
 
+### Speed ladder, twilight sky and the moon (N64P-8)
+
+docs/specs/N64P-8-prd.yaml gives the sky its motion: the EPIC-1 shoulder-button speed
+ladder, the EPIC-2 per-frame star rotation and few-Hz body recompute that keep it inside
+a bounded added tick budget, the EPIC-3 twilight background with its faint-first star
+fading, and the EPIC-4 phase-shaded Moon. This section records the controls and the
+drawing rules; `### Frame time per speed rung (N64P-8)` below measures what they cost.
+
+**The R/L speed ladder and the L+R live-time reset.** R steps the ladder up and L steps
+it down through the four rungs `skytime_speed_steps[4]` = {1, 60, 600, 3600} in
+`src/sky/time.c`, and `rom/main.c` holds only the rung index: one press is one rung on
+the same `joypad_get_buttons_pressed` pressed-edge snapshot as Start/Z/A, so a button
+held through several frames steps once. Time never runs backward and L only ever lowers
+the speed magnitude (interview Q01a) — the step clamps into the rung index [0, 3] and no
+rung is negative. The whole branch is inert outside the pannable night sky: the set-time
+screen and the tonight panel ignore R and L (interview Q01c), behind the same
+`g_ui_mode == UI_MODE_SKY` guard the Start and Z branches wear. L and R in the same
+snapshot are the reset and never also a step: `live_time_reset` in `rom/main.c` returns
+the ladder to the 1x rung, re-reads the boot source (the cartridge RTC when a hardware
+clock answered at boot, the fixed 2026-11-29T03:00:00Z otherwise), rebuilds the instant,
+clears the scrubbed flag and restarts both the clock-poll window and the EPIC-2 throttle
+counter — the display clock is snapped back to the live wall-clock source and the RTC
+poll resumes against it.
+
+While the ladder is above 1x, every frame advances the applied instant by
+speed × `delta_time` through `skytime_advance_jd`, clamped into the DE421 window
+JD 2415020.5 through 2469807.5 — 1900-01-01 through 2050-01-01, the years the committed
+element table was fitted to. At a bound the clock sticks: the stuck instant stays the
+displayed one, the speed steps stay exactly as selectable, and no out-of-range ephemeris
+call is ever made (interview Q02) — the rebuild runs only on a JD the clamp actually
+moved.
+
+What runs per frame while time runs (EPIC-2) is bounded and measured: the precomputed
+star unit vectors rotate around the north-celestial-pole axis (fixed at altitude =
+observer latitude, azimuth north) fused into the per-frame projection pass, round-robin
+one 64th of the kept stars per frame (`STARS_ROTATE_CADENCE` 64), so the frozen table is
+never rewritten and drawn places can be up to 64 frames stale — sub-pixel at 1x and 60x,
+visible steps at 3600x. Sun, Moon, planets, the twilight altitude and the moon phase
+recompute at most every 15 frames (4 Hz) through the existing dirty-flag chain, and the
+RTC poll is suspended while the instant is scrubbed so it never fights the ladder. The
+(8, 24) readout line gains the speed tag beside the applied local date and time: the
+rung's own speed printed out of `skytime_speed_steps` itself — 1x, 60x, 600x, 3600x —
+with the civil reading `sky_local_time_from_jd` fills from the running JD.
+
+The measurement knob is `TIME_SPEED` in `rom/Makefile` (its own default `0`): the rung
+index 0..3 the session opens at, carried by `-DSKY_TIME_SPEED_DEFAULT=$(TIME_SPEED)` in
+the console CFLAGS, with `rom/build/time_speed.flags` as its rebuild stamp like the
+`LINES` and `UTC_OFFSET` knobs above. `make smoke TIME_SPEED=3` therefore measures a
+running frame with no controller press mid-capture, and the default `0` builds the ROM it
+always built (`tests/test_time_speed_knob.py` gates the knob).
+
+**The twilight background and the faint-first fade (EPIC-3).** The frame's clear is no
+longer the opaque-black `rdpq_attach_clear` fill: `rom/main.c` clears with `rdpq_clear`
+to `starfield_twilight_rgb` walked over the latest recomputed sun altitude
+(`g_sun_altitude_degrees`), so the background tracks the Sun through the five twilight
+classes. The five named rung colours sit at the same four altitude limits
+`sky_twilight_class` decides at — -0.8333, -6, -12 and -18 degrees — and the ramp
+interpolates piecewise-linearly between them, clamped to the end rungs below -18 and
+above -0.8333 (a NaN altitude takes the night side): night (0, 0, 0), astronomical
+(2, 4, 12), nautical (6, 12, 32), civil (24, 52, 104) and day (96, 152, 216). The class
+decisions themselves are untouched — `src/sky/twilight.c` keeps the thresholds and this
+is the colour, not a second ladder — and the night rung is pure black by Decision
+(interview Q03), so the fixed deep-night smoke frame's background is unchanged.
+
+As the sky brightens the stars leave it faint-first: each drawn star's grey and tint
+channels scale by `starfield_star_fade` at its own vmag — 1 when the Sun is at or below
+the star's window, 0 at or above it, linear between and clamped to [0, 1] — and the
+window is the star's own slice of the -18 .. -0.8333 band mapped linearly along the
+packed magnitude range: the window's lower edge runs from -18 degrees at the faint end
+(vmag 6.5, the astronomical limit) to -6 at the bright end (the nautical limit), and the
+upper edge from -12 to -0.8333. The faintest packed star therefore fades over [-18, -12]
+and is fully gone by -12 degrees; the brightest (vmag 0) fades over [-6, -0.8333] and is
+not touched before -6 degrees. A star at factor 0 is skipped, its size is never scaled,
+and the constellation lines do not fade.
+
+**The phase-shaded Moon (EPIC-4).** `draw_bodies` draws the Moon as a disc, not its fill
+rectangle: the dark disc first in `BODY_MOON_DISC_COLOR_*` (48, 48, 48 — above the
+checker's `BLACK_LUMINANCE_MAX` (32) so the night side reads against the sky, below its
+`LIT_LUMINANCE_MIN` (64) so no disc pixel counts as a lit star), then the lit strips
+`starfield_moon_lit_rows` cuts from the 4 Hz recompute's phase state — the illuminated
+fraction and the bright-limb side — in the Moon's marker pale grey at the marker's 6 px
+size as the disc's radius. The terminator is the half-ellipse model whose lit area is
+pi r^2 f at every f, and the bright limb is the limb facing the Sun: the side
+`g_moon_bright_side` derives from the Sun-Moon position angle at the recompute, so
+waxing and waning quarters light the correct side. Every strip is at least 1 px so the
+rdpq subpixel rule drops none, and the disc stays inside the 320x240 surface. What the
+twilight clear and the disc do to the smoke picture are the two measured Decisions below.
+
+### Frame time per speed rung (N64P-8)
+
+Four fresh `make smoke` runs on this worktree at HEAD `abd99f0`, one per rung:
+`make smoke` (the default `TIME_SPEED=0`, the 1x live-time rung) and
+`make smoke TIME_SPEED=1`, `make smoke TIME_SPEED=2`, `make smoke TIME_SPEED=3` (the
+60x, 600x and 3600x rungs), logging 15, 20, 20 and 20 `stage: frame timing:` lines. The
+default run went last, so `build/ares_stdout.log` is the idle log the N64P-9 live-log
+gate reads (the PRD's risk note and the N64P-5 addendum precedent). Ticks are raw COP0
+`COUNT` distances, ms is those ticks through `TICKS_TO_MS` (46,875 ticks/ms), and
+medians are `median_low` of the run's lines. `added_ticks` is the stage field N64P-8
+appended after `delta_ms` of that line: the sum of the ticket's four added-work windows —
+the running rotation+projection pass, the per-star fade scaling, the twilight colour and
+the moon phase strips — and the number EPIC-2 / US-2's budget is judged on: **156,250
+ticks per frame, one fifth of the 781,250-tick 60 fps budget**. The 781,250 / 1,562,500
+gates themselves are not re-derived.
+
+| speed rung | lines measured | total_ticks min .. max | total median | added_ticks min .. max | added median | worst added vs 156,250 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `TIME_SPEED=0` (1x, live time) | 15 | 767,455 .. 788,443 | 768,120 (16 ms) | 81,573 .. 100,393 | 97,281 (2 ms) | under |
+| `TIME_SPEED=1` (60x) | 20 | 949,613 .. 1,144,676 | 1,136,217 (24 ms) | 58,669 .. 140,947 | 130,497 (2 ms) | under |
+| `TIME_SPEED=2` (600x) | 20 | 952,079 .. 1,160,314 | 1,144,084 (24 ms) | 63,658 .. 135,517 | 128,208 (2 ms) | under |
+| `TIME_SPEED=3` (3600x) | 20 | 965,521 .. 1,163,485 | 1,154,227 (24 ms) | 64,819 .. 151,527 | 129,132 (2 ms) | under |
+
+**The 156,250-tick added-work budget holds at every rung.** The worst `added_ticks` line
+of each run is 100,393 / 140,947 / 135,517 / 151,527 — headroom of 55,857 / 15,303 /
+20,733 / 4,723 ticks, the 3600x rung the tightest at 4,723 (0.1 ms) under. The bound is
+what the 64-frame rotation cadence buys: the every-frame rotation pass it replaced
+measured about 2.04M added ticks per frame at `TIME_SPEED=3` — 13x the budget — and no
+cull of the drawn stars fit it (commit `92c61ee`).
+
+The totals are reported against the old budgets as history, not as this ticket's gate.
+The 1x median 768,120 (16 ms) is 13,130 ticks under the 781,250-tick 60 fps budget, but
+the run's worst line 788,443 is 7,193 ticks over it: the pre-existing at-rest overrun the
+follow-up optimisation ticket owns (interview CFU1), which `tests/test_n64p9_frame_cost.py`
+reads the live log against and which stays failing. The running rungs' totals (medians
+1,136,217 .. 1,154,227, 24 ms) are **over** 781,250 like every projection-rebuilding
+frame since N64P-9 — worst lines 1,144,676 / 1,160,314 / 1,163,485, overruns of 363,426
+/ 379,064 / 382,235 ticks — because a running frame invalidates the view cache and
+re-projects the field, and that rebuild, not this ticket's added work, is what carries
+them past the budget; every line of the three running runs stays inside the
+1,562,500-tick 30 fps fallback. This ticket bounds only its own addition, and the
+`added_ticks` column is that bound.
+
+The pixel shifts the daylight stages cause on the smoke picture are measured and recorded
+as Decisions beside this section, not absorbed: `### Smoke picture with the twilight background (N64P-8)`
+(zero shift — identical checker counts and 0 differing pixels at the fixed deep-night
+instant) and `### Smoke picture with the phase-shaded moon (N64P-8)` (zero shift outside
+the frame-time readout band — the Moon is culled from the opening view). No threshold in `tools/check_screenshot.py` was recalibrated for either. (The
+`TIME_SPEED>0` runs' own captured frames differ from the default run's — 2,916 / 2,983 /
+3,121 lit pixels against 2,915 — because the settle wait lets the clock run and the sky
+evolve, not because a draw stage changed; all three runs still pass the checker.)
+
+### Smoke picture with the twilight background (N64P-8)
+
+docs/specs/N64P-8-prd.yaml EPIC-3 replaces the frame's opaque-black `rdpq_attach_clear`
+fill with an explicit `rdpq_clear` to the colour `starfield_twilight_rgb` walks the latest
+recomputed sun altitude (`g_sun_altitude_degrees`, recorded by the recompute chain) to, so
+the background tracks the Sun through the five twilight rungs. The fixed deep-night smoke
+frame sits far below the −18° night limit — the Sun is near −58° at the fixed instant —
+and the night rung is pure black by the PRD's Decision (interview Q03), so the picture is
+expected to be unchanged. Two `make smoke` runs on this machine in one session, both
+passing (exit 0): the N64P-8 build from this tree, and the pre-change base build
+(`8115c63`, the black `rdpq_attach_clear` fill) extracted from the same commit graph:
+
+| build | lit pixels outside the text box | lit inside the box | blue-white | orange-red | non-black fraction | max luma |
+| --- | --- | --- | --- | --- | --- | --- |
+| `8115c63` (base: black `rdpq_attach_clear` fill) | 2,915 | 725 | 204 | 406 | 0.0900 | 248 |
+| N64P-8 (twilight `rdpq_clear`) | 2,915 | 725 | 204 | 406 | 0.0900 | 248 |
+
+Decision: the measured shift is zero — every checker count is identical between the two
+builds, and `compare -metric AE` over the two `build/smoke.png` files reports 0 differing
+pixels: the twilight clear at the fixed deep-night instant writes the same pure black the
+`rdpq_attach_clear` fill wrote, exactly as the night rung's (0, 0, 0) colour predicts.
+All five checker rules still pass with margin, and no threshold in
+`tools/check_screenshot.py` was touched: nothing broke, so nothing was recalibrated.
+(The counts above differ from the N64P-6 / N64P-7 tables because those were measured on
+another machine in another session; the two rows here are the same-session pair that
+isolates this change.)
+
+### Smoke picture with the phase-shaded moon (N64P-8)
+
+docs/specs/N64P-8-prd.yaml EPIC-4 / US-4 replaces the Moon's fill rectangle in
+`draw_bodies` with a phase-shaded disc: the dark disc (`BODY_MOON_DISC_COLOR_*`,
+RGBA32(48, 48, 48, 255) — a neutral grey whose Rec. 601 luma of 48 sits above the
+checker's `BLACK_LUMINANCE_MAX` (32) so the night side reads against the black sky, and
+below its `LIT_LUMINANCE_MIN` (64) so no disc pixel is ever counted as a lit star pixel)
+first, then the lit strips `starfield_moon_lit_rows` cuts from the recompute chain's
+phase state, in the Moon's own pale-grey marker colour, at the marker's 6 px size as the
+disc's radius. Two `make smoke` runs on this machine in one session, both passing
+(exit 0): the pre-change base build (`5f3ed68`, the Moon as its fill rectangle) and the
+post-change build from this tree:
+
+| build | lit pixels outside the text box | lit inside the box | blue-white | orange-red | non-black fraction | max luma |
+| --- | --- | --- | --- | --- | --- | --- |
+| `5f3ed68` (base: the Moon as its fill rectangle) | 2,915 | 725 | 204 | 406 | 0.0900 | 248 |
+| N64P-8 (the Moon as the phase-shaded disc) | 2,915 | 725 | 204 | 406 | 0.0900 | 248 |
+
+Decision: the measured shift is zero across every checker count — the Moon is culled
+from the default opening view, standing at altitude +13.96° and azimuth 77.5° at the
+fixed instant, more than 90 degrees from the look direction (azimuth 180°, altitude
+30°), so the cached projection reports it not visible and `draw_bodies` queues no disc
+primitive at all, exactly the cull the fill rectangle was subject to.
+`compare -metric AE` over the two `build/smoke.png` files reports 81 differing pixels,
+every one of them inside the frame-time readout band (x 7-31, y 4-12, within the
+checker's `TEXT_REGION_EXCLUDE` box (0, 0, 160, 48)), where the readout prints the
+run-to-run frame-time digits; outside that band the two pictures are pixel-identical.
+All five checker rules still pass with margin, and no threshold in
+`tools/check_screenshot.py` was touched: nothing broke, so nothing was recalibrated.
+The disc's own geometry — the lit area against `pi r^2 f` and the bright-limb side at
+the fixed instant and the two committed quarter instants — is held by the render
+harness's `moonphase` and `moonspan` rows (`make test-c`), not by the smoke picture,
+which cannot see a culled Moon.
+
 ## Star colour and star shapes (N64P-10)
 
 `draw_precompute` in `rom/main.c` puts each record's magnitude grey through
@@ -1031,7 +1232,7 @@ and fails on any byte of drift against the file already there.
 | `tools/check_screenshot.py` | the checker `make smoke` runs on `build/smoke.png`: a stdlib PNG reader plus the three named-threshold rules (the 320x240 size, `MIN_LIT_PIXELS` lit pixels outside `TEXT_REGION_EXCLUDE`, and a black sky within `MAX_NONBLACK_FRACTION`); exits 0 on a pass, 1 on a threshold violation, 2 on an unusable input |
 | `tests/` | the pytest suite; `tests/oracle.py` is the Skyfield + DE421 oracle handle that every oracle test goes through |
 | `tests/vectors/` | the committed float32 vector contract (`instants.json`, `model_outputs.json`, `site_crosscheck.json` for the 78 N / 78 S cross-check) plus the generated C header `sky_vectors.h` the C port diffs against |
-| `tests/c/` | the host C harnesses: `main.c` (the whole `src/sky/` path at once) and `render_main.c` (the projection, look control and magnitude map of `src/render/starfield.c`), both of which `make test-c` builds and runs, plus the harnesses the pytest gates compile and run — per-unit `time_main.c`, `coords_main.c`, `sun_main.c`, `twilight_main.c`, `moon_main.c`, `planets_main.c`, `utc_main.c` (the local-to-UTC conversion of `src/sky/localtime.c` against the committed local-time family), `starfield_main.c`, the end-to-end `pipeline_main.c` (the packed `stars.bin` through the fixed-instant sky core into the opening-view projection), the constellation clip `constellation_clip_main.c` (the packed `constellations.bin` through the same fixed-instant sky core into the whole-segment clip of `src/render/starfield.c`), and the N64P-9 cost gate `n64p9_cost_main.c` (the cached unit-vector/basis path against `starfield_project` at the opening view and the views a pan walks it through), and the N64P-10 colour gate `star_colour_main.c` (the whole packed `stars.bin` through the ROM's size, grey, tint, luma order and disc split), and the N64P-7 final acceptance sweep `final_acceptance_main.c` (the data emitter `tests/test_n64p7_final_acceptance.py` feeds deterministic workloads to: the local-to-UTC conversion over every hour of every 2026-2030 DST transition day plus a fixed-seed sample of the 1900-2050 range, the set-time editor's field and offset steps, and the tonight list at nine fixed instants, every row judged against the Python reference and the committed bands) |
+| `tests/c/` | the host C harnesses: `main.c` (the whole `src/sky/` path at once) and `render_main.c` (the projection, look control and magnitude map of `src/render/starfield.c`), both of which `make test-c` builds and runs, plus the harnesses the pytest gates compile and run — per-unit `time_main.c`, `coords_main.c`, `sun_main.c`, `twilight_main.c`, `moon_main.c`, `planets_main.c`, `utc_main.c` (the local-to-UTC conversion of `src/sky/localtime.c` against the committed local-time family), `starfield_main.c`, the end-to-end `pipeline_main.c` (the packed `stars.bin` through the fixed-instant sky core into the opening-view projection), the constellation clip `constellation_clip_main.c` (the packed `constellations.bin` through the same fixed-instant sky core into the whole-segment clip of `src/render/starfield.c`), and the N64P-9 cost gate `n64p9_cost_main.c` (the cached unit-vector/basis path against `starfield_project` at the opening view and the views a pan walks it through), and the N64P-10 colour gate `star_colour_main.c` (the whole packed `stars.bin` through the ROM's size, grey, tint, luma order and disc split), and the N64P-7 final acceptance sweep `final_acceptance_main.c` (the data emitter `tests/test_n64p7_final_acceptance.py` feeds deterministic workloads to: the local-to-UTC conversion over every hour of every 2026-2030 DST transition day plus a fixed-seed sample of the 1900-2050 range, the set-time editor's field and offset steps, and the tonight list at nine fixed instants, every row judged against the Python reference and the committed bands), and the N64P-8 final acceptance sweep `n64p8_final_main.c` (the data emitter `tests/test_n64p8_final_acceptance.py` feeds deterministic workloads to: the speed ladder and the clamped JD advance between the DE421 bounds, the JD-to-local readout over every hour of every 2026-2030 DST transition day plus a fixed-seed sample of the 1900-2050 range, the running-clock flow through a real simulated sunrise and a walk stuck at the 2050 bound, the sidereal rotation against a double Rodrigues oracle and its parity against the direct horizon conversion, and the Moon phase state and lit rows at the three committed instants, every row judged against the Python reference and the committed bands) |
 | `tests/test_screenshot_checker.py` | the gate over `tools/check_screenshot.py`: `classify_pixels` on in-memory RGB arrays and `check_image`/`main` on PNGs written into `build/screenshot_fixtures/` by its own stdlib writer — the drawn field it must accept and the four refusals (all black, too few lit, mostly white, text only inside `TEXT_REGION_EXCLUDE`), each with its exit code, plus the calibration pin of `MIN_LIT_PIXELS` to the pipeline harness's drawn-star count; no PNG fixture is committed |
 | `data/` | `de421.bsp` (JPL DE421, 1900–2050), `bsc5.dat.gz` and its format description `bsc5-readme.txt`; see `data/README.md` |
 | `docs/` | `docs/PLAN.md` (plan, features, build order) and `docs/ACCURACY.md` (budgets and measured worst errors) |
@@ -1116,7 +1317,7 @@ the tolerance table itself still carries a measured number for every quantity.
 ### The C port's worst error, per quantity
 
 `make test-c` compares `src/sky/` against the same committed vectors and prints one worst
-error per band; the run recorded in [docs/ACCURACY.md](docs/ACCURACY.md) is 16 400 checks
+error per band; the run recorded in [docs/ACCURACY.md](docs/ACCURACY.md) is 16 787 checks
 with 0 failures, and its table gives every band and the sample each worst came from.
 Grouped per quantity, the worst of those measured errors is:
 
