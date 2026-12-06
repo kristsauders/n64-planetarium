@@ -406,9 +406,11 @@ def starfield_run(tmp_path_factory: pytest.TempPathFactory) -> str:
 
     starfield.c needs the src/sky/ files its maths reaches rather than the whole
     library: coords.c for the sky_sinf/sky_cosf/sky_sqrtf/sky_deg_to_rad wrappers,
-    time.c for the skytime_normalize_deg the look delta wraps azimuth through, and
+    time.c for the skytime_normalize_deg the look delta wraps azimuth through,
     observer.c because coords.c calls sky_observer_horizon_basis and the link must
-    resolve.
+    resolve, and the three body units the tonight-list builder reaches -- sun.c,
+    moon.c and planets.c -- because starfield_tonight_build gathers the Moon, the
+    five committed planets and the Sun altitude through them.
 
     The catalog parity section needs the packed bytes the ROM ships, so the fixture
     stages stars.bin with tools/pack_catalog.py and hands its path as argv[1].
@@ -419,11 +421,13 @@ def starfield_run(tmp_path_factory: pytest.TempPathFactory) -> str:
     _stage_catalog(build)
     catalog = build / "stars.bin"
     objects = [
-        build / f"{name}.o" for name in ("starfield", "coords", "time", "observer", "main")
+        build / f"{name}.o"
+        for name in ("starfield", "coords", "time", "observer", "sun", "moon", "planets", "main")
     ]
     for source, object_file in zip(
         (STARFIELD_C, ROOT / "src" / "sky" / "coords.c", ROOT / "src" / "sky" / "time.c",
-         ROOT / "src" / "sky" / "observer.c", TEST_MAIN_C),
+         ROOT / "src" / "sky" / "observer.c", ROOT / "src" / "sky" / "sun.c",
+         ROOT / "src" / "sky" / "moon.c", ROOT / "src" / "sky" / "planets.c", TEST_MAIN_C),
         objects,
         strict=True,
     ):

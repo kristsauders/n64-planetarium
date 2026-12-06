@@ -106,6 +106,24 @@
  * from the faintest back to the brightest and pays the dip back out of the brighter
  * record's chroma, never out of its grey (src/render/starfield.h "Cross-colour luma
  * ordering", PRD EPIC-3).
+ *
+ * The compass and aim helpers (starfield_compass_direction and
+ * starfield_view_aim) are the two presentation helpers of the tonight list
+ * (docs/specs/N64P-7-prd.yaml EPIC-3), beside starfield_apply_view because both
+ * keep the struct star_view ranges and the north-through-east azimuth
+ * convention: the eight-point compass name of an azimuth, bucketed at 22.5 +
+ * 45*k degrees with no trig, and the clamped, wrapped view an alt/az place
+ * aims, through the same clamp and wrap starfield_apply_view uses.
+ *
+ * The tonight list itself (starfield_tonight_build) is the third presentation
+ * helper: the Moon, the five committed planets and the first ten committed star
+ * rows gathered at one instant into the fixed 16-slot list, gated uniformly
+ * above ten degrees, inserted in descending-altitude order with ties kept in
+ * the gathered (table) order, each entry carrying the compass point of its
+ * azimuth, and an empty build carrying the deterministic reason the PRD's
+ * "never a blank panel" rule asks for (src/render/starfield.h "The tonight
+ * list").  No allocation and no runtime magnitude read: the star source is the
+ * committed table's own brightest-first order.
  */
 
 #include <stddef.h>
@@ -778,22 +796,226 @@ float starfield_magnitude_scale(float vmag)
     return STARFIELD_SIZE_MAX - fraction * (STARFIELD_SIZE_MAX - STARFIELD_SIZE_MIN);
 }
 
+/* Clamps one look altitude into the range struct star_view states: [0,
+ * STARFIELD_RANGE_ALTITUDE_DEGREES], not wrapped.  starfield_apply_view and
+ * starfield_view_aim both keep an altitude within it, so the limits are
+ * stated once here rather than re-derived at each caller. */
+static float clamp_view_altitude(float altitude_degrees)
+{
+    float clamped;
+
+    clamped = altitude_degrees;
+    if (clamped < 0.0f) {
+        clamped = 0.0f;
+    }
+    if (clamped > STARFIELD_RANGE_ALTITUDE_DEGREES) {
+        clamped = STARFIELD_RANGE_ALTITUDE_DEGREES;
+    }
+    return clamped;
+}
+
 void starfield_apply_view(float daz, float dalt, struct star_view *view)
 {
-    float altitude_degrees;
-
     assert(view != NULL);
 
-    altitude_degrees = view->altitude_degrees + dalt;
-    if (altitude_degrees < 0.0f) {
-        altitude_degrees = 0.0f;
-    }
-    if (altitude_degrees > STARFIELD_RANGE_ALTITUDE_DEGREES) {
-        altitude_degrees = STARFIELD_RANGE_ALTITUDE_DEGREES;
+    view->azimuth_degrees = skytime_normalize_deg(view->azimuth_degrees + daz);
+    view->altitude_degrees = clamp_view_altitude(view->altitude_degrees + dalt);
+}
+
+/* The eight compass points of starfield_compass_direction, in the order the
+ * bucket index walks them from north through east, and the two numbers of the
+ * bucketing: one bucket is 360 / 8 = 45 degrees wide, and the first boundary
+ * sits half a bucket from north, so the boundaries are 22.5 + 45*k degrees
+ * (src/render/starfield.h "Compass naming and aim-to-view").  float32
+ * literals, as every other bound here. */
+#define STARFIELD_COMPASS_POINT_COUNT 8
+#define STARFIELD_COMPASS_BUCKET_DEGREES 45.0f
+#define STARFIELD_COMPASS_FIRST_BOUNDARY_DEGREES 22.5f
+
+static const char *const starfield_compass_points[STARFIELD_COMPASS_POINT_COUNT] = {
+    "N", "NE", "E", "SE", "S", "SW", "W", "NW",
+};
+
+const char *starfield_compass_direction(float azimuth_degrees)
+{
+    float normalised;
+    int bucket;
+
+    /* Normalise first, through the same helper starfield_apply_view wraps the
+     * look azimuth with, so a negative or over-360 input lands on the same
+     * point as the value it wraps to. */
+    normalised = skytime_normalize_deg(azimuth_degrees);
+
+    /* Half a bucket added and one divided out turns the azimuth into the index
+     * of the bucket it is nearest to: the numerator runs from half a bucket at
+     * north to eight and a half at the top of the range, so the truncated
+     * quotient is 0..8, and 8 -- reached only from 337.5 degrees up, the N
+     * boundary -- wraps back to N.  No trig and no double: one addition, one
+     * division and one comparison. */
+    bucket = (int)((normalised + STARFIELD_COMPASS_FIRST_BOUNDARY_DEGREES)
+                   / STARFIELD_COMPASS_BUCKET_DEGREES);
+    if (bucket >= STARFIELD_COMPASS_POINT_COUNT) {
+        bucket -= STARFIELD_COMPASS_POINT_COUNT;
     }
 
-    view->azimuth_degrees = skytime_normalize_deg(view->azimuth_degrees + daz);
-    view->altitude_degrees = altitude_degrees;
+    return starfield_compass_points[bucket];
+}
+
+void starfield_view_aim(float altitude_degrees, float azimuth_degrees,
+                        struct star_view *out)
+{
+    assert(out != NULL);
+
+    /* The same two limits starfield_apply_view keeps a view within, taken
+     * through its own clamp and wrap rather than re-derived here: an aimed
+     * view stays inside [0, 90] altitude and [0, 360) azimuth whatever place
+     * it is aimed at. */
+    out->altitude_degrees = clamp_view_altitude(altitude_degrees);
+    out->azimuth_degrees = skytime_normalize_deg(azimuth_degrees);
+}
+
+/* ---------------------------------------------------------------------------
+ * The tonight list (src/render/starfield.h "The tonight list").
+ * ------------------------------------------------------------------------- */
+
+/* The gate: an entry is kept only when its altitude is strictly above this
+ * many degrees -- one uniform gate for the Moon, the planets and the stars
+ * alike, with no solar-elongation or daytime filtering
+ * (docs/specs/N64P-7-interview.yaml Q03a and Q03b).  float32, as every bound
+ * here. */
+#define STARFIELD_TONIGHT_MIN_ALTITUDE_DEGREES 10.0f
+
+/* The number of star rows the builder gathers: the first ten rows of the
+ * committed star name table, already ordered brightest first (by vmag then
+ * hr), so "the ten brightest stars" is a row count and no magnitude is read
+ * at runtime (docs/specs/N64P-7-prd.yaml "the 10 brightest stars are the
+ * first 10 rows"). */
+#define STARFIELD_TONIGHT_STAR_ROWS 10
+
+/* The five committed planet names, in the order src/sky/sky.h's RANGE planet
+ * names lists them and rom/main.c's body table draws them: the five visible
+ * planets the ROM places, no Uranus, Neptune or Pluto
+ * (docs/specs/N64P-6-prd.yaml US-1's out-of-scope list).  The catalog name is
+ * the one sky_planet_altaz accepts; the label is the display name the entry
+ * carries. */
+#define STARFIELD_TONIGHT_PLANET_COUNT 5
+
+struct star_tonight_planet {
+    const char *catalog_name;
+    const char *label;
+};
+
+static const struct star_tonight_planet
+starfield_tonight_planets[STARFIELD_TONIGHT_PLANET_COUNT] = {
+    { "mercury", "Mercury" },
+    { "venus", "Venus" },
+    { "mars", "Mars" },
+    { "jupiter", "Jupiter" },
+    { "saturn", "Saturn" },
+};
+
+/* Inserts one gathered body into the ordered list, or drops it.  The uniform
+ * ten-degree gate comes first: an altitude not strictly above the gate is not
+ * kept, for every body alike.  Then the capacity: the guard is unreachable
+ * today -- one Moon, five planets and ten star rows fill the sixteen slots
+ * exactly -- and it keeps the builder total if the gathered set ever grows.
+ *
+ * The ordered insert walks up from the end of the list while the entry below
+ * the candidate's slot is outranked by it, and lands the candidate before the
+ * first entry it outranks, so the list stays in descending altitude.  Because
+ * the builder gathers in table order (Moon, then the five committed planets,
+ * then the star rows), an equal-altitude candidate lands behind the entries
+ * gathered ahead of it: ties keep table order, the documented tie rule, with
+ * no second key needed -- each body holds one table position, so the rule's
+ * name clause never has to decide a pair. */
+static void tonight_insert(struct star_tonight_list *list,
+                           const char *name, float altitude_degrees,
+                           float azimuth_degrees)
+{
+    struct star_tonight_entry entry;
+    int position;
+    int i;
+
+    if (altitude_degrees <= STARFIELD_TONIGHT_MIN_ALTITUDE_DEGREES) {
+        return;
+    }
+    if (list->count >= STARFIELD_TONIGHT_CAPACITY) {
+        return;
+    }
+
+    entry.name = name;
+    entry.altitude_degrees = altitude_degrees;
+    entry.azimuth_degrees = azimuth_degrees;
+    entry.direction = starfield_compass_direction(azimuth_degrees);
+
+    position = list->count;
+    while (position > 0
+           && list->entries[position - 1].altitude_degrees
+                  < altitude_degrees) {
+        position--;
+    }
+    for (i = list->count; i > position; i--) {
+        list->entries[i] = list->entries[i - 1];
+    }
+    list->entries[position] = entry;
+    list->count = list->count + 1;
+}
+
+void starfield_tonight_build(const struct sky_time *time,
+                             const struct sky_observer *observer,
+                             struct star_tonight_list *out)
+{
+    struct sky_altaz horizon;
+    int i;
+
+    assert(time != NULL);
+    assert(observer != NULL);
+    assert(out != NULL);
+    assert(STARFIELD_STAR_NAME_COUNT >= STARFIELD_TONIGHT_STAR_ROWS);
+
+    out->count = 0;
+    out->reason = NULL;
+
+    /* The Moon, through the one horizon entry point that takes no name: the
+     * geocentric place, the same one rom/main.c's bodies_precompute uses. */
+    horizon = sky_moon_altaz(time, observer);
+    tonight_insert(out, "Moon", horizon.altitude_degrees,
+                   horizon.azimuth_degrees);
+
+    /* The five committed planets, in the committed order. */
+    for (i = 0; i < STARFIELD_TONIGHT_PLANET_COUNT; i++) {
+        horizon = sky_planet_altaz(starfield_tonight_planets[i].catalog_name,
+                                   time, observer);
+        tonight_insert(out, starfield_tonight_planets[i].label,
+                       horizon.altitude_degrees, horizon.azimuth_degrees);
+    }
+
+    /* The first ten rows of the committed star table, precessed from J2000 to
+     * the equator and equinox of date and turned into horizon places through
+     * the one conversion every other horizon place goes through -- the same
+     * chain starfield_label_anchor runs for a star's anchor, so a listed star
+     * sits where its label anchor and its drawn dot sit. */
+    for (i = 0; i < STARFIELD_TONIGHT_STAR_ROWS; i++) {
+        struct sky_radec of_date;
+
+        sky_precess(starfield_star_names[i].ra_hours,
+                    starfield_star_names[i].dec_degrees, time, &of_date);
+        horizon = sky_altaz_from_equatorial(of_date.ra_hours,
+                                            of_date.dec_degrees, time,
+                                            observer);
+        tonight_insert(out, starfield_star_names[i].name,
+                       horizon.altitude_degrees, horizon.azimuth_degrees);
+    }
+
+    /* The reason, only for an empty build: "Sun is up" when the Sun stands
+     * above the horizon at the built instant and site, "nothing above 10 deg"
+     * otherwise (docs/specs/N64P-7-prd.yaml US-4).  A non-empty build carries
+     * no reason. */
+    if (out->count == 0) {
+        out->reason = (sky_sun_altitude(time, observer) > 0.0f)
+                          ? "Sun is up"
+                          : "nothing above 10 deg";
+    }
 }
 
 /* Clamps one colour channel onto the 8-bit range and rounds it to the nearest

@@ -277,6 +277,40 @@ LABEL_CHECKS = (
     "label: every committed star anchor is the unit vector of its"
     " precessed alt/az",
 )
+
+
+def _tonight_group_checks(prefix: str, sun_row: str, empty_reason_row: str) -> tuple[str, ...]:
+    """The eleven tonight rows of one instant group: the Sun's side of the
+    horizon at the instant, the capacity and non-empty rows, and the gathered
+    list's gate, order, star cap, compass directions, body uniqueness, committed
+    names and reason contract."""
+    return (
+        f"{prefix}: the Sun is {sun_row} the horizon",
+        f"{prefix}: the count fits the fixed capacity",
+        f"{prefix}: the list is non-empty",
+        f"{prefix}: every entry clears the 10 degree gate",
+        f"{prefix}: altitudes are non-increasing",
+        f"{prefix}: at most 10 entries carry a committed star name",
+        f"{prefix}: every compass direction matches its azimuth",
+        f"{prefix}: no body is listed twice",
+        f"{prefix}: every name is a committed body or star name",
+        f"{prefix}: a non-empty build carries no reason",
+        f"{prefix}: an empty build would carry the {empty_reason_row} reason",
+    )
+
+
+# The tonight-list rows of docs/specs/N64P-7-prd.yaml US-4: three committed
+# instants over Beacon -- the fixed instant, a 2026 DST-window night instant
+# and a daytime instant that witnesses the absence of any daytime filter.
+# With the committed sixteen-body set the list is never empty (a 2026 scan over
+# every whole-degree latitude and every ten-minute instant finds the highest
+# body never below 24.09 degrees), so the "an empty build would carry ..." rows
+# are the defensive reason contract held conditionally, as the harness documents.
+TONIGHT_CHECKS = (
+    *_tonight_group_checks("tonight fixed", "below", "below-horizon"),
+    *_tonight_group_checks("tonight dst", "below", "below-horizon"),
+    *_tonight_group_checks("tonight day", "above", "Sun-up"),
+)
 CHECK_GROUPS = (
     ("centre", CENTRE_CHECKS),
     ("fov", FOV_CHECKS),
@@ -288,6 +322,7 @@ CHECK_GROUPS = (
     ("luma order", LUMA_ORDER_CHECKS),
     ("bodies", BODY_CHECKS),
     ("label", LABEL_CHECKS),
+    ("tonight", TONIGHT_CHECKS),
 )
 ALL_CHECKS = tuple(name for _group, names in CHECK_GROUPS for name in names)
 
@@ -545,7 +580,7 @@ def test_render_harness_compiles_and_runs(tmp_path: Path) -> None:
 
 def test_render_harness_is_self_contained_portable_c() -> None:
     """No test framework, no JSON, no network: the harness reaches the render header,
-    the sky header and libc math and stdio only."""
+    the sky header and libc math, stdio and string only."""
     text = MAIN_C.read_text(encoding="utf-8")
     includes = re.findall(r'^\s*#\s*include\s+[<"]([^">]+)[">]', text, re.MULTILINE)
     assert "src/render/starfield.h" in includes, includes
@@ -555,7 +590,7 @@ def test_render_harness_is_self_contained_portable_c() -> None:
         assert forbidden not in text, f"tests/c/render_main.c reaches {forbidden}"
     for entry_point in ("starfield_project(", "starfield_apply_view(",
                         "starfield_magnitude_scale(", "starfield_bv_to_rgb(",
-                        "starfield_luma_order_pass("):
+                        "starfield_luma_order_pass(", "starfield_tonight_build("):
         assert entry_point in text, f"the harness never calls {entry_point[:-1]}"
 
 

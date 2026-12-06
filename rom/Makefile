@@ -67,6 +67,20 @@ CFLAGS += -DSIMULATED_PAN_FRAMES=$(SIMULATED_PAN_FRAMES)
 LINES ?= 1
 CFLAGS += -DLINES_DEFAULT=$(LINES)
 
+# The default UTC offset of the session, in hours (docs/specs/N64P-7-prd.yaml's Decision):
+# `make rom UTC_OFFSET=-8` (or `make -C rom UTC_OFFSET=-8` / `make smoke UTC_OFFSET=-8` from
+# this repository's root, which hands the command-line variable down through $(MAKE) -C rom)
+# builds a ROM whose default session offset is -8, carried into the session by rom/main.c's
+# single default-offset source SKY_UTC_OFFSET_DEFAULT; the set-time screen overrides the
+# session offset in RAM only, never this define, and an edited instant is lost on reset.
+#
+# The default is -5, US Eastern standard time -- the offset the Beacon site keeps with DST
+# off -- so `make rom` builds the ROM the session starts in without asking anybody to pass a
+# value.  Like the two knobs above it travels in CFLAGS rather than in a recipe, where
+# n64.mk's %.z64 rule would miss it.
+UTC_OFFSET ?= -5
+CFLAGS += -DSKY_UTC_OFFSET_DEFAULT=$(UTC_OFFSET)
+
 # rom/main.c reports its startup stages with debugf, which debug.h turns into the
 # no-op macro only when NDEBUG is defined.  n64.mk's console flags are
 # -DN64 -O2 -Wall -Werror (n64.mk:84) and no -DNDEBUG, and this file adds no
@@ -103,8 +117,20 @@ $(BUILD_DIR)/lines.flags: FORCE
 	printf 'LINES_DEFAULT=%s\n' '$(LINES)' > $@.new; \
 	if cmp -s $@ $@.new 2>/dev/null; then rm -f $@.new; else mv $@.new $@; fi
 
+# The same arrangement for the UTC-offset knob: without it, `make rom UTC_OFFSET=-8` straight
+# after a default build would find every $(BUILD_DIR)/%.o up to date, relink the objects
+# compiled with -DSKY_UTC_OFFSET_DEFAULT=-5 and call the result a -8-offset ROM.  One stamp
+# per knob, like the two above rather than one file holding all three values, so a build that
+# changes only one knob rebuilds because of the stamp that changed and leaves the other
+# stamps' contents alone.
+$(BUILD_DIR)/utc_offset.flags: FORCE
+	@mkdir -p $(BUILD_DIR); \
+	printf 'SKY_UTC_OFFSET_DEFAULT=%s\n' '$(UTC_OFFSET)' > $@.new; \
+	if cmp -s $@ $@.new 2>/dev/null; then rm -f $@.new; else mv $@.new $@; fi
+
 $(obj): $(BUILD_DIR)/sim_pan.flags
 $(obj): $(BUILD_DIR)/lines.flags
+$(obj): $(BUILD_DIR)/utc_offset.flags
 
 $(BUILD_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)

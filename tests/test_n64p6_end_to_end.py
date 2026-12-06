@@ -13,8 +13,10 @@ promises and asks whether the links line up with each other:
          the rows its binary prints: the seven body places at the one fixed
          instant, the 25 labelstar rows in committed-table order, the seven
          placement cases covering every culling outcome
-    the fixed instant 2026-11-29 03:00 UTC
-      -> rom/main.c's SKY_* defines and its one sky_time_build call
+    the fixed fallback instant 2026-11-29 03:00 UTC
+      -> rom/main.c's SKY_* defines and sky_precompute's one fallback
+         sky_time_build call (restated for N64P-7; see the Decision in
+         test_the_fixed_instant_is_one_contract_across_the_rom_the_harness_and_the_spec)
       -> tests/c/render_main.c's sky_time_build literals
       -> docs/specs/N64P-6-prd.yaml's recorded instant
     the reserved readout rectangle src/render/starfield.h declares
@@ -183,10 +185,14 @@ def _float_define(text: str, name: str) -> float:
 
 
 def _section(title: str) -> str:
-    """A README ``###`` section, up to the next ``##`` heading."""
+    """A README ``###`` section, up to the next heading of either level: a ``###``
+    subsection that follows it is its own section, not part of it (the same rule
+    ``tests/test_readme.py``'s ``_subsection`` uses)."""
     text = _read(README)
     start = text.index("\n### " + title) + 1
-    end = text.find("\n## ", start)
+    ends = [pos for pos in (text.find("\n## ", start), text.find("\n### ", start))
+            if pos != -1]
+    end = min(ends) if ends else -1
     return text[start:] if end == -1 else text[start:end]
 
 
@@ -388,13 +394,34 @@ def render_harness(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str]
 
 def test_the_fixed_instant_is_one_contract_across_the_rom_the_harness_and_the_spec() -> None:
     """The instant every place on this chain is computed at is one number
-    stated in three places: the SKY_* defines rom/main.c builds g_time from --
-    and its one sky_time_build call reads exactly those defines -- the literal
-    tests/c/render_main.c builds the body and labelstar rows at, and the
-    instant docs/specs/N64P-6-prd.yaml records.  A harness that moved its
-    clock, a ROM that redefined the night or a spec that recorded another
+    stated in three places: the SKY_* defines rom/main.c builds g_time from
+    on the fixed-source path -- and its one sky_time_build call reads exactly
+    those defines -- the literal tests/c/render_main.c builds the body,
+    labelstar and tonight rows at, and the instant
+    docs/specs/N64P-6-prd.yaml records.  A harness that moved its clock, a
+    ROM that redefined the fallback night or a spec that recorded another
     instant would place the same bodies in a different sky while every
-    per-file gate stayed green."""
+    per-file gate stayed green.
+
+    Restated for N64P-7's fallback branch, not dropped (Decision below): the
+    ROM may now boot on the cartridge RTC and build g_time from that reading
+    through src/sky/sky.h's JD entry points instead, so the one
+    sky_time_build call is sky_precompute's fixed-source fallback branch and
+    the SKY_* instant is the fallback instant N64P-3 fixed.  The call is
+    still the ROM's only one, still reads the six SKY_* defines, and now sits
+    inside the g_fixed_source branch: a run that applied a clock reading
+    never rebuilds the night from the fallback defines.  The RTC path's own
+    chain is tests/test_n64p7_end_to_end.py's."""
+    # Decision (N64P-7 restating this N64P-6 gate, naming N64P-3 and N64P-6):
+    # N64P-3 fixed the night at 2026-11-29T03:00:00Z and this gate pinned the
+    # ROM to it with its single unconditional sky_time_build call; N64P-7
+    # deliberately relaxed that frozen constraint (docs/specs/N64P-7-prd.yaml's
+    # "Departure from N64P-3/N64P-6": the fixed instant remains only as the
+    # fallback), so the assertion is restated for the fallback branch rather
+    # than dropped: the one sky_time_build call is pinned to sky_precompute's
+    # g_fixed_source branch, still reading the six SKY_* defines, and the
+    # fallback instant remains N64P-3's fixed instant -- still the instant the
+    # render harness builds its rows at and the N64P-6 spec records.
     rom = _rom_instant()
     harness = _harness_instants()
     assert all(instant == rom for instant in harness), (
@@ -405,7 +432,8 @@ def test_the_fixed_instant_is_one_contract_across_the_rom_the_harness_and_the_sp
     code = _strip_c_comments(_read(ROM_MAIN))
     assert len(re.findall(r"\bsky_time_build\(", code)) == 1, (
         "rom/main.c calls sky_time_build more than once: the one fixed instant "
-        "is built once and every star, body and anchor reads it from g_time"
+        "is built once on the fallback path and every star, body and anchor "
+        "reads it from g_time"
     )
     assert re.search(
         r"sky_time_build\(SKY_YEAR, SKY_MONTH, SKY_DAY, SKY_HOUR, SKY_MINUTE,\s*"
@@ -414,6 +442,15 @@ def test_the_fixed_instant_is_one_contract_across_the_rom_the_harness_and_the_sp
     ) is not None, (
         "rom/main.c's one sky_time_build call does not read the six SKY_* "
         "defines, so the instant the gate read is not the instant built"
+    )
+    precompute = _function_body(code, "static void sky_precompute(void)")
+    assert re.search(
+        r"if \(g_fixed_source\) \{\s*sky_time_build\(SKY_YEAR", precompute
+    ) is not None, (
+        "rom/main.c's one sky_time_build call is not inside sky_precompute's "
+        "g_fixed_source branch: N64P-7 made the fixed instant the fallback, and "
+        "a rebuild from the SKY_* defines on the RTC path would compute the "
+        "night at an instant no clock reading applied"
     )
 
     spec_match = _PRD_INSTANT.search(_read(PRD))
@@ -688,6 +725,17 @@ def test_the_readout_and_fail_lines_sit_inside_the_reserved_rectangle_the_header
     height = _float_define(header, "STARFIELD_GLYPH_HEIGHT_PX")
 
     code = _strip_c_comments(_read(ROM_MAIN))
+    # The set-time screen's own text is modal (docs/specs/N64P-7-prd.yaml
+    # EPIC-2 / US-3): drawn only while the screen is open, after the labels,
+    # and below the reserved readout rectangle -- a placement the set-time
+    # gate in tests/test_rom_source.py holds it to -- so the readout clearance
+    # does not cover it and the scan below drops the screen's text alone.
+    screen = _function_body(code, "static void draw_set_time_screen(void)")
+    assert _LITERAL_TEXT_POSITION.search(screen), (
+        "the set-time screen prints no literal text, so the clearance scan's "
+        "exclusion of it would cover nothing"
+    )
+    code = code.replace(screen, "", 1)
     positions = [(int(x), int(y)) for x, y in _LITERAL_TEXT_POSITION.findall(code)]
     assert positions.count((8, 12)) == 2 and positions.count((8, 28)) == 1, (
         f"rom/main.c prints literal text at {positions}, not the readout's (8, 12) "

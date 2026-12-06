@@ -10,6 +10,11 @@ fixed UTC instants.
 ``tests/vectors/model_outputs.json``  — the answers: one record per instant with
 ``jd``, ``gmst_hours``, ``lst_hours``, ``twilight``, ``sun``, ``moon``, the eight
 planets and the 50 stars, plus the tolerance maps the C port compares against.
+It also carries the ``localtime`` block: the wall-clock readings the US Eastern
+DST rule of :mod:`skymodel.localtime` is committed against -- every 2026-2030
+transition Sunday's boundary instants, the fixed fallback instant as Beacon
+local time, and readings outside the rule window -- each with the local fields,
+the offset the rule applied, the DST flag and the resulting UTC Julian date.
 
 ``tests/vectors/site_crosscheck.json``  — the same model, the same 20 instants, at
 the two polar sites :mod:`tests.test_twilight` uses for its polar-day, polar-night
@@ -27,7 +32,9 @@ UTC calendar components with their committed Julian dates, the 50 star inputs, t
 its margins out of one generated file instead of parsing JSON.  It is written by the
 same run, from the same documents, through the same number formatter, and it carries
 the cross-check records the same way: a ``SkySite`` table and one
-``SKY_SITE_XCHECK_<SITE>_<FIELD>`` array per committed cross-check field.
+``SKY_SITE_XCHECK_<SITE>_<FIELD>`` array per committed cross-check field.  The
+localtime family lands the same way: a ``SkyLocaltime`` table with its label array
+and the family's JD tolerance define beside it.
 
 Byte-determinism is the point of this file: the C port has to be able to diff its
 own output against these numbers, so the instant list, the star selection, the
@@ -93,6 +100,7 @@ import skymodel  # noqa: E402
 from skymodel import (  # noqa: E402
     catalog,
     coordinates,
+    localtime,
     moon,
     observer,
     planets,
@@ -130,6 +138,13 @@ __all__ = [
     "FLOAT32_FIELDS",
     "FLOAT_DECIMALS",
     "INSTANTS",
+    "LOCALTIME_BASE_OFFSET_HOURS",
+    "LOCALTIME_DAY_BEFORE_HOUR",
+    "LOCALTIME_JD_PATH",
+    "LOCALTIME_JD_TOLERANCE_DAYS",
+    "LOCALTIME_OUTSIDE_INSTANTS",
+    "LOCALTIME_RECORD_COUNT",
+    "LOCALTIME_RECORD_FIELDS",
     "NAMED_STAR_HRS",
     "PLANET_NAMES",
     "REFERENCE_INSTANT",
@@ -144,12 +159,15 @@ __all__ = [
     "JsonValue",
     "assert_crosscheck_contract",
     "assert_float32_outputs",
+    "assert_localtime_contract",
     "assert_tolerance_contract",
     "bracket_instants",
     "build_crosscheck_instant_outputs",
     "build_instant_outputs",
     "build_instants",
     "build_instants_document",
+    "build_localtime_block",
+    "build_localtime_records",
     "build_model_outputs",
     "build_observer_block",
     "build_site_crosscheck_document",
@@ -159,10 +177,14 @@ __all__ = [
     "crosscheck_identifier",
     "day_line_crossings",
     "documents",
+    "dst_transition_sundays",
+    "fallback_local_fields",
     "first_difference",
     "format_instant",
     "format_number",
     "load_catalog_records",
+    "localtime_field_paths",
+    "localtime_instants",
     "main",
     "moon_block",
     "parse_instant",
@@ -292,7 +314,11 @@ TOLERANCES_UNITLESS: dict[str, float] = {
     "stars.vmag": 1e-6,
 }
 
-#: Fields compared exactly rather than within a band: strings only.
+#: Fields compared exactly rather than within a band: the instant labels, the
+#: body and star identities, and the local-time family's wall-clock fields,
+#: applied offset and DST flag.  "Categorical" means "compared exactly", not
+#: "a string": ``stars.hr`` is an exact integer and the family's ``dst`` an
+#: exact flag, and the family's ``jd`` is the one banded field of the family.
 CATEGORICAL_FIELDS: tuple[str, ...] = (
     "instant",
     "twilight.class",
@@ -300,6 +326,15 @@ CATEGORICAL_FIELDS: tuple[str, ...] = (
     "stars.hr",
     "stars.name",
     "planets.name",
+    "localtime.local",
+    "localtime.year",
+    "localtime.month",
+    "localtime.day",
+    "localtime.hour",
+    "localtime.minute",
+    "localtime.second",
+    "localtime.offset_hours",
+    "localtime.dst",
 )
 
 #: Per block, the committed fields the generator asserts are exactly
@@ -331,6 +366,70 @@ FLOAT32_FIELDS: dict[str, tuple[str, ...]] = {
 #: requires Julian-date and sidereal-time bookkeeping to be double, so these are
 #: banded but not float32-checked, in the Beacon records and in the cross-check.
 DOUBLE_FIELDS: frozenset[str] = frozenset({"jd", "gmst_hours", "lst_hours"})
+
+# ---------------------------------------------------------------------------
+# The local-time family: the US Eastern DST rule's reference readings
+# ---------------------------------------------------------------------------
+
+#: The base UTC offset the family converts at, hours: the US Eastern standard
+#: offset, the value the app's build-time offset knob carries and the offset
+#: :func:`skymodel.localtime.jd_from_local` applies when DST is off.
+LOCALTIME_BASE_OFFSET_HOURS = localtime.US_EASTERN_STANDARD_OFFSET_HOURS
+
+#: The band the family's UTC Julian date comparison is held to, days.  The
+#: conversion is exact calendar arithmetic on both sides, so this states the
+#: same 1e-6 day as the Beacon ``jd`` band.  It is declared here, in the JSON
+#: ``localtime`` block's ``jd_tolerance_days`` and in the header's
+#: ``SKY_LOCALTIME_JD_TOLERANCE_DAYS``, beside the comparison it bounds rather
+#: than as a row of the ``SKY_TOLERANCES_*`` tables: those tables are the sky
+#: harness's per-field contract, and docs/ACCURACY.md records a measured C
+#: worst for every field they carry -- a measurement the localtime family,
+#: compared by the UTC harness that comes with the C port, has not yet earned.
+LOCALTIME_JD_TOLERANCE_DAYS = 1e-6
+
+#: The dotted field path of the family's UTC Julian date: the field the family's
+#: own tolerance band bands, named the way :func:`tolerance_bands` names every
+#: band, by the field path it bands.
+LOCALTIME_JD_PATH = "localtime.jd"
+
+#: The neutral hour the day before each transition Sunday is read at, local:
+#: far from the 02:00 transition hour on either side of it.
+LOCALTIME_DAY_BEFORE_HOUR = 12
+
+#: The local wall-clock readings outside the rule window, as
+#: ``YYYY-MM-DDTHH:MM:SS`` local time: the two years just outside 2026-2030 the
+#: PRD names, in both seasons, where the base offset must apply with DST off
+#: (interview Q01b).  They are inputs, typed once here; every answer beside them
+#: comes out of :mod:`skymodel.localtime`.
+LOCALTIME_OUTSIDE_INSTANTS: tuple[str, ...] = (
+    "2025-01-15T12:00:00",
+    "2025-07-15T12:00:00",
+    "2031-01-15T12:00:00",
+    "2031-07-15T12:00:00",
+)
+
+#: The fields every localtime record carries, in the order the C struct reads
+#: them: the wall-clock reading and its label, the offset the rule applied to
+#: it, the DST flag the rule set, and the UTC Julian date it converts to.
+LOCALTIME_RECORD_FIELDS: tuple[str, ...] = (
+    "local",
+    "year",
+    "month",
+    "day",
+    "hour",
+    "minute",
+    "second",
+    "offset_hours",
+    "dst",
+    "jd",
+)
+
+#: The record count the family commits: four readings on each of the ten
+#: transition Sundays (noon the day before, and 01:59, 02:00 and 02:01 on the
+#: Sunday itself), the fixed fallback instant as a Beacon local reading, and the
+#: four outside readings.  :func:`build_localtime_records` refuses any other
+#: count rather than committing a family that quietly lost a row.
+LOCALTIME_RECORD_COUNT = 45
 
 # ---------------------------------------------------------------------------
 # The site cross-check: the same model at two polar sites
@@ -613,7 +712,13 @@ def tolerance_bands() -> dict[str, float]:
     return bands
 
 
-def assert_tolerance_contract(records: Sequence[dict[str, Any]], *, where: str) -> None:
+def assert_tolerance_contract(
+    records: Sequence[dict[str, Any]],
+    *,
+    where: str,
+    extra_fields: frozenset[str] = frozenset(),
+    extra_bands: frozenset[str] = frozenset(),
+) -> None:
     """Refuse to emit a record set whose fields are not fully banded.
 
     Every committed field has to land in exactly one tolerance map or in
@@ -621,17 +726,24 @@ def assert_tolerance_contract(records: Sequence[dict[str, Any]], *, where: str) 
     stated margin, and a band naming no committed field would hide a field that was
     dropped from the records.  Both are generator errors here rather than a gap the
     C side discovers.
+
+    *extra_fields* and *extra_bands* name the committed field paths and band keys
+    of a companion family -- the ``localtime`` block -- that shares the document
+    but not these records, so the check neither calls them uncommitted nor calls
+    their band an orphan.  They default to empty, which is the Beacon-only view;
+    the family's own shape is :func:`assert_localtime_contract`'s job.
     """
     bands = tolerance_bands()
+    band_keys = bands.keys() | extra_bands
     categorical = set(CATEGORICAL_FIELDS)
-    fields = committed_field_paths(records)
-    unbanded = sorted(fields - bands.keys() - categorical)
+    fields = committed_field_paths(records) | extra_fields
+    unbanded = sorted(fields - band_keys - categorical)
     if unbanded:
         raise RuntimeError(
             f"generate_vectors: {where} fields with no tolerance band and no "
             f"categorical entry: {unbanded}"
         )
-    uncommitted = sorted(bands.keys() - fields)
+    uncommitted = sorted(band_keys - fields)
     if uncommitted:
         raise RuntimeError(
             f"generate_vectors: {where} tolerance bands naming no committed field: "
@@ -835,6 +947,229 @@ def assert_float32_outputs(
 
 
 # ---------------------------------------------------------------------------
+# The local-time family: readings, records and their contract
+# ---------------------------------------------------------------------------
+
+
+def _fields_of(moment: datetime) -> tuple[int, int, int, int, int, int]:
+    """Return *moment*'s calendar fields in the C ``struct sky_local_time`` order."""
+    return (moment.year, moment.month, moment.day, moment.hour, moment.minute, moment.second)
+
+
+def dst_transition_sundays() -> tuple[date, ...]:
+    """Return the ten 2026-2030 DST transition Sundays, in chronological order.
+
+    The second Sunday of March and the first Sunday of November of every year the
+    rule covers, derived from :func:`skymodel.localtime.second_sunday_of_march`
+    and :func:`skymodel.localtime.first_sunday_of_november` -- the rule's own
+    calendar arithmetic, never a pasted table of Sundays.
+    """
+    sundays: list[date] = []
+    for year in range(localtime.DST_FIRST_YEAR, localtime.DST_LAST_YEAR + 1):
+        sundays.append(localtime.second_sunday_of_march(year))
+        sundays.append(localtime.first_sunday_of_november(year))
+    return tuple(sundays)
+
+
+def fallback_local_fields() -> tuple[int, int, int, int, int, int]:
+    """Return the fixed fallback instant as a Beacon local wall-clock reading.
+
+    Derived, not typed: :data:`REFERENCE_INSTANT` is deep night after the 2026
+    DST end, so the standard offset applies there and the local reading is the
+    instant moved by that offset -- with the rule checked to agree, so the family
+    can never commit a fallback reading the rule would convert somewhere else.
+
+    :raises RuntimeError: when the rule places the reference instant inside the
+    DST window, which would make the fixed instant's local reading ambiguous with
+    the family's purpose.
+    """
+    moment = parse_instant(REFERENCE_INSTANT)
+    local = moment + timedelta(hours=localtime.US_EASTERN_STANDARD_OFFSET_HOURS)
+    if localtime.is_dst(local.year, local.month, local.day, local.hour):
+        raise RuntimeError(
+            f"generate_vectors: {REFERENCE_INSTANT} reads as DST local time, so the "
+            "fixed fallback instant has no unambiguous Beacon local reading"
+        )
+    return _fields_of(local)
+
+
+def localtime_instants() -> tuple[tuple[int, int, int, int, int, int], ...]:
+    """Return every committed local reading, sorted into local chronological order.
+
+    Four readings on each of the ten 2026-2030 DST transition Sundays -- noon the
+    day before, and 01:59, 02:00 and 02:01 on the Sunday itself, straddling the
+    rule's 02:00 local transition hour on both sides of the spring-forward gap
+    and the fall-back fold -- plus the fixed fallback instant as a Beacon local
+    reading, plus the :data:`LOCALTIME_OUTSIDE_INSTANTS` readings.  The transition
+    Sundays come from :func:`dst_transition_sundays`, the rule's own arithmetic,
+    and no reading is typed in by hand except the documented outside ones.
+
+    :raises RuntimeError: when an outside reading sits inside the rule window or
+    carries a timezone, or when the readings are not all distinct.
+    """
+    instants: list[tuple[int, int, int, int, int, int]] = []
+    for sunday in dst_transition_sundays():
+        day_before = sunday - timedelta(days=1)
+        instants.append(
+            (
+                day_before.year,
+                day_before.month,
+                day_before.day,
+                LOCALTIME_DAY_BEFORE_HOUR,
+                0,
+                0,
+            )
+        )
+        transition = datetime(
+            sunday.year, sunday.month, sunday.day, localtime.TRANSITION_LOCAL_HOUR
+        )
+        instants.append(_fields_of(transition - timedelta(minutes=1)))
+        instants.append(_fields_of(transition))
+        instants.append(_fields_of(transition + timedelta(minutes=1)))
+    instants.append(fallback_local_fields())
+    for iso in LOCALTIME_OUTSIDE_INSTANTS:
+        moment = datetime.fromisoformat(iso)
+        if moment.tzinfo is not None:
+            raise RuntimeError(
+                f"generate_vectors: the outside reading {iso} carries a timezone; "
+                "the family's inputs are local wall-clock readings"
+            )
+        if localtime.DST_FIRST_YEAR <= moment.year <= localtime.DST_LAST_YEAR:
+            raise RuntimeError(
+                f"generate_vectors: the outside reading {iso} sits inside the rule "
+                f"window {localtime.DST_FIRST_YEAR}-{localtime.DST_LAST_YEAR}"
+            )
+        instants.append(_fields_of(moment))
+    ordered = sorted(instants)
+    if len(set(ordered)) != len(ordered):
+        raise RuntimeError("generate_vectors: the local readings are not all distinct")
+    return tuple(ordered)
+
+
+def localtime_field_paths(records: Sequence[dict[str, Any]]) -> set[str]:
+    """Return the dotted ``localtime.field`` paths of every value in every record.
+
+    The family's records are flat, so the block name is prefixed here rather than
+    discovered by :func:`committed_field_paths`: the paths are the same
+    ``block.field`` keys the tolerance maps and :data:`CATEGORICAL_FIELDS` use,
+    which is what lets the Beacon contract check treat them as committed.
+    """
+    paths: set[str] = set()
+    for record in records:
+        paths.update(f"localtime.{field}" for field in record)
+    return paths
+
+
+def build_localtime_records(
+    base_offset_hours: float = LOCALTIME_BASE_OFFSET_HOURS,
+) -> list[dict[str, Any]]:
+    """Return one record per committed local reading, in local chronological order.
+
+    Each reading is converted by :mod:`skymodel.localtime` exactly as the C port
+    will convert it: the DST flag from :func:`skymodel.localtime.is_dst`, the
+    applied offset the rule states for it, and the Julian date from
+    :func:`skymodel.localtime.jd_from_local` at *base_offset_hours*.  Every
+    record carries exactly :data:`LOCALTIME_RECORD_FIELDS`.
+
+    :raises RuntimeError: when the rule's offset and the date arithmetic disagree
+    on a reading, when the fallback reading does not convert back to the
+    reference instant, or when the family is not the documented
+    :data:`LOCALTIME_RECORD_COUNT` readings in local chronological order.
+    """
+    reference_jd = timeutils.julian_date_from_utc(parse_instant(REFERENCE_INSTANT))
+    fallback_jd = localtime.jd_from_local(fallback_local_fields(), base_offset_hours)
+    if fallback_jd != reference_jd:
+        raise RuntimeError(
+            f"generate_vectors: the fallback local reading converts to jd {fallback_jd!r}, "
+            f"not the reference instant's {reference_jd!r}"
+        )
+    records: list[dict[str, Any]] = []
+    labels: set[str] = set()
+    for fields in localtime_instants():
+        year, month, day, hour, minute, second = fields
+        dst = localtime.is_dst(year, month, day, hour)
+        applied = localtime.DST_OFFSET_HOURS if dst else base_offset_hours
+        standalone = localtime.us_eastern_offset_hours(year, month, day, hour)
+        if applied != standalone:
+            raise RuntimeError(
+                f"generate_vectors: the rule applied {applied} h at {fields} but "
+                f"us_eastern_offset_hours says {standalone} h"
+            )
+        jd = localtime.jd_from_local(fields, base_offset_hours)
+        utc = datetime(year, month, day, hour, minute, second) - timedelta(hours=applied)
+        converted = timeutils.julian_date_from_utc(utc)
+        if jd != converted:
+            raise RuntimeError(
+                f"generate_vectors: jd_from_local gave {jd!r} at {fields} but the "
+                f"applied offset {applied} h gives {converted!r}"
+            )
+        label = f"{year:04d}-{month:02d}-{day:02d}T{hour:02d}:{minute:02d}:{second:02d}"
+        if label in labels:
+            raise RuntimeError(
+                f"generate_vectors: the local reading {label} is committed twice"
+            )
+        labels.add(label)
+        records.append(
+            {
+                "local": label,
+                "year": year,
+                "month": month,
+                "day": day,
+                "hour": hour,
+                "minute": minute,
+                "second": second,
+                "offset_hours": applied,
+                "dst": dst,
+                "jd": jd,
+            }
+        )
+    ordered_labels = [record["local"] for record in records]
+    if ordered_labels != sorted(ordered_labels):
+        raise RuntimeError(
+            "generate_vectors: the localtime records are not in local chronological order"
+        )
+    if len(records) != LOCALTIME_RECORD_COUNT:
+        raise RuntimeError(
+            f"generate_vectors: expected {LOCALTIME_RECORD_COUNT} localtime records, "
+            f"built {len(records)}"
+        )
+    return records
+
+
+def assert_localtime_contract(records: Sequence[dict[str, Any]], *, where: str) -> None:
+    """Refuse a localtime block that is not exactly the declared family.
+
+    Every record must carry exactly :data:`LOCALTIME_RECORD_FIELDS`, the family
+    must hold exactly :data:`LOCALTIME_RECORD_COUNT` records, and the labels must
+    be distinct, because the C side reads the family row by row and a quiet
+    missing row would leave a DST boundary unconverted without any test seeing it.
+    The band-or-categorical coverage of the family's fields is
+    :func:`assert_tolerance_contract`'s job, fed by
+    :func:`localtime_field_paths`; this guard is the family's own shape.
+
+    :raises RuntimeError: when a record's fields are not exactly the declared
+    set, when the count is wrong, or when two records carry one label.
+    """
+    expected = set(LOCALTIME_RECORD_FIELDS)
+    for index, record in enumerate(records):
+        if set(record) != expected:
+            missing = sorted(expected - set(record))
+            unexpected = sorted(set(record) - expected)
+            raise RuntimeError(
+                f"generate_vectors: {where} record {index} fields are {sorted(record)}, "
+                f"missing {missing} and carrying {unexpected}"
+            )
+    if len(records) != LOCALTIME_RECORD_COUNT:
+        raise RuntimeError(
+            f"generate_vectors: {where} commits {len(records)} records, not "
+            f"{LOCALTIME_RECORD_COUNT}"
+        )
+    labels = [record["local"] for record in records]
+    if len(set(labels)) != len(labels):
+        raise RuntimeError(f"generate_vectors: {where} commits a local label twice")
+
+
+# ---------------------------------------------------------------------------
 # The two documents
 # ---------------------------------------------------------------------------
 
@@ -883,14 +1218,42 @@ def build_instants_document(
     }
 
 
+def build_localtime_block(
+    base_offset_hours: float = LOCALTIME_BASE_OFFSET_HOURS,
+) -> dict[str, Any]:
+    """Return the document's ``localtime`` block: the family's inputs and records.
+
+    The block carries the base offset the readings convert at, the JD tolerance
+    band the family's comparison is held to, the record count, and one record per
+    committed local reading in local chronological order, so the C port reads the
+    family's numbers and its margin out of one place, exactly as it reads the
+    Beacon contract out of ``model_outputs.json``.
+    """
+    records = build_localtime_records(base_offset_hours)
+    assert_localtime_contract(records, where="the localtime block")
+    return {
+        "base_offset_hours": base_offset_hours,
+        "jd_tolerance_days": LOCALTIME_JD_TOLERANCE_DAYS,
+        "record_count": len(records),
+        "records": records,
+    }
+
+
 def build_model_outputs(
     stars: tuple[catalog.StarRecord, ...],
     instants: tuple[datetime, ...] = INSTANTS,
 ) -> dict[str, Any]:
-    """Return the answers document: the tolerance contract plus one record per instant."""
+    """Return the answers document: the contract, the instant records, the localtime block."""
     records = [build_instant_outputs(moment, stars) for moment in instants]
     assert_float32_outputs(records)
-    assert_tolerance_contract(records, where="the Beacon records")
+    localtime_block = build_localtime_block()
+    localtime_records = localtime_block["records"]
+    assert_tolerance_contract(
+        records,
+        where="the Beacon records",
+        extra_fields=frozenset(localtime_field_paths(localtime_records)),
+        extra_bands=frozenset({LOCALTIME_JD_PATH}),
+    )
     return {
         "categorical_fields": list(CATEGORICAL_FIELDS),
         "counts": {
@@ -908,6 +1271,7 @@ def build_model_outputs(
             ),
         },
         "generated_by": "tools/generate_vectors.py",
+        "localtime": localtime_block,
         "model_version": skymodel.__version__,
         "observer": build_observer_block(observer.BEACON),
         "records": records,
@@ -1504,6 +1868,87 @@ def _c_crosscheck_block(
     return lines
 
 
+def _c_localtime_block(document: dict[str, Any]) -> list[str]:
+    """Return the local-time family section of the generated header.
+
+    The numbers are the ``localtime`` block of ``model_outputs.json`` itself, so
+    the header cannot disagree with the JSON: the label array and the struct
+    table are written from the same records the JSON commits, through the same
+    :func:`format_number` text.  The family's JD tolerance is declared beside
+    the table it bounds as ``SKY_LOCALTIME_JD_TOLERANCE_DAYS`` rather than as a
+    row of the ``SKY_TOLERANCES_DAYS`` table: the ``SKY_TOLERANCES_*`` tables
+    are the sky harness's per-field contract, and docs/ACCURACY.md holds them
+    to a measured C worst per field, which the family -- compared by the UTC
+    harness that comes with the C port -- has not yet earned.
+    """
+    block = document["localtime"]
+    records = block["records"]
+    if not records:
+        raise RuntimeError("generate_vectors: the localtime block commits no records")
+    lines = [
+        "/* The local-time family: the wall-clock readings at Beacon the US",
+        " * Eastern DST rule of skymodel.localtime is committed against, and what",
+        " * the rule makes of each one.",
+        " *",
+        " * tests/vectors/model_outputs.json's \"localtime\" block is the authority",
+        " * for these numbers.  Every reading was converted by",
+        " * skymodel.localtime.jd_from_local at the committed base offset, so the",
+        " * C port checks skytime_jd_from_local against SKY_LOCALTIMES[i].jd",
+        " * within SKY_LOCALTIME_JD_TOLERANCE_DAYS, and the offset and DST rule",
+        " * against SKY_LOCALTIMES[i].offset_hours and .dst exactly.",
+        " *",
+        " * The readings cover every 2026-2030 DST boundary -- noon the day before",
+        " * each transition Sunday, and 01:59, 02:00 and 02:01 on the Sunday",
+        " * itself -- the fixed fallback instant 2026-11-29T03:00Z as a Beacon",
+        " * local reading, and local readings outside the rule window, where the",
+        " * base offset must apply with DST off.",
+        " */",
+        f"#define SKY_LOCALTIME_COUNT {len(records)}",
+        f"#define SKY_LOCALTIME_BASE_OFFSET_HOURS {format_number(block['base_offset_hours'])}",
+        f"#define SKY_LOCALTIME_JD_TOLERANCE_DAYS {format_number(block['jd_tolerance_days'])}",
+        "",
+        "/* One committed local-time reading and what the DST rule makes of it. */",
+        "typedef struct {",
+        "    int year;",
+        "    int month;",
+        "    int day;",
+        "    int hour;",
+        "    int minute;",
+        "    int second;",
+        "    double offset_hours;",
+        "    int dst;",
+        "    double jd;",
+        "} SkyLocaltime;",
+        "",
+    ]
+    lines.extend(
+        _c_array(
+            "SKY_LOCALTIME_LABELS",
+            [_c_string(record["local"]) for record in records],
+            kind="string",
+        )
+    )
+    lines.append("")
+    lines.append(f"static const SkyLocaltime SKY_LOCALTIMES[{len(records)}] = {{")
+    for record in records:
+        entry = ", ".join(
+            (
+                str(record["year"]),
+                str(record["month"]),
+                str(record["day"]),
+                str(record["hour"]),
+                str(record["minute"]),
+                str(record["second"]),
+                _c_number(record["offset_hours"]),
+                "1" if record["dst"] else "0",
+                _c_number(record["jd"]),
+            )
+        )
+        lines.append(f"    /* {record['local']} */ {{{entry}}},")
+    lines.append("};")
+    return lines
+
+
 def render_c_header(
     stars: tuple[catalog.StarRecord, ...],
     instants: tuple[datetime, ...] = INSTANTS,
@@ -1523,13 +1968,24 @@ def render_c_header(
         if crosscheck is not None
         else build_site_crosscheck_document(stars, instants)
     )
+    if "localtime" not in document:
+        raise RuntimeError(
+            "generate_vectors: the outputs document carries no localtime block"
+        )
     records = document["records"]
     labels = [record["instant"] for record in records]
     if labels != [format_instant(moment) for moment in instants]:
         raise RuntimeError(
             "generate_vectors: the records do not carry the committed instants in order"
         )
-    assert_tolerance_contract(records, where="the header's")
+    localtime_records = document["localtime"]["records"]
+    assert_localtime_contract(localtime_records, where="the header's localtime block")
+    assert_tolerance_contract(
+        records,
+        where="the header's",
+        extra_fields=frozenset(localtime_field_paths(localtime_records)),
+        extra_bands=frozenset({LOCALTIME_JD_PATH}),
+    )
     observer_block = build_observer_block(observer.BEACON)
     lines = [
         "/* tests/vectors/sky_vectors.h -- GENERATED FILE, DO NOT EDIT BY HAND.",
@@ -1546,7 +2002,8 @@ def render_c_header(
         " * basis of each band is the \"tolerance_basis\" text in model_outputs.json.",
         " *",
         " * Arrays are indexed by instant, and by instant-major body slot for the body",
-        " * lists: see SKY_PLANET_INDEX and SKY_STAR_INDEX below.",
+        " * lists: see SKY_PLANET_INDEX and SKY_STAR_INDEX below.  The local-time",
+        " * family at the end of the header is indexed by its own committed row order.",
         " */",
         "#ifndef SKY_VECTORS_H",
         "#define SKY_VECTORS_H",
@@ -1620,6 +2077,8 @@ def render_c_header(
         lines.extend(_c_block_arrays(records, block))
         lines.append("")
     lines.extend(_c_crosscheck_block(crosscheck_document, instants))
+    lines.append("")
+    lines.extend(_c_localtime_block(document))
     lines.append("")
     lines.append("#endif /* SKY_VECTORS_H */")
     return "\n".join(lines)
@@ -1738,7 +2197,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(
             f"schema {SCHEMA_VERSION}, {len(INSTANTS)} instants, {STAR_COUNT} stars "
             f"(V {stars[0].vmag}..{stars[-1].vmag}, {len(NAMED_STAR_HRS)} named), "
-            f"{len(PLANET_NAMES)} planets per instant"
+            f"{len(PLANET_NAMES)} planets per instant, {LOCALTIME_RECORD_COUNT} local readings"
         )
         return 0
 
@@ -1749,7 +2208,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(
         f"schema {SCHEMA_VERSION}, {len(INSTANTS)} instants, {STAR_COUNT} stars "
         f"(V {stars[0].vmag}..{stars[-1].vmag}, {len(NAMED_STAR_HRS)} named), "
-        f"{len(PLANET_NAMES)} planets per instant"
+        f"{len(PLANET_NAMES)} planets per instant, {LOCALTIME_RECORD_COUNT} local readings"
     )
     return 0
 

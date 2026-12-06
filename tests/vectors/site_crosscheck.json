@@ -5,7 +5,16 @@
     "moon.phase_name",
     "stars.hr",
     "stars.name",
-    "planets.name"
+    "planets.name",
+    "localtime.local",
+    "localtime.year",
+    "localtime.month",
+    "localtime.day",
+    "localtime.hour",
+    "localtime.minute",
+    "localtime.second",
+    "localtime.offset_hours",
+    "localtime.dst"
   ],
   "counts": {
     "instants": 20,

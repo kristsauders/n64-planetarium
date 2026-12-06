@@ -32,7 +32,9 @@ SPECS_README = SPECS_DIR / "README.md"
 TICKET_ARTIFACTS = ROOT / ".ticket"
 
 # The recorded tickets: the index rows and the spec copies must move together.
-RECORDED_TICKETS = ("N64P-3", "N64P-4", "N64P-9", "N64P-5", "N64P-13", "N64P-10", "N64P-6")
+RECORDED_TICKETS = (
+    "N64P-3", "N64P-4", "N64P-9", "N64P-5", "N64P-13", "N64P-10", "N64P-6", "N64P-7"
+)
 
 # The one-sentence summary each index row carries, as approved for that ticket.
 EXPECTED_SUMMARY = {
@@ -69,6 +71,13 @@ EXPECTED_SUMMARY = {
         "bodies, 25 proper-named stars and the constellations, culled when off-screen "
         "or over the readout and cycled with C-up."
     ),
+    "N64P-7": (
+        "Adds a real clock source - the cartridge RTC when present, the fixed "
+        "2026-11-29 instant otherwise - with a Start set-time screen, and a Z-button "
+        "tonight list of the Moon, five planets and 10 brightest stars above 10 degrees "
+        "with compass direction and altitude, aimed with A and recomputed only when the "
+        "applied time changes."
+    ),
 }
 
 # The title each index row carries for its ticket.
@@ -80,6 +89,7 @@ EXPECTED_TITLE = {
     "N64P-13": "Code review: render layer (hy4 review test)",
     "N64P-10": "Round, gently coloured stars",
     "N64P-6": "Sun, Moon, planets and labels (build order step 4, part 2)",
+    "N64P-7": "Real time and a 'what's up tonight' mode (build order step 4, part 3)",
 }
 
 # SHA-256 of every committed spec copy, taken from the `.ticket/` artifacts at
@@ -99,6 +109,8 @@ RECORDED_SHA256 = {
     "N64P-10-interview.yaml": "3d408d949ec5362655ed1371df84d66d0d762aac5d4c5bcf68c39571f0a4a137",
     "N64P-6-prd.yaml": "0033486952dbba24f31bcd8705ec9a8fa3fccaf5e246811dbbde1dde9a065b98",
     "N64P-6-interview.yaml": "8de795be83c58eb789facc95c0ae7202e2f0e176d8edb82a81779c47579d2e9d",
+    "N64P-7-prd.yaml": "40651b88c1ab61f3eed843ffddc8311e7ba017929669edda3ec44d6b5cb17fe4",
+    "N64P-7-interview.yaml": "8cb6fa371d472f5c95b5a0a10b22be0e5bebaa3aed50279306b0932afdec2ad5",
 }
 
 TICKET_ID_RE = re.compile(r"N64P-\d+")

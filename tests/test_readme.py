@@ -1058,3 +1058,191 @@ def test_readme_no_longer_claims_that_the_rom_leaves_bv_unused(readme):
     assert STAR_SECTION in readme
     mapping = _subsection(_star_section(readme), STAR_MAPPING_SUBSECTION)
     assert "NaN" in mapping, "the untinted-sentinel rule is not stated where the mapping is"
+
+
+# The N64P-7 README additions: the time-source rules, the UTC-offset build knob, the
+# Start / Z / A controls and the measured smoke shift the time-source readout causes.
+# The names and numbers the sections quote are re-read from the sources they come from —
+# rom/Makefile's knob default, rom/main.c's branches, tools/check_screenshot.py's
+# thresholds and the N64P-6 baseline table README itself carries — so the record cannot
+# drift from the build and the gates it describes.
+N64P7_SUBSECTION = "### Time source, controls and the UTC offset knob (N64P-7)"
+N64P7_SMOKE_SUBSECTION = "### Smoke picture with the time readout (N64P-7)"
+N64P6_SMOKE_SUBSECTION = "### Smoke picture with the bodies and labels (N64P-6)"
+PICTURE_TABLE_HEADER = (
+    "| build | lit pixels outside the text box | blue-white | orange-red | "
+    "non-black fraction | max luma |"
+)
+ROM_MAKEFILE_PATH = ROOT / "rom" / "Makefile"
+
+
+def _anchored_subsection(readme: str, heading: str) -> str:
+    """A `###` section of the running section, anchored on its own heading line: README
+    names the N64P-6 and N64P-7 headings in prose before or after they are written, so a
+    plain `_subsection` would find the mention instead of the section."""
+    start = readme.index(f"\n{heading}\n")
+    rest = readme[start + len(heading) + 2 :]
+    ends = [pos for pos in (rest.find("\n## "), rest.find("\n### ")) if pos >= 0]
+    return rest if not ends else rest[: min(ends)]
+
+
+def _picture_rows(text: str) -> list[dict[str, object]]:
+    """Rows of the N64P-6 / N64P-7 smoke-picture tables: the build label, the lit-pixel
+    counts outside and inside the text box, the two hue counts, the non-black fraction
+    and the max luma, the way the checker's own PASS line reports them."""
+    rows: list[dict[str, object]] = []
+    for table in _star_tables(text, PICTURE_TABLE_HEADER):
+        for row in table:
+            assert len(row) == 6, f"a picture row is not 6 cells: {row}"
+            lit_match = re.match(r"([\d,]+) \(([\d,]+) lit inside the box\)", row[1])
+            assert lit_match, f"a picture row names no lit-pixel counts: {row[1]}"
+            rows.append({
+                "build": row[0],
+                "lit": _int(lit_match.group(1)),
+                "lit_in_box": _int(lit_match.group(2)),
+                "blue_white": _int(row[2]),
+                "orange_red": _int(row[3]),
+                "nonblack": float(row[4]),
+                "max_luma": _int(row[5]),
+            })
+    return rows
+
+
+def _float_module_constant(source: str, name: str) -> float:
+    match = re.search(rf"^{name} = (-?[0-9.]+)$", source, re.MULTILINE)
+    assert match, f"{name} is not a numeric module constant in the source"
+    return float(match.group(1))
+
+
+def test_readme_names_the_time_source_rules_the_rom_implements(readme):
+    """The bead's first requirement, half one: the time-source rules README states are the
+    ones rom/main.c implements — the cartridge RTC when a hardware clock answers, the fixed
+    instant otherwise, ares always on the fixed path — with the fallback instant, the year
+    bound, the readout and the stage log line named, and the part-1 claim that the sky is
+    computed once at boot gone from the running section."""
+    running = _section(readme, RUNNING_SECTION)
+    behaviour = _anchored_subsection(readme, N64P7_SUBSECTION)
+    for phrase in ("rtc_init", "rtc_get_source", "RTC_SOURCE_NONE", "1900-2050",
+                   "2026-11-29T03:00:00Z", "sky_time_build", "stage: time source",
+                   "Clock not available", "joybus", "fixed", "readout"):
+        assert phrase in behaviour, f"the time-source subsection does not name {phrase!r}"
+    assert "ares emulates no hardware clock" in behaviour, (
+        "the subsection does not state that ares always takes the fixed path"
+    )
+    assert "computed once at boot by `sky_time_build`" not in running, (
+        "the running section still claims the sky is computed once at boot"
+    )
+    main_c = _source(ROM_MAIN_PATH)
+    assert "rtc_init()" in main_c, "rom/main.c never calls rtc_init()"
+    assert "sky_time_build(SKY_YEAR" in main_c, (
+        "rom/main.c has no fixed-source sky_time_build fallback call"
+    )
+
+
+def test_readme_names_the_utc_offset_knob_the_makefile_has(readme):
+    """The knob README documents in the Commands table and in the time-source subsection
+    is rom/Makefile's real one: the same default, the same CFLAGS define, the build command
+    the root Makefile hands down, and the gate the README points at existing."""
+    commands = _section(readme, "## Commands")
+    behaviour = _anchored_subsection(readme, N64P7_SUBSECTION)
+    makefile = _source(ROM_MAKEFILE_PATH)
+    assert "UTC_OFFSET ?= -5" in makefile, "rom/Makefile carries no -5 UTC_OFFSET default"
+    assert "-DSKY_UTC_OFFSET_DEFAULT=$(UTC_OFFSET)" in makefile, (
+        "rom/Makefile does not feed the knob into CFLAGS"
+    )
+    assert "make rom UTC_OFFSET=-8" in commands, (
+        "the Commands table names no UTC_OFFSET build command"
+    )
+    for phrase in ("UTC_OFFSET", "SKY_UTC_OFFSET_DEFAULT", "-DSKY_UTC_OFFSET_DEFAULT", "-8"):
+        assert phrase in commands, f"the Commands table states no {phrase!r} for the knob"
+    assert "UTC_OFFSET" in behaviour, "the time-source subsection names no offset knob"
+    assert "tests/test_utc_offset_knob.py" in commands, (
+        "the Commands table points at no knob gate"
+    )
+    assert (ROOT / "tests" / "test_utc_offset_knob.py").is_file()
+    assert "SKY_UTC_OFFSET_DEFAULT" in _source(ROM_MAIN_PATH), (
+        "rom/main.c does not read the knob's define"
+    )
+
+
+def test_readme_documents_the_start_z_a_controls(readme):
+    """The bead's first requirement, half two: the three new controls, each with what it
+    does, and the pressed-edge branches rom/main.c really has for them."""
+    behaviour = _anchored_subsection(readme, N64P7_SUBSECTION)
+    for phrase in ("**Start**", "**Z**", "**A**", "set-time screen", "tonight panel",
+                   "starfield_view_aim", "2000-2040", "10 degrees",
+                   "joypad_get_buttons_pressed"):
+        assert phrase in behaviour, f"the controls subsection does not name {phrase!r}"
+    main_c = _source(ROM_MAIN_PATH)
+    for button in ("pressed.start", "pressed.z", "pressed.a"):
+        assert button in main_c, f"rom/main.c has no {button} branch"
+
+
+def test_readme_records_the_smoke_shift_as_a_measured_decision(readme):
+    """The bead's second requirement: the N64P-7 smoke subsection carries the measured
+    picture numbers in the N64P-6 table shape, a Decision line naming the shift, its cause
+    and the unchanged gates, the delta arithmetic against the N64P-6 baseline row README
+    itself carries, and every number inside the checker thresholds read from the checker —
+    the record cannot drift from the gates it claims still pass."""
+    smoke = _anchored_subsection(readme, N64P7_SMOKE_SUBSECTION)
+    assert "Decision:" in smoke, "the smoke subsection records no Decision line"
+    assert "recalibrated" in smoke, "the Decision does not say no threshold was recalibrated"
+    rows = _picture_rows(smoke)
+    assert len(rows) == 2, f"the smoke subsection carries {len(rows)} picture rows, not two"
+    current = rows[-1]
+    baseline_rows = _picture_rows(_anchored_subsection(readme, N64P6_SMOKE_SUBSECTION))
+    baseline = next((row for row in baseline_rows if "52fcba1" in str(row["build"])), None)
+    assert baseline is not None, "the N64P-6 subsection carries no 52fcba1 baseline row"
+    assert current["lit"] - baseline["lit"] == 70, (
+        f"the recorded lit shift is not +70: {baseline['lit']} to {current['lit']}"
+    )
+    assert current["lit_in_box"] - baseline["lit_in_box"] == 369, (
+        f"the recorded inside-box shift is not +369: {baseline['lit_in_box']} to "
+        f"{current['lit_in_box']}"
+    )
+    assert round(current["nonblack"] - baseline["nonblack"], 4) == 0.0022, (
+        f"the recorded non-black shift is not +0.0022: {baseline['nonblack']} to "
+        f"{current['nonblack']}"
+    )
+    assert current["blue_white"] == baseline["blue_white"], (
+        "the blue-white count moved, so the neutral-colour claim is stale"
+    )
+    assert current["orange_red"] == baseline["orange_red"], (
+        "the orange-red count moved, so the neutral-colour claim is stale"
+    )
+    assert current["max_luma"] == baseline["max_luma"]
+    flat = smoke.replace(",", "")
+    for figure in ("2,818", "2,888", "0.0870", "0.0892", "+70", "+369", "+0.0022"):
+        assert figure.replace(",", "") in flat, (
+            f"the Decision never states the shift figure {figure!r}"
+        )
+    checker = _source(CHECKER_PATH)
+    assert current["lit"] > _module_constant(checker, "MIN_LIT_PIXELS"), (
+        "the recorded lit count does not clear the checker's minimum"
+    )
+    assert current["nonblack"] < _float_module_constant(checker, "MAX_NONBLACK_FRACTION"), (
+        "the recorded non-black fraction does not clear the checker's maximum"
+    )
+    assert current["blue_white"] > _module_constant(checker, "MIN_BLUEWHITE_PIXELS")
+    assert current["orange_red"] > _module_constant(checker, "MIN_ORANGERED_PIXELS")
+    assert "readout" in smoke.lower(), "the Decision names no cause for the shift"
+
+
+def test_readme_status_records_real_time_and_the_recompute_departure(readme):
+    """The status section says what the ROM now does — real time and the tonight list —
+    and carries the recompute departure as a Decision naming the tickets it departs from
+    (docs/specs/N64P-7-prd.yaml EPIC-4), because the sky is no longer computed once at
+    startup the way N64P-3 and N64P-6 fixed it."""
+    status = readme[: readme.index("## Quick start")]
+    assert "are the next build step" not in status, (
+        "the status section still calls real time and the tonight mode future work"
+    )
+    assert "cartridge RTC" in status, "the status section names no time source"
+    assert "what's up tonight" in status, "the status section names no tonight list"
+    assert "Decision:" in status, "the status section records no Decision"
+    assert "N64P-3" in status and "N64P-6" in status, (
+        "the departure Decision names no tickets it departs from"
+    )
+    assert "sky stamp" in status and "dirty flag" in status, (
+        "the departure Decision does not name the recompute gate"
+    )

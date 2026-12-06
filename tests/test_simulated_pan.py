@@ -288,14 +288,16 @@ def test_a_default_build_compiles_no_pan_code_at_all():
 
 
 def test_the_frame_loop_gains_a_pan_line_but_no_control_and_no_extra_line_per_frame():
-    """main() keeps the shape tests/test_rom_source.py pins -- six ``debugf`` calls,
-    the catalog, sky, bodies, label-anchor and first-frame startup lines plus the
-    rate-limited timing line, and the input calls it already had, plus the one C-down
-    read N64P-5 adds -- and reaches the pan line through one guarded call in the
-    measurement branch, so a simulated-pan ROM logs one line per measurement window
-    rather than paying for a line on every frame it measures."""
+    """main() keeps the shape tests/test_rom_source.py pins -- three ``debugf`` calls,
+    the catalog and first-frame startup lines plus the rate-limited timing line
+    (the sky, bodies and label-anchor lines ride on sky_recompute_chain with the
+    stages they report, and its recompute-count line with the chain), and the input
+    calls it already had, plus the one C-down read N64P-5 adds -- and reaches the
+    pan line through one guarded call in the measurement branch, so a simulated-pan
+    ROM logs one line per measurement window rather than paying for a line on every
+    frame it measures."""
     body = _main_body(_MAIN_C)
-    assert body.count("debugf(") == 6, "the pan line must not become a seventh debugf in main"
+    assert body.count("debugf(") == 3, "the pan line must not become an extra debugf in main"
     assert sorted(set(re.findall(r"\bjoypad_\w+(?=\()", body))) == [
         "joypad_get_buttons_pressed",
         "joypad_get_inputs",

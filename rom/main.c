@@ -1,19 +1,34 @@
 /* rom/main.c -- the console program of "Star Field" (docs/PLAN.md step 4).
  *
- * One fixed night, one pannable window onto it:
+ * One night -- the RTC's when a clock answers, the fixed instant otherwise --
+ * one pannable window onto it:
  *
  *   1. Load the packed catalog that tools/pack_catalog.py stages into the ROM's
  *      DragonFS image (rom/Makefile's N64_MKDFS_ROOT), validating its header
  *      before a single record is trusted, and the packed stick figures
  *      tools/pack_constellations.py stages into the same image the same way.
- *   2. Compute the sky once, at the instant docs/specs/N64P-3-prd.yaml fixes
- *      (2026-11-29T03:00:00Z) over SKY_OBSERVER_BEACON, and keep the stars above
- *      the horizon in a static table of alt/az places.  Nothing here calls
- *      sky_time_build again: the night never moves while you pan.
+ *   2. Resolve the time source once at boot (docs/specs/N64P-7-prd.yaml
+ *      EPIC-1): the cartridge RTC when rtc_init() finds a hardware source and
+ *      the clock reading is inside the library's calendar range, the fixed
+ *      instant docs/specs/N64P-3-prd.yaml fixes (2026-11-29T03:00:00Z)
+ *      otherwise -- and compute the sky at the resolved instant over
+ *      SKY_OBSERVER_BEACON, keeping the stars above the horizon in a static
+ *      table of alt/az places.  The night is rebuilt only when the applied
+ *      time changes -- the sky stamp, the dirty flag and the counter-gated
+ *      clock poll of docs/specs/N64P-7-prd.yaml EPIC-4 -- and nothing here
+ *      recomputes it while you pan: an idle frame reaches no sky_time_build
+ *      and no body entry point, and the table never moves under a stick.
  *   3. Show that table through the fixed 90 x 67.5 degree gnomonic view of
  *      src/render/starfield.h, panned by the port-1 analog stick, as fill-mode
  *      rectangles sized and brightened by visual magnitude, with the frame time
  *      in the top-left corner.
+ *   4. Answer the Z button with the "what's up tonight" panel of
+ *      docs/specs/N64P-7-prd.yaml EPIC-3: the Moon, the five committed planets
+ *      and the ten brightest stars above ten degrees, gathered by
+ *      starfield_tonight_build into the static list the panel draws -- once on
+ *      open and once per recompute while open, never per frame -- paged by the
+ *      D-pad and aimed at by A through starfield_view_aim, a view-only action
+ *      that recentres the field behind the panel without marking the sky dirty.
  *
  * Endianness, because it is the one thing here that is not obvious: stars.bin is
  * a little-endian file (tools/pack_catalog.py, and the format table in
@@ -24,12 +39,16 @@
  * casting a byte buffer onto a struct; the record layout of struct star_entry
  * is used for where the bytes land in memory, not for what they mean.
  *
- * All per-frame, per-star math is single precision (float).  double appears only
- * inside src/sky/time.c, reached once at startup through sky_time_build.
+ * All per-frame, per-star math is single precision (float).  double stays in
+ * the time layer -- src/sky/time.c and src/sky/localtime.c -- and in the JD
+ * locals of the boot time-source resolution and the once-per-60-frames clock
+ * poll below, none of it reached by an idle frame.
  */
 
 #include <libdragon.h>
+#include <rtc.h>
 #include <string.h>
+#include <time.h>
 
 #include "src/render/starfield.h"
 #include "src/sky/sky.h"
@@ -261,8 +280,227 @@ static int g_label_tier = LABEL_TIER_ALL;
 #define SKY_MINUTE 0
 #define SKY_SECOND 0
 
-/* The one instant, built once by sky_precompute and read by every star. */
+/* The default UTC offset of the session, in hours: the one place this file names a
+ * default offset, and the single default-offset source every later time step reads
+ * from.  The value is the build knob rom/Makefile names UTC_OFFSET (its own default
+ * -5, US Eastern standard time, the offset the Beacon site keeps with DST off), so
+ * `make rom UTC_OFFSET=-8` builds a ROM whose default session offset is -8, and the
+ * set-time screen overrides the session offset in RAM only, never this define
+ * (docs/specs/N64P-7-prd.yaml's Decision).  The #ifndef fallback is for a compile
+ * that never saw rom/Makefile, exactly like LINES_DEFAULT's above, so the default
+ * build carries -5 either way. */
+#ifndef SKY_UTC_OFFSET_DEFAULT
+#define SKY_UTC_OFFSET_DEFAULT (-5.0f)
+#endif
+
+/* The one instant, built at boot -- by time_source_boot from the RTC reading
+ * when a hardware clock answered, or by sky_precompute's fixed-source branch
+ * from the SKY_* defines above -- rebuilt only when the applied time changes
+ * (the sky stamp and dirty flag below), and read by every star. */
 static struct sky_time g_time;
+
+/* ---------------------------------------------------------------------------
+ * The time source: which clock the night was built from, resolved once at boot
+ * by time_source_boot below (docs/specs/N64P-7-prd.yaml EPIC-1 / US-1).
+ *
+ * The ROM boots from the cartridge RTC when rtc_init() returns true and the
+ * source it names is a hardware one (not RTC_SOURCE_NONE), and from the fixed
+ * instant otherwise -- and also otherwise when the reading the clock gives
+ * cannot be applied: a gmtime that hands back nothing, or a year outside the
+ * library calendar's 1900-2050 range (src/sky/sky.h's RANGE calendar: the
+ * window the committed element table was fitted to).  Bad clock data never
+ * halts the ROM (the PRD's error_handling_rules): it selects the fixed
+ * fallback, and the screen and the stage log say which source was applied.
+ * ------------------------------------------------------------------------- */
+
+/* The fixed-source flag: 1 while the applied instant is the fixed fallback --
+ * the SKY_* defines above, built by sky_precompute's one sky_time_build call --
+ * and 0 once time_source_boot has applied an RTC reading and built g_time from
+ * it through the library's JD entry points.  It opens at 1, the safe default:
+ * the night is the fixed one until a clock proves otherwise. */
+static int g_fixed_source = 1;
+
+/* The name the on-screen readout and the stage log carry for the source in
+ * use: "joybus", "dd" or "bb" -- the three hardware sources /opt/libdragon-src/
+ * include/rtc.h names -- or "fixed" for the fallback. */
+static const char *g_time_source_name = "fixed";
+
+/* The RTC error the stage log reports through rtc_error_str: RTC_ESUCCESS when
+ * the reading was applied, RTC_ENOCLOCK when no hardware source answered
+ * rtc_init or rtc_get_source, RTC_EBADTIME when a reading arrived that the
+ * library calendar cannot hold (an unrepresentable time or an out-of-range
+ * year).  rtc.h's third error, RTC_EBADCLOCK -- "clock not operational" -- is
+ * a hardware state the public API never hands out, so it is a code this ROM
+ * can only name, never report. */
+static int g_time_source_error = RTC_ESUCCESS;
+
+/* The session UTC offset in hours the boot resolution starts from: the build
+ * knob's value, carried by the one default-offset source above.  The set-time
+ * screen (a later step of this ticket) overrides the session offset in RAM
+ * only, never the define. */
+static float g_session_offset_hours = SKY_UTC_OFFSET_DEFAULT;
+
+/* The applied instant's own fields, what the readout line and the stage log
+ * name beside the source: the wall-calendar fields the night was built from --
+ * the RTC reading's local fields on the hardware path, the SKY_* defines on
+ * the fixed one -- plus the offset in hours actually applied to build it (the
+ * library's -4 inside the DST window, the session offset on the RTC path
+ * everywhere else, and zero on the fixed one, which sky_time_build builds from
+ * the SKY_* fields with skytime_jd_from_utc and no offset at all) and the DST
+ * state that offset comes from. */
+static struct sky_local_time g_applied_local;
+static float g_applied_offset_hours;
+static int g_applied_dst;
+
+/* ---------------------------------------------------------------------------
+ * The recompute state docs/specs/N64P-7-prd.yaml EPIC-4 names: the sky stamp,
+ * the dirty flag, the recompute counter and the clock-poll counter.
+ *
+ * The stamp is the minute-resolution key of the applied UTC instant -- the
+ * whole minutes of its JD, sky_jd_minute_key below -- and it is what the clock
+ * poll compares a reading against: the flag goes dirty only when a reading's
+ * whole minute differs from the instant the night was built at, so a recompute
+ * happens at most once a minute plus once per user edit, never per frame (the
+ * PRD's Decision).  time_source_boot pins the stamp to the reading it applies;
+ * the fixed fallback leaves the stamp at its zero initialiser, because the
+ * poll is guarded by g_fixed_source and a run on the fixed night never goes
+ * dirty.
+ *
+ * The flag and the two counters are frame-to-frame state like the toggles
+ * above, so file-scope statics: the flag is set by the poll -- and, when the
+ * set-time screen and the offset edit land with EPIC-2, by those edits too --
+ * cleared by the frame loop's recompute gate after it has run the chain once,
+ * and the recompute counter counts the chain's runs for the stage log's
+ * recompute line.  View-only actions (the stick pan, the button toggles)
+ * refresh the view cache and never write this flag.
+ * ------------------------------------------------------------------------- */
+
+/* How many frames pass between two clock polls: the poll reads the clock at
+ * most once per this many frames and never every frame, so no rtc-reading or
+ * conversion call runs per frame however often the loop turns. */
+#define SKY_CLOCK_POLL_FRAMES 60
+
+static int64_t g_sky_stamp;
+static int g_sky_dirty;
+static int g_sky_recompute_count;
+static uint32_t g_sky_poll_frames;
+
+/* The tonight panel's open state and the list the panel draws: EPIC-3's
+ * gathering, built once by tonight_open when the Z branch opens the panel and
+ * rebuilt by the recompute gate only while the panel is open, so the list
+ * reflects the newest applied instant (US-6) and never feeds or modifies any
+ * precompute table.  The panel starts closed -- the flag opens at 0 and the
+ * mode at UI_MODE_SKY below -- and the list at the empty build the static's
+ * zero initialiser gives it, which nothing draws until the first open or
+ * recompute fills it. */
+static int g_tonight_panel_open;
+static struct star_tonight_list g_tonight_list;
+
+/* The panel's cursor and the list row its first visible row shows.  The
+ * cursor is the entry A aims at and the D-pad moves one row per press; the
+ * page is what the panel draws from when the list runs longer than the rows
+ * the reserved rectangle shows -- the list holds up to
+ * STARFIELD_TONIGHT_CAPACITY entries, the rectangle TONIGHT_PANEL_VISIBLE_ROWS
+ * -- so a list past the page's end pages under the cursor instead of walking
+ * off the panel.  tonight_fit_cursor keeps both inside the list, because a
+ * recompute can shrink the count under a cursor that stood near its end, and
+ * it runs after every D-pad move and after every rebuild, the only two ways
+ * either number's list can change under it.  File-scope statics like the mode
+ * and the toggles above: the frame loop allocates nothing, and a local of the
+ * frame loop would be back to its initialiser every frame. */
+static int g_tonight_cursor;
+static int g_tonight_page;
+
+/* The tonight panel's reserved rectangle and its text layout, named the way
+ * the disc table's constants are so the draw stage and a gate read one set of
+ * numbers.  The rectangle sits wholly below the reserved readout rectangle
+ * (STARFIELD_LABEL_RESERVED_MAX_Y in src/render/starfield.h, the band the
+ * frame-time and time-source readouts own), so the panel and the readouts
+ * never share a pixel; its width clears the widest row the format prints --
+ * the two-column cursor marker, a name padded to fifteen columns, the compass
+ * point, the integer altitude and the "deg" label, at STARFIELD_GLYPH_ADVANCE_PX
+ * per character -- and its height clears the last visible row's baseline plus
+ * the margin below it.  The rows run from the header's baseline down at a
+ * fixed pitch in the same text stage the set-time screen prints in. */
+#define TONIGHT_PANEL_X0 4.0f
+#define TONIGHT_PANEL_Y0 46.0f
+#define TONIGHT_PANEL_X1 184.0f
+#define TONIGHT_PANEL_Y1 160.0f
+#define TONIGHT_PANEL_HEADER_Y 56.0f
+#define TONIGHT_PANEL_ROW_Y0 68.0f
+#define TONIGHT_PANEL_ROW_PITCH 12.0f
+#define TONIGHT_PANEL_VISIBLE_ROWS 8
+
+/* The UI mode docs/specs/N64P-7-prd.yaml EPIC-2 names: the one state the
+ * frame loop's button branches drive.  UI_MODE_SKY is the pannable night --
+ * the mode the ROM boots in, and the mode every view-only action belongs to;
+ * UI_MODE_SET_TIME is the Start-opened edit screen, in which the clock poll is
+ * paused, the stick pan is frozen and the edited reading is shown until Start
+ * applies it; UI_MODE_TONIGHT is the Z-opened tonight panel, which the Z
+ * branch opens with tonight_open and closes with tonight_close (EPIC-3 /
+ * US-5): while it is open the D-pad moves the list's cursor instead of
+ * editing anything, A aims the view at the selection, and the clock poll
+ * keeps running so a recompute rebuilds the list behind the panel.  The two
+ * screens are exclusive -- Start does nothing in the tonight mode and Z does
+ * nothing in the set-time mode.  Frame-to-frame state like the toggles above,
+ * so a file-scope static rather than a local of the frame loop, which would
+ * be back to its initialiser every frame. */
+#define UI_MODE_SKY 0
+#define UI_MODE_SET_TIME 1
+#define UI_MODE_TONIGHT 2
+
+static int g_ui_mode = UI_MODE_SKY;
+
+/* The set-time editor's state, the fields the D-pad edits while the screen is
+ * open (docs/specs/N64P-7-prd.yaml EPIC-2 / US-3): the edited local reading,
+ * the edited session UTC offset in whole hours, and the cursor -- the field
+ * the next D-pad up/down press moves.  Start opens the screen by seeding the
+ * two edit values from the applied reading and the session offset, and closes
+ * it by applying them back to those same statics and marking the sky dirty;
+ * nothing on either path is passed to settimeofday, rtc_set_source or any RTC
+ * write, so the edited instant lives in RAM only and is lost on reset (the
+ * PRD's US-3).  File-scope statics like the mode above: no dynamic allocation
+ * for the field cursor or labels, and the frame loop's button branches read
+ * them without resetting them every frame. */
+#define SET_TIME_FIELD_YEAR 0
+#define SET_TIME_FIELD_MONTH 1
+#define SET_TIME_FIELD_DAY 2
+#define SET_TIME_FIELD_HOUR 3
+#define SET_TIME_FIELD_MINUTE 4
+#define SET_TIME_FIELD_OFFSET 5
+#define SET_TIME_FIELD_COUNT 6
+
+static struct sky_local_time g_set_time_local;
+static float g_set_time_offset_hours;
+static int g_set_time_cursor;
+
+/* The year range an accepted RTC reading must fall inside: the library
+ * calendar's bounds (src/sky/sky.h: 1900-01-01 through 2050-01-01, and its
+ * RANGE local time names 1900-2050 for accepted RTC readings).  A Joybus or
+ * 64DD clock left at an arbitrary epoch reports years well outside it (rtc.h:
+ * the sources span 1900 through 2099), and such a reading is refused for the
+ * fixed fallback rather than fed to skytime_jd_from_local.  The year is the
+ * only field this bound has to police: gmtime hands back NULL when it cannot
+ * break a time down at all -- which the caller refuses as RTC_EBADTIME -- and
+ * otherwise returns month, day, hour, minute and second already inside
+ * struct sky_local_time's RANGE (src/sky/sky.h: month 1-12, day a real day of
+ * that month, hour 0-23, minute and second 0-59). */
+#define SKY_RTC_YEAR_MIN 1900
+#define SKY_RTC_YEAR_MAX 2050
+
+/* The J2000 epoch skytime_julian_centuries is documented to be called with
+ * (src/sky/sky.h: "Pass skytime_julian_centuries(jd, 2451545.0) for centuries
+ * of J2000"), the same epoch src/sky/time.c builds t_centuries on: the boot
+ * resolution fills g_time through those entry points directly, because it
+ * arrives with a JD rather than the calendar parts sky_time_build takes. */
+#define SKYTIME_J2000_EPOCH_JD 2451545.0
+
+/* The offset the library applies inside the 2026-2030 DST window whatever the
+ * base offset says (src/sky/sky.h's skytime_jd_from_local contract), and the
+ * value sky_us_eastern_offset_hours returns exactly when the window is in
+ * effect: the readout's DST state and applied offset are read from that
+ * function's answer, never restated as a second rule. */
+#define SKY_DST_OFFSET_HOURS (-4.0f)
 
 /* A catalog record with its horizon place at the fixed instant: what the frame
  * loop projects.  vmag travels with it because the drawn point's size and grey
@@ -411,13 +649,32 @@ static int g_view_cache_valid;
  * i.e. how many stars of the night are discs at all and whether the strip table the
  * discs are stacked from is one the RDP cannot drop a row of.  The label line is the
  * sixth: it reports the three startup anchor tables label_precompute filled -- the
- * 25 name-table stars, the committed constellation rows and the seven bodies. */
+ * 25 name-table stars, the committed constellation rows and the seven bodies.  The
+ * time line is the seventh: time_source_boot logs it from inside the boot
+ * resolution itself, reporting the source the resolution chose, the rtc_error_str
+ * of its outcome and the fields of the instant it applied.  The recompute line
+ * is the eighth: sky_recompute_chain logs it every time the chain runs -- once
+ * at startup and once per applied time change -- reporting the recompute count
+ * and the applied instant, so a run can confirm the chain ran at most once a
+ * minute (docs/specs/N64P-7-prd.yaml US-6).  The set-time line is the ninth:
+ * set_time_open and set_time_close log it on the two ends of the edit screen,
+ * reporting the instant the screen opened on and the instant it applied, so a
+ * run can confirm the screen recomputed the sky exactly once per edit
+ * (docs/specs/N64P-7-prd.yaml EPIC-2).  The tonight line is the tenth:
+ * tonight_open and tonight_close log it on the two ends of the Z panel,
+ * reporting the count the gathered list holds, so a run can confirm the
+ * gathering ran once per open and once per recompute while the panel was open
+ * (docs/specs/N64P-7-prd.yaml EPIC-3). */
 #define STAGE_LOG_CATALOG "stage: catalog loaded"
 #define STAGE_LOG_SKY "stage: sky precomputed"
 #define STAGE_LOG_BODIES "stage: bodies placed"
 #define STAGE_LOG_TINT "stage: draw table tinted"
 #define STAGE_LOG_DISC "stage: disc geometry"
 #define STAGE_LOG_LABELS "stage: labels anchored"
+#define STAGE_LOG_TIME "stage: time source"
+#define STAGE_LOG_RECOMPUTE "stage: sky recomputed"
+#define STAGE_LOG_SET_TIME "stage: set time"
+#define STAGE_LOG_TONIGHT "stage: tonight"
 #define STAGE_LOG_FIRST_FRAME "stage: first frame presented"
 
 /* ---------------------------------------------------------------------------
@@ -825,17 +1082,175 @@ static void constellation_load(void)
 }
 
 /* ---------------------------------------------------------------------------
- * The night, computed once.
+ * The time source, resolved once at boot.
  * ------------------------------------------------------------------------- */
 
-/* The one call to sky_time_build in this program, then one precession and one
- * horizon conversion per packed record.  Only stars above the geometric horizon
- * (altitude > 0) are kept: a star below the horizon is never drawable through a
- * look direction that starfield_apply_view clamps to altitude [0, 90]. */
+/* The name the readout and the stage log carry for one rtc.h source: the three
+ * hardware names docs/specs/N64P-7-prd.yaml US-1 lists -- joybus, dd or bb --
+ * or "fixed" for anything else.  RTC_SOURCE_NONE is the software source the
+ * subsystem falls back to, so it never earns a hardware name: it is the
+ * fallback's, and the fallback is named "fixed". */
+static const char *time_source_name(rtc_source_t source)
+{
+    switch (source) {
+    case RTC_SOURCE_JOYBUS:
+        return "joybus";
+    case RTC_SOURCE_DD:
+        return "dd";
+    case RTC_SOURCE_BB:
+        return "bb";
+    default:
+        return "fixed";
+    }
+}
+
+/* The minute-resolution key of a UTC instant: the whole minutes since the JD
+ * epoch, the truncated jd * 1440.  double carries it exactly -- the product
+ * sits near 3.6e9, far inside the 2^53 its mantissa holds exactly -- and two
+ * instants inside the same whole minute share the key, which is what makes the
+ * sky stamp comparison "the whole minute changed" and nothing finer. */
+static int64_t sky_jd_minute_key(double jd)
+{
+    return (int64_t)(jd * 1440.0);
+}
+
+/* The boot resolution docs/specs/N64P-7-prd.yaml EPIC-1 / US-1 names, run once
+ * from main() before the night is computed: rtc_init() is called here and only
+ * here, its bool kept beside rtc_get_source(), and the clock is read as
+ * wall-calendar fields -- time(NULL) plus gmtime, the newlib hooks rtc_init
+ * installs -- into a struct sky_local_time, per the ticket's "treat the RTC as
+ * local time" rule (the PRD's risk note records that rtc.h documents the
+ * hardware clocks as UTC-based time_t; both readings are kept as written).
+ *
+ * The reading is applied only when it can be: a hardware source answered,
+ * gmtime handed back a broken-down time, and the year inside the library
+ * calendar's 1900-2050.  Then skytime_jd_from_local converts the wall reading
+ * to the UTC JD with the session offset -- the DST window overriding it with
+ * the library's -4, the contract of src/sky/localtime.c -- and g_time is
+ * populated from that JD through the same downstream path sky_time_build runs:
+ * the Julian centuries against the J2000 epoch sky.h documents, the GMST and
+ * the site's LST, each downcast to float exactly where sky_time_build
+ * downcasts it.  sky_time_build itself takes calendar parts and is not called
+ * here: the one call it gets is the fixed-source branch of sky_precompute
+ * below, which this resolution leaves for the fallback.
+ *
+ * Every failure -- rtc_init() false, RTC_SOURCE_NONE, a gmtime that hands back
+ * nothing, an out-of-range year -- leaves g_fixed_source at 1 and the SKY_*
+ * defines as the applied instant, exactly as N64P-3 recorded them: a bad clock
+ * never halts the ROM, it labels the source and keeps the fixed night.  The
+ * readout the frame loop prints and the stage line below carry whatever this
+ * resolution landed on, the RTC error named through rtc_error_str. */
+static void time_source_boot(void)
+{
+    bool hardware = rtc_init();
+    rtc_source_t source = rtc_get_source();
+    int error = RTC_ENOCLOCK;
+
+    /* The readout opens on the fixed fallback: the SKY_* fields, the zero
+     * offset that instant is built with -- sky_time_build converts them with
+     * skytime_jd_from_utc, so no session offset ever touches the fixed night
+     * and naming one there would claim an offset the build never applied --
+     * and the DST state of that date as the library's own rule answers it:
+     * 2026-11-29 sits after the first Sunday of November, so the state reads
+     * STD.  The RTC path below overwrites all of it when a reading is
+     * applied. */
+    g_fixed_source = 1;
+    g_time_source_name = "fixed";
+    g_applied_local.year = SKY_YEAR;
+    g_applied_local.month = SKY_MONTH;
+    g_applied_local.day = SKY_DAY;
+    g_applied_local.hour = SKY_HOUR;
+    g_applied_local.minute = SKY_MINUTE;
+    g_applied_local.second = SKY_SECOND;
+    g_applied_dst = (sky_us_eastern_offset_hours(&g_applied_local) == SKY_DST_OFFSET_HOURS);
+    g_applied_offset_hours = 0.0f;
+
+    if (hardware && source != RTC_SOURCE_NONE) {
+        time_t now = time(NULL);
+        const struct tm *reading = gmtime(&now);
+
+        if (reading == NULL) {
+            /* The clock answered with a source but no representable time:
+             * rtc.h's RTC_EBADTIME, "clock time is not representable". */
+            error = RTC_EBADTIME;
+        } else {
+            struct sky_local_time local;
+
+            local.year = reading->tm_year + 1900;
+            local.month = reading->tm_mon + 1;
+            local.day = reading->tm_mday;
+            local.hour = reading->tm_hour;
+            local.minute = reading->tm_min;
+            local.second = reading->tm_sec;
+
+            if (local.year >= SKY_RTC_YEAR_MIN && local.year <= SKY_RTC_YEAR_MAX) {
+                float rule_offset = sky_us_eastern_offset_hours(&local);
+                double jd = skytime_jd_from_local(&local, g_session_offset_hours); /* double: JD spacing at 2.4e6 */
+                double gmst = skytime_gmst_hours(jd); /* double: wrap before the GMST/LST downcast */
+
+                /* The builder contract of sky_time_build, run on the JD this
+                 * resolution holds: the four fields of struct sky_time, the
+                 * centuries against the J2000 epoch sky.h documents, and the
+                 * two sidereal angles downcast to float where the per-body
+                 * layers read them. */
+                g_time.jd = jd;
+                g_time.t_centuries = skytime_julian_centuries(jd, SKYTIME_J2000_EPOCH_JD);
+                g_time.gmst_hours = (float)gmst;
+                g_time.lst_hours = (float)skytime_lst_hours(gmst,
+                                  SKY_OBSERVER_BEACON.longitude_degrees);
+
+                g_fixed_source = 0;
+                g_time_source_name = time_source_name(source);
+                g_applied_local = local;
+                g_applied_dst = (rule_offset == SKY_DST_OFFSET_HOURS);
+                g_applied_offset_hours = g_applied_dst ? SKY_DST_OFFSET_HOURS
+                                                       : g_session_offset_hours;
+
+                /* The stamp opens on the applied reading's own minute, so the
+                 * first poll compares against the instant the night is built
+                 * at and a run whose clock never crosses a whole minute never
+                 * goes dirty. */
+                g_sky_stamp = sky_jd_minute_key(jd);
+
+                error = RTC_ESUCCESS;
+            } else {
+                /* A year the library calendar cannot hold -- a cart clock left
+                 * at its default epoch reports years past 2050 (rtc.h) -- is
+                 * not clamped or wrapped: it is the fixed fallback, and
+                 * RTC_EBADTIME says the clock time was not representable here. */
+                error = RTC_EBADTIME;
+            }
+        }
+    }
+
+    g_time_source_error = error;
+    debugf("%s: source=%s error=%s applied=%04d-%02d-%02d %02d:%02d:%02d "
+           "offset=%+.1fh dst=%d\n",
+           STAGE_LOG_TIME, g_time_source_name, rtc_error_str(g_time_source_error),
+           g_applied_local.year, g_applied_local.month, g_applied_local.day,
+           g_applied_local.hour, g_applied_local.minute, g_applied_local.second,
+           g_applied_offset_hours, g_applied_dst);
+}
+
+/* ---------------------------------------------------------------------------
+ * The night, computed at the applied instant.
+ * ------------------------------------------------------------------------- */
+
+/* The fixed-source branch of the boot resolution: the one call to
+ * sky_time_build in this program -- the instant docs/specs/N64P-3-prd.yaml
+ * fixes, over Beacon, exactly as N64P-3 recorded it -- and then one precession
+ * and one horizon conversion per packed record.  When time_source_boot applied
+ * an RTC reading, g_time already holds that reading's instant and this build
+ * is skipped; the night is computed from one instant or the other, never from
+ * both.  Only stars above the geometric horizon (altitude > 0) are kept: a star
+ * below the horizon is never drawable through a look direction that
+ * starfield_apply_view clamps to altitude [0, 90]. */
 static void sky_precompute(void)
 {
-    sky_time_build(SKY_YEAR, SKY_MONTH, SKY_DAY, SKY_HOUR, SKY_MINUTE,
-                   SKY_SECOND, &SKY_OBSERVER_BEACON, &g_time);
+    if (g_fixed_source) {
+        sky_time_build(SKY_YEAR, SKY_MONTH, SKY_DAY, SKY_HOUR, SKY_MINUTE,
+                       SKY_SECOND, &SKY_OBSERVER_BEACON, &g_time);
+    }
 
     for (int i = 0; i < g_star_count; i++) {
         struct sky_radec of_date;
@@ -1541,6 +1956,464 @@ static void draw_precompute(void)
            disc_stars, disc_diameters, disc_violations);
 }
 
+/* ---------------------------------------------------------------------------
+ * The recompute chain and the clock poll docs/specs/N64P-7-prd.yaml EPIC-4
+ * names: the five precompute stages behind one function, run once at startup
+ * and once per applied time change, and the counter-gated poll that decides
+ * when.
+ * ------------------------------------------------------------------------- */
+
+/* The whole night, recomputed: the five precompute stages in their startup
+ * order -- the stars at the applied instant, the stick-figure endpoints, the
+ * seven bodies, the label anchors and the draw table -- each stage's log line
+ * riding on the stage it reports, so a run says every time the chain runs
+ * which night it now holds.
+ *
+ * The chain runs more than once -- once at startup and once per dirty flag --
+ * and the two tables the stages fill by appending or counting are reset here,
+ * at the one place that knows the chain reruns: g_sky_star_count before
+ * sky_precompute, which keeps stars by appending to it, and the body counts
+ * bodies_precompute, which adds to them as it places.  The other three stages
+ * write their tables by index and rerun as they stand.  The recompute counter
+ * rides at the end because the stage log's line for it reports the count and
+ * the applied instant: at most one run a minute plus one per user edit is
+ * what US-6 asks a run to be able to confirm. */
+static void sky_recompute_chain(void)
+{
+    g_sky_star_count = 0;
+
+    sky_precompute();
+    debugf("%s: above_horizon=%d of %d\n", STAGE_LOG_SKY, g_sky_star_count,
+           g_star_count);
+
+    constellation_precompute();
+
+    g_body_placed = 0;
+    g_body_above_horizon = 0;
+
+    bodies_precompute();
+    debugf("%s: placed=%d above_horizon=%d\n", STAGE_LOG_BODIES,
+           g_body_placed, g_body_above_horizon);
+
+    label_precompute();
+    debugf("%s: stars=%d constellations=%d bodies=%d\n", STAGE_LOG_LABELS,
+           STARFIELD_STAR_NAME_COUNT, STARFIELD_CONSTELLATION_NAME_COUNT,
+           BODY_COUNT);
+
+    draw_precompute();
+
+    g_sky_recompute_count++;
+    debugf("%s: recompute=%d applied=%04d-%02d-%02d %02d:%02d:%02d\n",
+           STAGE_LOG_RECOMPUTE, g_sky_recompute_count,
+           g_applied_local.year, g_applied_local.month, g_applied_local.day,
+           g_applied_local.hour, g_applied_local.minute,
+           g_applied_local.second);
+}
+
+/* The clock poll, run from the top of the frame loop every frame and gated
+ * here to read the clock at most once per SKY_CLOCK_POLL_FRAMES frames: the
+ * counter test is the first thing the function does, so an idle frame reaches
+ * no rtc reading, no gmtime and no conversion at all (the PRD's Decision: the
+ * poll runs once per second of the frame counter, never per frame).
+ *
+ * A poll applies its reading only when it is a new whole minute -- the stamp
+ * comparison below -- and only when it is a reading this ROM may hold at all:
+ * the same gmtime-NULL and 1900-2050 bounds time_source_boot applies, because
+ * bad clock data never halts the ROM and never replaces an applied instant
+ * (the PRD's error_handling_rules).  A run that booted on the fixed fallback
+ * has no hardware clock to poll and returns before any read, so the fixed
+ * night stays fixed for the whole run.  The reading is applied through the
+ * same downstream path the boot resolution runs -- skytime_jd_from_local under
+ * the session offset, the centuries against the J2000 epoch, the GMST and the
+ * site's LST downcast to float where the per-body layers read them -- and the
+ * applied-state fields the readout prints move with it, so the screen and the
+ * stage log name the instant the recomputed tables were built at.  Setting
+ * g_sky_dirty is the flag's only write outside the frame loop's clear: the
+ * set-time screen and the offset edit set the same flag when they apply an
+ * edited instant (EPIC-2), and no view-only action ever does. */
+static void sky_clock_poll(void)
+{
+    g_sky_poll_frames++;
+    if (g_sky_poll_frames < SKY_CLOCK_POLL_FRAMES) {
+        return;
+    }
+    g_sky_poll_frames = 0;
+
+    if (g_fixed_source) {
+        return;
+    }
+
+    time_t now = time(NULL);
+    const struct tm *reading = gmtime(&now);
+    if (reading == NULL) {
+        return;
+    }
+
+    struct sky_local_time local;
+    local.year = reading->tm_year + 1900;
+    local.month = reading->tm_mon + 1;
+    local.day = reading->tm_mday;
+    local.hour = reading->tm_hour;
+    local.minute = reading->tm_min;
+    local.second = reading->tm_sec;
+
+    if (local.year < SKY_RTC_YEAR_MIN || local.year > SKY_RTC_YEAR_MAX) {
+        return;
+    }
+
+    float rule_offset = sky_us_eastern_offset_hours(&local);
+    double jd = skytime_jd_from_local(&local, g_session_offset_hours); /* double: JD spacing at 2.4e6 */
+    int64_t minute = sky_jd_minute_key(jd);
+
+    if (minute == g_sky_stamp) {
+        return;
+    }
+
+    double gmst = skytime_gmst_hours(jd); /* double: wrap before the GMST/LST downcast */
+    g_time.jd = jd;
+    g_time.t_centuries = skytime_julian_centuries(jd, SKYTIME_J2000_EPOCH_JD);
+    g_time.gmst_hours = (float)gmst;
+    g_time.lst_hours = (float)skytime_lst_hours(gmst,
+                                          SKY_OBSERVER_BEACON.longitude_degrees);
+
+    g_applied_local = local;
+    g_applied_dst = (rule_offset == SKY_DST_OFFSET_HOURS);
+    g_applied_offset_hours = g_applied_dst ? SKY_DST_OFFSET_HOURS
+                                           : g_session_offset_hours;
+    g_sky_stamp = minute;
+    g_sky_dirty = 1;
+}
+
+/* ---------------------------------------------------------------------------
+ * The set-time screen (docs/specs/N64P-7-prd.yaml EPIC-2 / US-3): Start opens
+ * it, the D-pad edits the applied reading and the session offset in it, and
+ * Start closes it by applying the edit.  The calendar arithmetic of the edit
+ * lives in src/sky/localtime.c -- the sky_local_step_* family the host harness
+ * proves, not the emulator -- so what is here is only the wiring: the state
+ * the D-pad moves, the apply that marks the sky dirty, and the text the
+ * screen shows.  No RTC write API is reached on any of these paths: the
+ * edited instant lives in RAM only and is lost on reset.
+ * ------------------------------------------------------------------------- */
+
+/* One D-pad up/down press: the field under the cursor moves by one whole
+ * step, through the library's wrap helpers, which carry the minute into the
+ * hour, the hour into the day, the day into the month and the month into the
+ * year, wrap the year inside the 2000-2040 edit range and clamp the offset to
+ * the civil offset range.  The cursor names the field; the direction is the
+ * press's. */
+static void set_time_step_field(int direction)
+{
+    switch (g_set_time_cursor) {
+    case SET_TIME_FIELD_YEAR:
+        sky_local_step_year(&g_set_time_local, direction);
+        break;
+    case SET_TIME_FIELD_MONTH:
+        sky_local_step_month(&g_set_time_local, direction);
+        break;
+    case SET_TIME_FIELD_DAY:
+        sky_local_step_day(&g_set_time_local, direction);
+        break;
+    case SET_TIME_FIELD_HOUR:
+        sky_local_step_hour(&g_set_time_local, direction);
+        break;
+    case SET_TIME_FIELD_MINUTE:
+        sky_local_step_minute(&g_set_time_local, direction);
+        break;
+    case SET_TIME_FIELD_OFFSET:
+        g_set_time_offset_hours =
+            sky_local_step_offset_hours(g_set_time_offset_hours, direction);
+        break;
+    default:
+        break;
+    }
+}
+
+/* Start opens the screen: the editor is seeded from the applied reading and
+ * the session offset -- the edit starts from what is applied, not from a
+ * reset default -- the cursor opens on the year, the field the readout leads
+ * with, and the mode moves to UI_MODE_SET_TIME, which pauses the clock poll
+ * and freezes the stick pan so the drawn sky is unchanged while the screen is
+ * open (the PRD's US-3).  Nothing is applied here: opening the screen does
+ * not touch the sky stamp or the dirty flag, so no recompute runs while it
+ * is open. */
+static void set_time_open(void)
+{
+    g_set_time_local = g_applied_local;
+    g_set_time_offset_hours = g_session_offset_hours;
+    g_set_time_cursor = SET_TIME_FIELD_YEAR;
+    g_ui_mode = UI_MODE_SET_TIME;
+
+    debugf("%s: open applied=%04d-%02d-%02d %02d:%02d offset=%+.0fh\n",
+           STAGE_LOG_SET_TIME, g_applied_local.year, g_applied_local.month,
+           g_applied_local.day, g_applied_local.hour, g_applied_local.minute,
+           g_set_time_offset_hours);
+}
+
+/* Start closes the screen and applies the edit (the PRD's EPIC-2): the edited
+ * reading and offset move to the applied statics, the instant is built
+ * through the library's JD entry points exactly as the boot resolution and
+ * the clock poll build theirs -- the rule's -4 inside the DST window, the
+ * session offset everywhere else -- the applied-state fields the readout
+ * prints move with it, the sky stamp moves to the edited instant's minute so
+ * the poll compares against what was applied, and the dirty flag asks the
+ * frame loop's recompute gate to run the chain exactly once, in this same
+ * frame.  The screen never writes the clock: the edited instant is lost on
+ * reset (the PRD's US-3). */
+static void set_time_close(void)
+{
+    g_applied_local = g_set_time_local;
+    g_session_offset_hours = g_set_time_offset_hours;
+
+    float rule_offset = sky_us_eastern_offset_hours(&g_applied_local);
+    double jd = skytime_jd_from_local(&g_applied_local, /* double: JD spacing at 2.4e6 */
+                                      g_session_offset_hours);
+    double gmst = skytime_gmst_hours(jd); /* double: wrap before the GMST/LST downcast */
+
+    g_time.jd = jd;
+    g_time.t_centuries = skytime_julian_centuries(jd, SKYTIME_J2000_EPOCH_JD);
+    g_time.gmst_hours = (float)gmst;
+    g_time.lst_hours = (float)skytime_lst_hours(gmst,
+                                          SKY_OBSERVER_BEACON.longitude_degrees);
+
+    g_applied_dst = (rule_offset == SKY_DST_OFFSET_HOURS);
+    g_applied_offset_hours = g_applied_dst ? SKY_DST_OFFSET_HOURS
+                                           : g_session_offset_hours;
+    g_sky_stamp = sky_jd_minute_key(jd);
+    g_sky_dirty = 1;
+    g_ui_mode = UI_MODE_SKY;
+
+    debugf("%s: applied=%04d-%02d-%02d %02d:%02d offset=%+.0fh dst=%d\n",
+           STAGE_LOG_SET_TIME, g_applied_local.year, g_applied_local.month,
+           g_applied_local.day, g_applied_local.hour, g_applied_local.minute,
+           g_applied_offset_hours, g_applied_dst);
+}
+
+/* The set-time screen's text (docs/specs/N64P-7-prd.yaml EPIC-2 / US-3): the
+ * edited local fields, the field under the cursor by name and value, the
+ * session offset with its provenance -- build default or session override --
+ * and the DST state and applied offset the edited reading will get, over one
+ * opaque black panel so the stars behind it do not bleed through the digits.
+ * The screen prints in the text stage, after the labels and before the
+ * readouts, so the readouts stay the last text written and the applied
+ * instant stays readable beside the edit; every line starts below the
+ * reserved readout rectangle's bottom bound (STARFIELD_LABEL_RESERVED_MAX_Y
+ * in src/render/starfield.h), so the screen and the two readouts never share
+ * a pixel.  No allocation: the panel is one filled rectangle and every line
+ * is a literal format at a fixed position, the field names printed as literals
+ * the cursor selects between. */
+static void draw_set_time_screen(void)
+{
+    rdpq_set_fill_color(RGBA32(0, 0, 0, 255));
+    rdpq_fill_rectangle(4.0f, 46.0f, 224.0f, 110.0f);
+
+    rdpq_text_printf(NULL, STARS_FONT_ID, 8, 56, "SET TIME - D-PAD EDIT, START APPLY");
+    rdpq_text_printf(NULL, STARS_FONT_ID, 8, 68, "%04d-%02d-%02d %02d:%02d",
+                     g_set_time_local.year, g_set_time_local.month,
+                     g_set_time_local.day, g_set_time_local.hour,
+                     g_set_time_local.minute);
+
+    /* The field under the cursor, by name and value: one literal line per
+     * field, selected by the cursor, so no label is built or allocated. */
+    switch (g_set_time_cursor) {
+    case SET_TIME_FIELD_YEAR:
+        rdpq_text_printf(NULL, STARS_FONT_ID, 8, 80, "> YEAR %04d",
+                         g_set_time_local.year);
+        break;
+    case SET_TIME_FIELD_MONTH:
+        rdpq_text_printf(NULL, STARS_FONT_ID, 8, 80, "> MONTH %02d",
+                         g_set_time_local.month);
+        break;
+    case SET_TIME_FIELD_DAY:
+        rdpq_text_printf(NULL, STARS_FONT_ID, 8, 80, "> DAY %02d",
+                         g_set_time_local.day);
+        break;
+    case SET_TIME_FIELD_HOUR:
+        rdpq_text_printf(NULL, STARS_FONT_ID, 8, 80, "> HOUR %02d",
+                         g_set_time_local.hour);
+        break;
+    case SET_TIME_FIELD_MINUTE:
+        rdpq_text_printf(NULL, STARS_FONT_ID, 8, 80, "> MINUTE %02d",
+                         g_set_time_local.minute);
+        break;
+    case SET_TIME_FIELD_OFFSET:
+        rdpq_text_printf(NULL, STARS_FONT_ID, 8, 80, "> OFFSET %+.0fh",
+                         g_set_time_offset_hours);
+        break;
+    default:
+        break;
+    }
+
+    /* The session offset and its provenance: the edited value is the build
+     * knob's default until the editor moves it, and a session override once it
+     * has (the PRD's EPIC-1 Decision: the screen overrides the offset in RAM
+     * only, never the define). */
+    const int override = (g_set_time_offset_hours != SKY_UTC_OFFSET_DEFAULT);
+    rdpq_text_printf(NULL, STARS_FONT_ID, 8, 92, "OFFSET %+.0fh (%s)",
+                     g_set_time_offset_hours,
+                     override ? "SESSION OVERRIDE" : "BUILD DEFAULT");
+
+    /* The DST state and the offset the edited reading will get: the rule's
+     * -4 inside the DST window whatever the session offset says, the session
+     * offset everywhere else -- the same answer skytime_jd_from_local will
+     * apply when the screen closes. */
+    float rule_offset = sky_us_eastern_offset_hours(&g_set_time_local);
+    const int dst = (rule_offset == SKY_DST_OFFSET_HOURS);
+    const float applied = dst ? SKY_DST_OFFSET_HOURS : g_set_time_offset_hours;
+    rdpq_text_printf(NULL, STARS_FONT_ID, 8, 104, "DST %s - APPLIES %+.0fh",
+                     dst ? "ON" : "OFF", applied);
+}
+
+/* ---------------------------------------------------------------------------
+ * The tonight panel (docs/specs/N64P-7-prd.yaml EPIC-3 / US-5): Z opens the
+ * gathered list, the D-pad moves its cursor and pages it, and A aims the view
+ * at the selection.  The gathering itself is not here -- the altitude gate,
+ * the ordering, the cap and the compass names all belong to
+ * starfield_tonight_build in src/render/starfield.c, which the host harness
+ * proves -- so what this section holds is only the wiring: the cursor and
+ * page a rebuild can shrink the list under, the open/close pair the Z branch
+ * drives, and the panel's text.  The list is built exactly twice per visit of
+ * the panel: once by tonight_open and once by the recompute gate's rebuild
+ * while the panel is open; no frame reaches starfield_tonight_build, and the
+ * panel draws the cached rows without computing a place of its own.
+ * ------------------------------------------------------------------------- */
+
+/* Keep the cursor and the page inside the list.  A D-pad move clamps the
+ * cursor at the list's ends and lets the page follow it -- the cursor never
+ * leaves the page's window while the list runs longer than the visible rows,
+ * which is the paging the PRD names -- and a rebuild that shrank the count
+ * pulls both back inside whatever the list holds now, so a cursor that stood
+ * near the old end lands on the new one instead of past it.  An empty list
+ * parks both at zero: there is no row to select and no page to keep in
+ * view. */
+static void tonight_fit_cursor(void)
+{
+    const int count = g_tonight_list.count;
+
+    if (count <= 0) {
+        g_tonight_cursor = 0;
+        g_tonight_page = 0;
+        return;
+    }
+
+    if (g_tonight_cursor > count - 1) {
+        g_tonight_cursor = count - 1;
+    }
+    if (g_tonight_cursor < 0) {
+        g_tonight_cursor = 0;
+    }
+
+    /* The page follows the cursor in both directions: up past the page's top
+     * pulls the page to the cursor, down past the page's bottom pushes it far
+     * enough that the cursor is the page's last visible row. */
+    if (g_tonight_cursor < g_tonight_page) {
+        g_tonight_page = g_tonight_cursor;
+    }
+    if (g_tonight_cursor >= g_tonight_page + TONIGHT_PANEL_VISIBLE_ROWS) {
+        g_tonight_page = g_tonight_cursor - TONIGHT_PANEL_VISIBLE_ROWS + 1;
+    }
+
+    /* The page never runs past the last window the list can show, so a list
+     * shorter than the one its page was fitted to leaves the panel on rows
+     * that exist; a list that fits the window altogether pages to zero, which
+     * shows all of it and keeps the cursor inside the window with it. */
+    int last_page = count - TONIGHT_PANEL_VISIBLE_ROWS;
+    if (last_page < 0) {
+        last_page = 0;
+    }
+    if (g_tonight_page > last_page) {
+        g_tonight_page = last_page;
+    }
+}
+
+/* Z opens the panel: the list is gathered once here -- the one build on the
+ * open path, the recompute gate's rebuild while the panel is open being the
+ * other -- and the cursor and page open on the list's first row, so the
+ * selection starts at the highest-altitude entry the builder ordered it in.
+ * Nothing about the drawn sky moves: the panel is an overlay on the field,
+ * g_view, the sky stamp and the dirty flag are not touched, and the star
+ * field keeps drawing behind it (the PRD's US-5: Z toggles the panel
+ * "without disturbing the drawn star field behind it"). */
+static void tonight_open(void)
+{
+    starfield_tonight_build(&g_time, &SKY_OBSERVER_BEACON, &g_tonight_list);
+    g_tonight_cursor = 0;
+    g_tonight_page = 0;
+    g_tonight_panel_open = 1;
+    g_ui_mode = UI_MODE_TONIGHT;
+
+    debugf("%s: open count=%d\n", STAGE_LOG_TONIGHT, g_tonight_list.count);
+}
+
+/* Z closes the panel: the mode goes back to the pannable night and the flag
+ * the recompute gate reads goes with it, so no rebuild runs while the panel
+ * is shut.  The gathered list, the cursor and the page stay as they are --
+ * the next open gathers a new list at the instant then applied and resets
+ * both -- and no sky state is touched on the way out either. */
+static void tonight_close(void)
+{
+    g_tonight_panel_open = 0;
+    g_ui_mode = UI_MODE_SKY;
+
+    debugf("%s: close count=%d\n", STAGE_LOG_TONIGHT, g_tonight_list.count);
+}
+
+/* The tonight panel's text (docs/specs/N64P-7-prd.yaml EPIC-3 / US-5): the
+ * gathered list one row per entry -- the cursor marker on the selected row,
+ * the entry's name, its compass point and its altitude in whole degrees --
+ * over one opaque black panel, in the same text stage and the same font the
+ * set-time screen prints in.  Every line sits inside the reserved rectangle
+ * the constants above name, wholly below the reserved readout rectangle's
+ * bottom bound (STARFIELD_LABEL_RESERVED_MAX_Y in src/render/starfield.h),
+ * so the panel and the two readouts never share a pixel and the readouts --
+ * printed after this stage -- win any residual collision.
+ *
+ * An empty list is the reason's line, never a blank panel: the builder's
+ * contract (struct star_tonight_list in src/render/starfield.h) is that a
+ * count of 0 always carries the reason -- "Sun is up" or "nothing above 10
+ * deg" -- and the panel prints that instead of rows.  The rows walk the
+ * page's window and stop at the list's end, so a short list shows only its
+ * rows and a long one shows the page's TONIGHT_PANEL_VISIBLE_ROWS with the
+ * cursor marker on the row the cursor names.  No allocation and no maths of
+ * its own: every field printed is the entry's own, the altitude truncated to
+ * whole degrees for the print, and the page and the cursor are read as
+ * tonight_fit_cursor left them. */
+static void draw_tonight_panel(void)
+{
+    rdpq_set_fill_color(RGBA32(0, 0, 0, 255));
+    rdpq_fill_rectangle(TONIGHT_PANEL_X0, TONIGHT_PANEL_Y0,
+                        TONIGHT_PANEL_X1, TONIGHT_PANEL_Y1);
+
+    rdpq_text_printf(NULL, STARS_FONT_ID, 8, TONIGHT_PANEL_HEADER_Y,
+                     "TONIGHT - D-PAD MOVE, A AIM");
+
+    /* The empty list's reason in place of rows: the builder always sets it
+     * when the count is 0, so this is the deterministic line the PRD's
+     * "never a blank panel" rule asks for. */
+    if (g_tonight_list.count <= 0) {
+        rdpq_text_printf(NULL, STARS_FONT_ID, 8, TONIGHT_PANEL_ROW_Y0,
+                         "%s", g_tonight_list.reason);
+        return;
+    }
+
+    for (int row = 0; row < TONIGHT_PANEL_VISIBLE_ROWS; row++) {
+        const int index = g_tonight_page + row;
+
+        if (index >= g_tonight_list.count) {
+            break;
+        }
+
+        const struct star_tonight_entry *entry = &g_tonight_list.entries[index];
+
+        rdpq_text_printf(NULL, STARS_FONT_ID, 8,
+                         TONIGHT_PANEL_ROW_Y0
+                             + (float)row * TONIGHT_PANEL_ROW_PITCH,
+                         "%s%-15s %s %3d deg",
+                         index == g_tonight_cursor ? "> " : "  ",
+                         entry->name, entry->direction,
+                         (int)entry->altitude_degrees);
+    }
+}
+
 /* The frame's projection step: rebuild the screen cache only when this frame looks
  * somewhere the cache was not built for.
  *
@@ -2030,35 +2903,20 @@ int main(void)
     catalog_load();
     debugf("%s: records=%d\n", STAGE_LOG_CATALOG, g_star_count);
     constellation_load();
-    sky_precompute();
-    debugf("%s: above_horizon=%d of %d\n", STAGE_LOG_SKY, g_sky_star_count,
-           g_star_count);
 
-    /* The stick figures get the same startup treatment the stars got above: the
-     * instant sky_precompute built is the one their endpoints are precessed to,
-     * so this runs after it and before any frame is drawn. */
-    constellation_precompute();
+    /* The time source, resolved once before the night is computed: rtc_init and
+     * the clock reading decide whether g_time is built here from the RTC or,
+     * in sky_precompute's fixed-source branch, from the SKY_* defines, and the
+     * readout line the frame loop prints carries whatever this resolved. */
+    time_source_boot();
 
-    /* The seven bodies get the same treatment again: their places at the one
-     * fixed instant are computed here, once, into the table above, and the
-     * frame loop below only projects the unit vectors this stage stored. */
-    bodies_precompute();
-    debugf("%s: placed=%d above_horizon=%d\n", STAGE_LOG_BODIES,
-           g_body_placed, g_body_above_horizon);
-
-    /* The label anchors get the same startup treatment: the instant and the
-     * body vectors are both in place above, so every name-table star, every
-     * constellation row and every body has its anchor direction here, and the
-     * frame loop below only projects the anchors this stage stored. */
-    label_precompute();
-    debugf("%s: stars=%d constellations=%d bodies=%d\n", STAGE_LOG_LABELS,
-           STARFIELD_STAR_NAME_COUNT, STARFIELD_CONSTELLATION_NAME_COUNT,
-           BODY_COUNT);
-
-    /* The night's fixed half of the draw maths, once the night itself is known:
-     * every kept star gets its direction, its point size and its grey here, so
-     * the frame loop below only has to move the look direction. */
-    draw_precompute();
+    /* The night is computed by the one recompute chain: the five stages in
+     * their order above, each stage's log line riding on the stage it
+     * reports.  The frame loop runs the same chain again -- and only again --
+     * behind the dirty flag the counter-gated clock poll sets, so the startup
+     * path and the recompute path can never drift into two copies of the
+     * stages (docs/specs/N64P-7-prd.yaml EPIC-4). */
+    sky_recompute_chain();
 
     /* Only the first frame is logged: the counts above say what startup found,
      * and one delta time says whether the frame loop runs at all.  Logging every
@@ -2100,16 +2958,25 @@ int main(void)
          * keep in step with joypad_poll (docs/specs/N64P-5-prd.yaml's Decision).
          *
          * The stick axes above stay untouched: panning the sky is not a way to hide the
-         * lines, so the toggle lives in a button branch of its own. */
+         * lines, so the toggle lives in a button branch of its own.
+         *
+         * Both C branches below are inert while the set-time screen is open
+         * (docs/specs/N64P-7-prd.yaml US-3: the drawn sky is unchanged while the
+         * screen is open): these are the frame loop's only writers of the drawn
+         * sky's toggles -- the lines flag and the view cache behind it, and the
+         * label tier -- so a press over the edit must change nothing the visitor
+         * can see of the sky still drawn behind the screen. */
         pressed = joypad_get_buttons_pressed(JOYPAD_PORT_1);
         if (pressed.c_down) {
-            g_lines_on = !g_lines_on;
+            if (g_ui_mode != UI_MODE_SET_TIME) {
+                g_lines_on = !g_lines_on;
 
-            /* The line stage projects from the view cache only while the lines are on,
-             * so the frame that turns them on has to be allowed to rebuild it: the stamp
-             * may still name the look direction the cache holds, while the segment half of
-             * that cache has been left alone for every frame the lines were hidden. */
-            g_view_cache_valid = 0;
+                /* The line stage projects from the view cache only while the lines are on,
+                 * so the frame that turns them on has to be allowed to rebuild it: the stamp
+                 * may still name the look direction the cache holds, while the segment half of
+                 * that cache has been left alone for every frame the lines were hidden. */
+                g_view_cache_valid = 0;
+            }
         }
 
         /* C-up cycles the label tier: all labels, the seven bodies with text
@@ -2121,9 +2988,154 @@ int main(void)
          * is what wraps the none tier back to all.  The branch writes this flag
          * alone: the tier never touches g_lines_on, the view cache or the stick
          * pan, which is what keeps the two toggles independent
-         * (docs/specs/N64P-6-prd.yaml's Decision). */
+         * (docs/specs/N64P-6-prd.yaml's Decision).  The same set-time guard as
+         * the C-down branch above keeps the tier still while the set-time screen
+         * is open (docs/specs/N64P-7-prd.yaml US-3). */
         if (pressed.c_up) {
-            g_label_tier = (g_label_tier + 1) % LABEL_TIER_COUNT;
+            if (g_ui_mode != UI_MODE_SET_TIME) {
+                g_label_tier = (g_label_tier + 1) % LABEL_TIER_COUNT;
+            }
+        }
+
+        /* Start opens and closes the set-time screen (docs/specs/N64P-7-prd.yaml
+         * EPIC-2 / US-3).  The same pressed-edge reading as the C-down and C-up
+         * branches above -- the same joypad_get_buttons_pressed snapshot, so one
+         * press opens or closes the screen exactly once and a button held
+         * through several frames does it once, because the later frames report
+         * the button as held rather than as pressed.  Opening seeds the editor
+         * from the applied reading and the session offset; closing applies the
+         * edit, builds the instant through the library's JD entry points, moves
+         * the sky stamp and sets the dirty flag, and the recompute gate below
+         * runs the chain exactly once in this same frame.  The tonight mode
+         * belongs to the Z branch below, so Start in that mode does nothing
+         * here. */
+        if (pressed.start) {
+            if (g_ui_mode == UI_MODE_SKY) {
+                set_time_open();
+            } else if (g_ui_mode == UI_MODE_SET_TIME) {
+                set_time_close();
+            }
+        }
+
+        /* Z opens and closes the tonight panel (docs/specs/N64P-7-prd.yaml
+         * EPIC-3 / US-5).  The same pressed-edge reading as every branch
+         * above -- the same joypad_get_buttons_pressed snapshot, so one press
+         * opens or closes the panel exactly once and a button held through
+         * several frames does it once, because the later frames report the
+         * button as held rather than as pressed.  Opening gathers the list
+         * once through tonight_open and moves no sky state: the star field
+         * keeps drawing behind the panel, and the stamp, the dirty flag and
+         * g_view are untouched, so the toggle disturbs nothing but the mode.
+         * In the set-time mode Z does nothing: the two screens are exclusive,
+         * as Start is in the tonight mode. */
+        if (pressed.z) {
+            if (g_ui_mode == UI_MODE_SKY) {
+                tonight_open();
+            } else if (g_ui_mode == UI_MODE_TONIGHT) {
+                tonight_close();
+            }
+        }
+
+        /* A aims the view at the panel's selection (the same spec's US-5):
+         * the selected entry's altitude and azimuth go into g_view through
+         * starfield_view_aim -- the render layer's aim helper, which keeps
+         * the same view ranges the stick pan keeps -- and the view cache is
+         * invalidated so this frame's view_cache_refresh re-projects the
+         * field centred on the entry.  A view-only action like the stick pan:
+         * it never writes the sky stamp or the dirty flag and never triggers
+         * a recompute (the PRD's US-6), and it acts only while the panel is
+         * open, the mode the selection lives in, on a list that holds a row
+         * to aim at -- tonight_fit_cursor keeps the cursor inside that list,
+         * so the entry read here is always one the builder gathered. */
+        if (pressed.a) {
+            if (g_ui_mode == UI_MODE_TONIGHT && g_tonight_list.count > 0) {
+                const struct star_tonight_entry *entry =
+                    &g_tonight_list.entries[g_tonight_cursor];
+
+                starfield_view_aim(entry->altitude_degrees,
+                                   entry->azimuth_degrees, &g_view);
+                g_view_cache_valid = 0;
+            }
+        }
+
+        /* The D-pad edits the field under the cursor while the set-time screen
+         * is open (docs/specs/N64P-7-prd.yaml EPIC-2): left and right move the
+         * cursor across the six fields and wrap, up and down move the field by
+         * one whole step through the library's wrap helpers.  The same
+         * pressed-edge snapshot as every branch above, so one press is one step
+         * and a held button does not run the editor away.  Nothing here edits
+         * while the screen is closed: the D-pad belongs to the editor alone. */
+        if (g_ui_mode == UI_MODE_SET_TIME) {
+            if (pressed.d_left) {
+                g_set_time_cursor =
+                    (g_set_time_cursor + SET_TIME_FIELD_COUNT - 1)
+                    % SET_TIME_FIELD_COUNT;
+            }
+            if (pressed.d_right) {
+                g_set_time_cursor = (g_set_time_cursor + 1) % SET_TIME_FIELD_COUNT;
+            }
+            if (pressed.d_up) {
+                set_time_step_field(1);
+            }
+            if (pressed.d_down) {
+                set_time_step_field(-1);
+            }
+        }
+
+        /* The D-pad moves the tonight list's cursor while the panel is open
+         * (docs/specs/N64P-7-prd.yaml EPIC-3): up and down walk the list one
+         * row per press on the same pressed-edge snapshot as every branch
+         * above, so a held button does not run the cursor away, and
+         * tonight_fit_cursor clamps the cursor at the list's ends and pages
+         * the window when the list runs longer than the visible rows, so the
+         * cursor is always a row the panel shows marked.  Nothing here edits
+         * while the panel is shut: the D-pad belongs to the set-time editor
+         * and the tonight cursor in their own modes, and never both. */
+        if (g_ui_mode == UI_MODE_TONIGHT) {
+            if (pressed.d_up) {
+                g_tonight_cursor--;
+                tonight_fit_cursor();
+            }
+            if (pressed.d_down) {
+                g_tonight_cursor++;
+                tonight_fit_cursor();
+            }
+        }
+
+        /* The clock poll and the recompute gate (docs/specs/N64P-7-prd.yaml
+         * EPIC-4 / US-6): sky_clock_poll reads the clock at most once every
+         * SKY_CLOCK_POLL_FRAMES frames and sets the flag only when the
+         * reading's whole minute differs from the sky stamp -- the set-time
+         * screen's apply sets the same flag when it closes (EPIC-2).  The poll
+         * is paused while the set-time screen is open, so no reading can apply
+         * over the edit and the sky is not recomputed while the screen is open
+         * (the PRD's US-3: the drawn sky is unchanged while it is open).
+         * When the flag is set, the one chain runs exactly once (an idle frame
+         * reaches no sky_time_build and no body entry point through it), the
+         * tonight list is rebuilt while the panel is open and the panel's
+         * cursor and page are fitted to the rebuilt count, the flag is
+         * cleared, and the view cache is invalidated so the view_cache_refresh
+         * below rebuilds the screen tables from the new vectors in this same
+         * frame.
+         * The stick pan and the toggles above are view-only actions: they
+         * refresh the view cache and never write this flag. */
+        if (g_ui_mode != UI_MODE_SET_TIME) {
+            sky_clock_poll();
+        }
+        if (g_sky_dirty) {
+            sky_recompute_chain();
+            if (g_tonight_panel_open) {
+                starfield_tonight_build(&g_time, &SKY_OBSERVER_BEACON,
+                                        &g_tonight_list);
+            }
+            /* The rebuild can shrink the list under a cursor that stood near
+             * its end, so the panel's cursor and page are pulled back inside
+             * the new count here -- the one place the list changes while the
+             * panel is open -- and an idle frame reaches neither the build
+             * above nor this fit, both behind the flag. */
+            tonight_fit_cursor();
+            g_sky_dirty = 0;
+            g_view_cache_valid = 0;
         }
 
         /* The frame's own time, for both the pan and the readout.  This is a
@@ -2141,9 +3153,17 @@ int main(void)
         /* One statement per axis, azimuth first: the simulated pan names its axis by the
          * parity of the calls stick_delta_degrees has already made, and two calls packed
          * into one call's argument list are unsequenced, so which of them was first -- and
-         * therefore which axis it stepped -- would be up to the compiler. */
-        stick_azimuth = stick_delta_degrees(inputs.stick_x, delta_time);
-        stick_altitude = stick_delta_degrees(inputs.stick_y, delta_time);
+         * therefore which axis it stepped -- would be up to the compiler.  The pan is
+         * frozen while the set-time screen is open (docs/specs/N64P-7-prd.yaml US-3: the
+         * drawn sky is unchanged while it is open, and a pan moves the drawn sky): the
+         * axes still read -- they stay the frame's stick source -- but they move nothing,
+         * and the view stays where the screen opened it on. */
+        stick_azimuth = 0.0f;
+        stick_altitude = 0.0f;
+        if (g_ui_mode != UI_MODE_SET_TIME) {
+            stick_azimuth = stick_delta_degrees(inputs.stick_x, delta_time);
+            stick_altitude = stick_delta_degrees(inputs.stick_y, delta_time);
+        }
         starfield_apply_view(stick_azimuth, stick_altitude, &g_view);
 
         /* The frame's projection stage: move the look direction, then let the view
@@ -2202,11 +3222,39 @@ int main(void)
             g_ticks_rdp = TICKS_SINCE(cpu_end_tick);
         }
 
-        /* The text stage: the label printfs and the frame-time readout, in that
-         * order, so the readout is the last text written and wins any residual
-         * collision with a label (docs/specs/N64P-6-prd.yaml US-6's decision). */
+        /* The text stage: the label printfs, the time-source readout and the
+         * frame-time readout, in that order, so the readout is the last text
+         * written and wins any residual collision with a label
+         * (docs/specs/N64P-6-prd.yaml US-6's decision).  The time-source line
+         * is the one docs/specs/N64P-7-prd.yaml US-1 asks for: one short line
+         * naming the source the boot resolution chose -- joybus, dd, bb or
+         * "fixed" -- beside the applied instant's own date and time, the
+         * offset in hours that was applied and the DST state it comes from,
+         * printed at (8, 24) below the frame-time readout and inside the
+         * reserved readout rectangle src/render/starfield.h declares, so the
+         * label stage's collision rule keeps label text off it too.  The
+         * set-time screen prints between the labels and the readouts while it
+         * is open (docs/specs/N64P-7-prd.yaml EPIC-2), below the reserved
+         * rectangle's band, so the readouts stay the last text written and the
+         * applied instant stays readable beside the edit.  The tonight panel
+         * prints in the same place while it is open (EPIC-3 / US-5), in the
+         * same reserved band below the readouts: the gathered list's rows, the
+         * cursor marker on the selected row, or the empty list's reason in its
+         * place, so the panel is never blank and the readouts still win any
+         * residual collision. */
         text_tick = TICKS_READ();
         draw_labels();
+        if (g_ui_mode == UI_MODE_SET_TIME) {
+            draw_set_time_screen();
+        }
+        if (g_ui_mode == UI_MODE_TONIGHT) {
+            draw_tonight_panel();
+        }
+        rdpq_text_printf(NULL, STARS_FONT_ID, 8, 24, "%s %04d-%02d-%02d %02d:%02d %+.0fh %s",
+                         g_time_source_name,
+                         g_applied_local.year, g_applied_local.month, g_applied_local.day,
+                         g_applied_local.hour, g_applied_local.minute,
+                         g_applied_offset_hours, g_applied_dst ? "DST" : "STD");
         rdpq_text_printf(NULL, STARS_FONT_ID, 8, 12, "%.1f ms",
                          delta_time * 1000.0f);
         g_ticks_text = TICKS_SINCE(text_tick);

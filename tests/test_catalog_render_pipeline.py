@@ -62,11 +62,16 @@ HARNESS = BUILD_DIR / "pipeline_harness"
 
 MAIN_C = ROOT / "tests" / "c" / "pipeline_main.c"
 # The src/sky/ units the pipeline link reaches: the horizon conversion and precession
-# (coords.c), the one sky_time_build (time.c) and the Beacon observer (observer.c).
+# (coords.c), the one sky_time_build (time.c), the Beacon observer (observer.c) and
+# the three body units starfield_tonight_build reaches (sun.c, moon.c, planets.c)
+# because starfield.c now gathers the bodies into the tonight list.
 SKY_LINK_SRCS = (
     ROOT / "src" / "sky" / "coords.c",
     ROOT / "src" / "sky" / "time.c",
     ROOT / "src" / "sky" / "observer.c",
+    ROOT / "src" / "sky" / "sun.c",
+    ROOT / "src" / "sky" / "moon.c",
+    ROOT / "src" / "sky" / "planets.c",
 )
 STARFIELD_C = ROOT / "src" / "render" / "starfield.c"
 

@@ -70,7 +70,16 @@
  *      predicate must agree with the harness's own reading of the header's bounds; and
  *      the rule each case is built to trip really is tripped by the endpoint it names
  *      -- including the edge case, which is off the 320x240 rectangle, inside the
- *      guard band, and drawable.
+ *      guard band, and drawable;
+ *  11. the compass points of PRD N64P-7 EPIC-3: every azimuth 0/45/90/135/180/225/
+ *      270/315 names N/NE/E/SE/S/SW/W/NW, the 22.4 and 22.6 straddle of the 22.5
+ *      degree N / NE boundary names N and NE, the 337.4 and 337.6 straddle of the
+ *      NW / N boundary names NW and N, and negative and over-360 azimuths name the
+ *      same point as the value they wrap to;
+ *  12. the aim-to-view helper: the aimed view's altitude stays inside [0, 90] and
+ *      its azimuth inside [0, 360) for every case -- the documented view limits --
+ *      and carries the clamped and wrapped values the limits state for places past
+ *      them.
  *
  * Exit status 0 means every one of those held.  The lines are also the data the
  * Python gate compares against its oracle.
@@ -1261,6 +1270,137 @@ static void run_segment_cases(void)
     printf("segment mismatches %d of %d\n", mismatches, SEG_CASE_COUNT);
 }
 
+/* ---------------------------------------------------------------------------
+ * The compass points and the aim-to-view helper (docs/specs/N64P-7-prd.yaml
+ * EPIC-3): the eight 45-degree buckets the tonight list names each entry by,
+ * and the view an alt/az place aims.  The azimuth convention is the one
+ * src/sky/sky.h's sky_altaz_from_equatorial documents -- north through east --
+ * so the buckets run N at 0, E at 90, S at 180 and W at 270, with the bucket
+ * boundaries at 22.5 + 45*k degrees.
+ * ------------------------------------------------------------------------- */
+
+struct CompassCase {
+    float azimuth;
+    const char *want;
+};
+
+/* The eight points at their exact azimuths, the two sides of the N / NE
+ * boundary (22.5 degrees) and of the NW / N boundary (337.5 degrees) the
+ * bucket index wraps at, and the wraps: negative and over-360 azimuths must
+ * name the same point as the value they wrap to. */
+static const struct CompassCase COMPASS_CASES[] = {
+    {0.0f, "N"},
+    {45.0f, "NE"},
+    {90.0f, "E"},
+    {135.0f, "SE"},
+    {180.0f, "S"},
+    {225.0f, "SW"},
+    {270.0f, "W"},
+    {315.0f, "NW"},
+    {22.4f, "N"},     /* under the 22.5 degree N / NE boundary */
+    {22.6f, "NE"},    /* just past it */
+    {337.4f, "NW"},   /* under the 337.5 degree NW / N boundary */
+    {337.6f, "N"},    /* just past it: the bucket index wraps back to N */
+    {-10.0f, "N"},    /* wraps to 350 */
+    {-45.0f, "NW"},   /* wraps to 315 */
+    {-135.0f, "SW"},  /* wraps to 225 */
+    {370.0f, "N"},    /* wraps to 10 */
+    {405.0f, "NE"},   /* wraps to 45 */
+    {1000.0f, "W"},   /* wraps to 280 */
+};
+
+#define COMPASS_CASE_COUNT ((int)(sizeof(COMPASS_CASES) / sizeof((COMPASS_CASES)[0])))
+
+static void run_compass_cases(void)
+{
+    int index;
+    int mismatches = 0;
+
+    for (index = 0; index < COMPASS_CASE_COUNT; ++index) {
+        const struct CompassCase *case_data = &COMPASS_CASES[index];
+        const char *name = starfield_compass_direction(case_data->azimuth);
+        int bad;
+
+        printf("compass index=%d az=%.6f want=%s got=%s\n",
+               index, case_data->azimuth, case_data->want,
+               name != NULL ? name : "(null)");
+
+        bad = name == NULL || strcmp(name, case_data->want) != 0;
+        if (bad) {
+            ++mismatches;
+            ++failures;
+            printf("compass mismatch index=%d az=%.6f want=%s got=%s\n",
+                   index, case_data->azimuth, case_data->want,
+                   name != NULL ? name : "(null)");
+        }
+    }
+
+    printf("compass mismatches %d of %d\n", mismatches, COMPASS_CASE_COUNT);
+}
+
+struct AimCase {
+    float altitude;
+    float azimuth;
+    float want_altitude;
+    float want_azimuth;
+};
+
+/* An aimed view inside both ranges, one past each altitude bound, and the
+ * azimuth wraps: negative, one whole turn and a half degree under zero.  The
+ * wanted values are the documented limits taken on the inputs: altitude
+ * clamped into [0, 90], azimuth wrapped into [0, 360).  Every value here is
+ * exactly representable in float32 and fmod is exact on it, so the aimed view
+ * is held to exact equality with them. */
+static const struct AimCase AIM_CASES[] = {
+    {30.0f, 180.0f, 30.0f, 180.0f},
+    {-15.0f, 200.0f, 0.0f, 200.0f},   /* altitude clamps to 0 */
+    {120.0f, -30.0f, 90.0f, 330.0f},  /* altitude clamps to 90, azimuth wraps */
+    {0.0f, 360.0f, 0.0f, 0.0f},       /* the azimuth bound wraps to 0 */
+    {90.0f, 720.0f, 90.0f, 0.0f},     /* both bounds: two whole turns */
+    {45.0f, -0.5f, 45.0f, 359.5f},    /* a half degree under zero wraps */
+};
+
+#define AIM_CASE_COUNT ((int)(sizeof(AIM_CASES) / sizeof((AIM_CASES)[0])))
+
+static void run_view_aim_cases(void)
+{
+    int index;
+    int mismatches = 0;
+
+    for (index = 0; index < AIM_CASE_COUNT; ++index) {
+        const struct AimCase *case_data = &AIM_CASES[index];
+        struct star_view view;
+        int bad;
+
+        starfield_view_aim(case_data->altitude, case_data->azimuth, &view);
+
+        printf("aim index=%d alt=%.6f az=%.6f got_alt=%.6f got_az=%.6f\n",
+               index, case_data->altitude, case_data->azimuth,
+               (double)view.altitude_degrees, (double)view.azimuth_degrees);
+
+        /* The documented view limits first: whatever the place, the aimed view
+         * stays inside [0, 90] altitude and [0, 360) azimuth, and both fields
+         * stay finite; then the exact clamped and wrapped values the limits
+         * state for the case. */
+        bad = !isfinite(view.altitude_degrees) || !isfinite(view.azimuth_degrees)
+              || view.altitude_degrees < 0.0f || view.altitude_degrees > 90.0f
+              || view.azimuth_degrees < 0.0f || view.azimuth_degrees >= 360.0f
+              || view.altitude_degrees != case_data->want_altitude
+              || view.azimuth_degrees != case_data->want_azimuth;
+        if (bad) {
+            ++mismatches;
+            ++failures;
+            printf("aim mismatch index=%d alt=%.6f az=%.6f got_alt=%.6f"
+                   " got_az=%.6f want_alt=%.6f want_az=%.6f\n",
+                   index, case_data->altitude, case_data->azimuth,
+                   (double)view.altitude_degrees, (double)view.azimuth_degrees,
+                   case_data->want_altitude, case_data->want_azimuth);
+        }
+    }
+
+    printf("aim mismatches %d of %d\n", mismatches, AIM_CASE_COUNT);
+}
+
 int main(int argc, char **argv)
 {
     run_projection_cases();
@@ -1271,6 +1411,8 @@ int main(int argc, char **argv)
     run_view_cases();
     run_magnitude_cases();
     run_segment_cases();
+    run_compass_cases();
+    run_view_aim_cases();
     run_catalog_cases(argc, argv);
     printf("starfield mismatches %d\n", failures);
     return failures == 0 ? 0 : 1;

@@ -18,9 +18,17 @@ ROM and the host tests share.
 
 Status: the Python reference model, the portable C library and the ROM are in and
 measured: packed star catalog, pannable B-V-coloured star field, constellation lines,
-star and constellation names, body markers. At rest a frame fits the 60 fps budget;
-the moving frame is reported as over it (docs/MEASUREMENTS.md and the tables below).
-Real time and a "what's up tonight" mode are the next build step.
+star and constellation names, body markers, real time — the cartridge RTC when a
+hardware clock answers, the fixed instant otherwise — and a "what's up tonight" list.
+At rest a frame fits the 60 fps budget; the moving frame is reported as over it
+(docs/MEASUREMENTS.md and the tables below).
+
+Decision: the sky is no longer computed exactly once at startup, the shape
+docs/specs/N64P-3-prd.yaml and docs/specs/N64P-6-prd.yaml fixed. The applied time
+changes — an RTC minute crossing or a set-time edit — and the precompute chain runs
+exactly once per change, gated by a minute-resolution sky stamp and a dirty flag, with
+the clock polled at most once per 60 frames; an idle frame reaches neither
+`sky_time_build` nor any body position entry point (docs/specs/N64P-7-prd.yaml EPIC-4).
 
 The sky is computed for an observer site you configure: the committed default is a
 mid-latitude site — the `BEACON` constant in `src/skymodel/observer.py`, mirrored in
@@ -105,6 +113,7 @@ becomes available; the other gates do not change.
 | command | what it actually runs |
 | --- | --- |
 | `make rom` | `python3 tools/pack_catalog.py --out-dir rom/filesystem` and `python3 tools/pack_constellations.py --out-dir rom/filesystem` — stage the packed star catalog and the packed constellation lines into the directory `rom/Makefile` names as its DragonFS root — then `make -C rom`, which compiles `rom/main.c` plus the `src/sky/` and `src/render/` units with the libdragon flags, links `rom/build/rom.elf`, packs `rom/build/rom.dfs` from `rom/filesystem/` with `mkdfs`, and assembles `rom/rom.z64` with `n64tool` |
+| `make rom UTC_OFFSET=-8` | `make rom` with the session's default UTC offset set to `-8` hours instead of `rom/Makefile`'s own default `-5` (US Eastern standard time): the command-line variable travels down through `$(MAKE) -C rom` into `rom/Makefile`'s `CFLAGS` as `-DSKY_UTC_OFFSET_DEFAULT=-8`, and the `utc_offset.flags` stamp the console objects depend on forces the rebuild, so a `-8` build is never a relinked `-5` build. `make smoke UTC_OFFSET=-8` reaches the emulator gate the same way; the set-time screen overrides the session offset in RAM only, never this define (`tests/test_utc_offset_knob.py` gates the knob; `### Time source, controls and the UTC offset knob (N64P-7)` documents what the offset does) |
 | `make smoke` | `make rom`'s staging and build, then boot `rom/rom.z64` with `ares --setting Audio/Driver=None` under `Xvfb` (display `:99`, audio off) so `rom/main.c` logs its stages to `build/ares_stdout.log`; wait the fixed `SMOKE_WAIT_SECONDS` (`20`) for a presented frame, capture it with ImageMagick's `import`, derive the render-surface rectangle at runtime from `xwininfo` (the largest unnamed child, so the menu/status chrome is excluded), point-scale it to `build/smoke.png` at `320x240`, and run `python3 tools/check_screenshot.py --image build/smoke.png`. `ares` and `Xvfb` are trapped and reaped on every exit path. Needs `ares`, `Xvfb`, ImageMagick and `xwininfo` on `PATH`; a missing one is named and the gate stops before anything starts. `$(SMOKE_RDP_GUARD)` then reads `build/ares_stdout.log`: if ares reported no RDP renderer (`No RDP rendering support`, `Vulkan init failed`, `Failed to create Vulkan instance`, `Found no Vulkan GPU`), the gate names the Vulkan driver ares needs and exits 2 instead of capturing a picture no emulator drew |
 
 `make rom` is the only target here that needs the N64 toolchain (`N64_INST`, default
@@ -527,8 +536,11 @@ To see it on a real console or in an emulator, copy or load the one file it prod
   frame, so the emulated path is exercised on this machine by `make smoke` and not by
   `make test`.
 
-What it draws: the one fixed instant `2026-11-29T03:00:00Z` over `SKY_OBSERVER_BEACON`
-(docs/specs/N64P-3-prd.yaml fixes it), computed once at boot by `sky_time_build`,
+What it draws: the sky at the applied instant over `SKY_OBSERVER_BEACON` — the
+cartridge RTC's reading when a hardware clock answers, and the one fixed instant
+`2026-11-29T03:00:00Z` (docs/specs/N64P-3-prd.yaml fixes it) otherwise; ares emulates no
+hardware clock, so the emulator gate always draws the fixed night
+(`### Time source, controls and the UTC offset knob (N64P-7)`). The instant is
 precessed and put on Beacon's horizon per catalog record, then shown through the fixed
 90 x 67.5 degree gnomonic view of `src/render/starfield.h` on the 320x240 screen,
 panned by the port 1 analog stick (`starfield_apply_view`, altitude clamped to
@@ -538,7 +550,8 @@ panned by the port 1 analog stick (`starfield_apply_view`, altitude clamped to
 2 px or a stack of row strips above that. `## Star colour and star shapes (N64P-10)`
 documents the mapping, its sources, the saturation boost and the per-size shapes;
 `### Measured ticks and hue counts (N64P-10)` records what `make smoke` measures on it. The
-frame time is printed in the top-left corner.
+frame time is printed in the top-left corner, and the time-source readout — the source
+name beside the applied date, time, offset and DST state — in the line below it.
 
 If the catalog is not in the image, or its header is not what the format says, the ROM
 does not draw a broken sky: `catalog_load` in `rom/main.c` checks the magic, the version,
@@ -579,6 +592,120 @@ still pass with margin — 2,818 over `MIN_LIT_PIXELS` (600), 0.0870 under
 362, the labels being culled from the reserved readout rectangle, so no threshold in
 `tools/check_screenshot.py` was recalibrated: per the N64P-4 rule a gate constant moves
 only for a proven cause that breaks a gate, and no rule broke.
+
+### Time source, controls and the UTC offset knob (N64P-7)
+
+docs/specs/N64P-7-prd.yaml's EPIC-1 / US-1 gives the ROM a real time source.
+`time_source_boot` in `rom/main.c` resolves it once at boot, before the night is
+computed: `rtc_init()` is called there and only there, its bool kept beside
+`rtc_get_source()`, and the clock is read as wall-calendar fields — `time(NULL)` plus
+`gmtime`, the newlib hooks `rtc_init` installs — into a `struct sky_local_time`. The
+reading is applied only when it can be: a hardware source answered (`joybus`, `dd` or
+`bb`), `gmtime` handed back a broken-down time, and the year inside the library
+calendar's 1900-2050 range. Then `skytime_jd_from_local` converts the reading with the
+session offset and `g_time` is populated from the resulting JD through the same
+downstream path `sky_time_build` runs. Every failure — `rtc_init()` false,
+`RTC_SOURCE_NONE`, a `gmtime` that hands back nothing, an out-of-range year — keeps the
+fixed fallback: the one `sky_time_build(SKY_YEAR, SKY_MONTH, ..., &SKY_OBSERVER_BEACON,
+&g_time)` call in `sky_precompute`'s fixed-source branch, exactly the instant
+2026-11-29T03:00:00Z docs/specs/N64P-3-prd.yaml fixed. A bad clock never halts the ROM;
+it labels the source and keeps the fixed night, and the RTC error is named through
+`rtc_error_str` in the stage log's `stage: time source:` line. No `settimeofday`, no
+`rtc_set_source` and no `rtc_set` call appears anywhere in `rom/main.c`: the clock is
+only ever read, never written.
+
+ares emulates no hardware clock — no Joybus RTC, no 64DD and no BBPlayer — so
+`rtc_init()` returns false there and the emulator gate always takes the fixed path:
+`build/ares_stdout.log` carries `stage: time source: source=fixed
+error=Clock not available applied=2026-11-29 03:00:00 offset=+0.0h dst=0` on every
+`make smoke` run, and the picture `tools/check_screenshot.py` judges is the fixed
+night's whatever the host wall clock says.
+
+The applied state is on screen in one short line, printed at (8, 24) below the
+frame-time readout and inside the reserved readout rectangle `src/render/starfield.h`
+declares, so the label stage's collision rule keeps label text off it too: the source
+name (`joybus`, `dd`, `bb` or `fixed`) beside the applied local date and time, the
+offset in hours that was applied and the DST state it comes from (`STD` or `DST`). The
+fixed night is built from UTC with no offset at all — `sky_time_build` converts its
+fields with `skytime_jd_from_utc` — so the readout names a zero offset there, and the
+session offset never touches it.
+
+The session offset the RTC path and the set-time screen start from is a build knob,
+`UTC_OFFSET` in `rom/Makefile` (its own default `-5`, US Eastern standard time):
+`make rom UTC_OFFSET=-8` builds a ROM whose default session offset is -8, carried by
+the single default-offset source `SKY_UTC_OFFSET_DEFAULT` in `rom/main.c` (the
+Commands table above names the command; `tests/test_utc_offset_knob.py` gates the
+knob). The set-time screen overrides the session offset in RAM only, never the define,
+and an edited instant is lost on reset. Inside the 2026-2030 DST window the library's
+-4 overrides whatever base offset the build names (`src/sky/localtime.c`'s contract).
+
+Three new controls join the stick pan and the C-down / C-up toggles, all on the same
+`joypad_get_buttons_pressed` pressed-edge reading — one press is one action, and a
+button held through several frames does it once (docs/specs/N64P-5-prd.yaml's
+Decision):
+
+- **Start** opens and closes the set-time screen (EPIC-2 / US-3). While it is open the
+  D-pad edits the applied reading: left and right move the cursor across the six fields
+  — year, month, day, hour, minute and the whole-hour UTC offset — and up and down step
+  the field under the cursor, year wrapping inside 2000-2040 and month and day wrapping
+  to the selected year's calendar, February honouring leap years. Closing the screen
+  applies the edit, builds the instant through `skytime_jd_from_local`, moves the sky
+  stamp and sets the dirty flag, so the recompute gate runs the chain exactly once in
+  that frame and the readout shows the new time; the sky is not recomputed while the
+  screen is open, and the clock poll is paused.
+- **Z** opens and closes the tonight panel (EPIC-3 / US-5) without disturbing the star
+  field drawn behind it. The panel lists what is up tonight — the Moon, the five
+  committed planets and the 10 brightest stars, uniformly above 10 degrees of altitude,
+  sorted by descending altitude — each entry with its 8-point compass direction and
+  integer altitude, a cursor on the selected row, and the deterministic reason string
+  ("Sun is up" or "nothing above 10 deg") when no entry qualifies, never a blank panel.
+  The list is built by `starfield_tonight_build` in the precompute stage, never per
+  frame, and rebuilt whenever the sky recomputes while the panel is open. The D-pad
+  moves the cursor one row per press and pages the window when the list runs longer
+  than the visible rows.
+- **A** aims the view at the panel's selection: the selected entry's altitude and
+  azimuth go into `g_view` through `starfield_view_aim` — the render layer's aim helper,
+  which keeps the same view ranges the stick pan keeps — and the view cache is
+  invalidated so the field redraws centred on the entry. A view-only action like the
+  stick pan: it never writes the sky stamp or the dirty flag and never triggers a
+  recompute, and it acts only while the panel is open, on a list that holds a row to
+  aim at.
+
+The two screens are exclusive — Start does nothing in the tonight mode and Z does
+nothing in the set-time mode — and the clock poll keeps running while the tonight panel
+is open, so a recompute rebuilds the list behind it.
+
+### Smoke picture with the time readout (N64P-7)
+
+docs/specs/N64P-7-prd.yaml's reliability constraint requires any lit-pixel or
+non-black-fraction shift in `build/smoke.png` caused by the new on-screen text to be
+measured and recorded as a Decision, following N64P-6's rule, rather than absorbed by
+loosening `tools/check_screenshot.py` thresholds. Two `make smoke` runs on this machine
+in one session, both passing (exit 0) and both booting the ROM `make rom` builds from
+its own tree; the N64P-6 row is the baseline `### Smoke picture with the bodies and
+labels (N64P-6)` records, and both runs report the same numbers:
+
+| build | lit pixels outside the text box | blue-white | orange-red | non-black fraction | max luma |
+| --- | --- | --- | --- | --- | --- |
+| `52fcba1` (N64P-6: markers and labels drawn) | 2,818 (362 lit inside the box) | 204 | 407 | 0.0870 | 248 |
+| `1d0fba7` (N64P-7: the time-source readout line added) | 2,888 (731 lit inside the box) | 204 | 407 | 0.0892 | 248 |
+
+Decision: the shift — +70 lit pixels outside the text box (2,818 to 2,888), +369 lit
+inside it (362 to 731) and +0.0022 non-black fraction (0.0870 to 0.0892) — is caused by
+the time-source readout line `rom/main.c` prints at (8, 24): between the two builds the
+only rendering-relevant difference in the always-on draw is that line (the set-time
+screen and the tonight panel draw only in their own modes, and `make smoke` presses no
+button). The line's anchor sits inside the checker's text box `TEXT_REGION_EXCLUDE`
+(0, 0, 160, 48) of `tools/check_screenshot.py`, but the line is wider than the box, so
+its right end runs past the box's x=160 bound and is counted outside it — the bulk of
+the line lands inside the box (the +369) and the spilled tail is the +70. The readout
+prints in the debug-mono style's full white like the frame-time readout, a neutral
+colour that carries neither hue: the blue-white and orange-red counts are unchanged at
+204 and 407, and the max luma at 248. All five checker rules still pass with margin — 2,888 over
+`MIN_LIT_PIXELS` (600), 0.0892 under `MAX_NONBLACK_FRACTION` (0.10), 204 over
+`MIN_BLUEWHITE_PIXELS` (100), 407 over `MIN_ORANGERED_PIXELS` (200) — and no threshold
+in `tools/check_screenshot.py` was recalibrated: per the N64P-4 rule a gate constant
+moves only for a proven cause that breaks a gate, and no rule broke.
 
 ## Star colour and star shapes (N64P-10)
 
@@ -878,6 +1005,7 @@ and fails on any byte of drift against the file already there.
 | `src/skymodel/precision.py` | float32 helpers (`sinf`, `cosf`, `atan2f`, `sqrtf`, …) that every angular and positional computation goes through, so the Python values match the console's `sinf`/`cosf` bit for bit |
 | `src/skymodel/observer.py` | the `Observer` value object and the `BEACON` constant: the only place the site numbers live — edit them to render from your own site; longitude is east-positive, so a west longitude is negative (the default is `-73.9713`) |
 | `src/skymodel/timeutils.py` | UTC ↔ Julian date, Julian centuries `T`, GMST and local sidereal time (IAU 2000 earth-rotation polynomial plus the IAU Circular 179 precession-in-RA series), and the `DUT1 = 0.0` scale policy |
+| `src/skymodel/localtime.py` | local civil time: the US Eastern offsets (-5 standard, -4 DST), the 2026–2030 DST rule derived from the calendar (second Sunday of March 02:00 to first Sunday of November 02:00 local), the documented fall-back fold and spring-forward gap policies, and local fields → Julian date |
 | `src/skymodel/coordinates.py` | the shared frame spine: unit vectors, IAU 2006 precession, the equatorial ↔ horizon conversion (azimuth north through east), mean obliquity, separations |
 | `src/skymodel/catalog.py` | the Yale BSC5 reader: the only module that knows the fixed-width byte offsets of `data/bsc5.dat.gz`; returns 9,096 `StarRecord`s of the 9,110 entries (the 14 position-less novae and galaxies are skipped) |
 | `src/skymodel/sun.py` | the truncated Meeus ch. 25 Sun: mean longitude/anomaly, equation of centre, the `-0.00569 - 0.00479 sin Ω` apparent correction, distance; `sun_altitude`/`sun_altaz` put it on Beacon's horizon |
@@ -886,6 +1014,7 @@ and fails on any byte of drift against the file already there.
 | `src/skymodel/twilight.py` | the Sun-altitude ladder `night → astronomical → nautical → civil → day`, the class at an instant, and the crossing instants of a UTC day |
 | `src/sky/sky.h` | the single public header of the portable C99 sky library: every struct, every `sky_`/`skytime_` entry point, and the caller-valid input ranges each one binds — see the [C API](#c-api) section |
 | `src/sky/time.c` | the once-per-frame time setup: UTC calendar ↔ Julian date, Julian centuries `T`, GMST and LST, the `DUT1 = 0.0` policy, and the degree/hour wraps |
+| `src/sky/localtime.c` | local wall-clock time → UTC: the US Eastern offsets (`-5` standard, `-4` DST), the 2026–2030 DST rule derived from the calendar (second Sunday of March 02:00 to first Sunday of November 02:00 local), the documented fall-back fold and spring-forward gap policies, and `skytime_jd_from_local` |
 | `src/sky/coords.c` | the frame spine: the `sky_sinf`/`sky_cosf`/`sky_atan2f`/`sky_asinf`/`sky_sqrtf` wrappers (the only place the library calls libc trig), unit vectors, the IAU 2006 precession matrix, `sky_precess`, the equatorial ↔ horizon conversion, mean obliquity |
 | `src/sky/observer.c` | `sky_observer_beacon` (`SKY_OBSERVER_BEACON`) and `sky_observer_horizon_basis`: the site numbers, and the latitude trig a caller caches while iterating bodies |
 | `src/sky/sun.c` | the truncated Meeus ch. 25 Sun series as `double` element lines wrapped into float32 angles: apparent place, distance, and the geometric altitude the twilight ladder reads |
@@ -902,7 +1031,7 @@ and fails on any byte of drift against the file already there.
 | `tools/check_screenshot.py` | the checker `make smoke` runs on `build/smoke.png`: a stdlib PNG reader plus the three named-threshold rules (the 320x240 size, `MIN_LIT_PIXELS` lit pixels outside `TEXT_REGION_EXCLUDE`, and a black sky within `MAX_NONBLACK_FRACTION`); exits 0 on a pass, 1 on a threshold violation, 2 on an unusable input |
 | `tests/` | the pytest suite; `tests/oracle.py` is the Skyfield + DE421 oracle handle that every oracle test goes through |
 | `tests/vectors/` | the committed float32 vector contract (`instants.json`, `model_outputs.json`, `site_crosscheck.json` for the 78 N / 78 S cross-check) plus the generated C header `sky_vectors.h` the C port diffs against |
-| `tests/c/` | the host C harnesses: `main.c` (the whole `src/sky/` path at once) and `render_main.c` (the projection, look control and magnitude map of `src/render/starfield.c`), both of which `make test-c` builds and runs, plus the harnesses the pytest gates compile and run — per-unit `time_main.c`, `coords_main.c`, `sun_main.c`, `twilight_main.c`, `moon_main.c`, `planets_main.c`, `starfield_main.c`, the end-to-end `pipeline_main.c` (the packed `stars.bin` through the fixed-instant sky core into the opening-view projection), the constellation clip `constellation_clip_main.c` (the packed `constellations.bin` through the same fixed-instant sky core into the whole-segment clip of `src/render/starfield.c`), and the N64P-9 cost gate `n64p9_cost_main.c` (the cached unit-vector/basis path against `starfield_project` at the opening view and the views a pan walks it through), and the N64P-10 colour gate `star_colour_main.c` (the whole packed `stars.bin` through the ROM's size, grey, tint, luma order and disc split) |
+| `tests/c/` | the host C harnesses: `main.c` (the whole `src/sky/` path at once) and `render_main.c` (the projection, look control and magnitude map of `src/render/starfield.c`), both of which `make test-c` builds and runs, plus the harnesses the pytest gates compile and run — per-unit `time_main.c`, `coords_main.c`, `sun_main.c`, `twilight_main.c`, `moon_main.c`, `planets_main.c`, `utc_main.c` (the local-to-UTC conversion of `src/sky/localtime.c` against the committed local-time family), `starfield_main.c`, the end-to-end `pipeline_main.c` (the packed `stars.bin` through the fixed-instant sky core into the opening-view projection), the constellation clip `constellation_clip_main.c` (the packed `constellations.bin` through the same fixed-instant sky core into the whole-segment clip of `src/render/starfield.c`), and the N64P-9 cost gate `n64p9_cost_main.c` (the cached unit-vector/basis path against `starfield_project` at the opening view and the views a pan walks it through), and the N64P-10 colour gate `star_colour_main.c` (the whole packed `stars.bin` through the ROM's size, grey, tint, luma order and disc split), and the N64P-7 final acceptance sweep `final_acceptance_main.c` (the data emitter `tests/test_n64p7_final_acceptance.py` feeds deterministic workloads to: the local-to-UTC conversion over every hour of every 2026-2030 DST transition day plus a fixed-seed sample of the 1900-2050 range, the set-time editor's field and offset steps, and the tonight list at nine fixed instants, every row judged against the Python reference and the committed bands) |
 | `tests/test_screenshot_checker.py` | the gate over `tools/check_screenshot.py`: `classify_pixels` on in-memory RGB arrays and `check_image`/`main` on PNGs written into `build/screenshot_fixtures/` by its own stdlib writer — the drawn field it must accept and the four refusals (all black, too few lit, mostly white, text only inside `TEXT_REGION_EXCLUDE`), each with its exit code, plus the calibration pin of `MIN_LIT_PIXELS` to the pipeline harness's drawn-star count; no PNG fixture is committed |
 | `data/` | `de421.bsp` (JPL DE421, 1900–2050), `bsc5.dat.gz` and its format description `bsc5-readme.txt`; see `data/README.md` |
 | `docs/` | `docs/PLAN.md` (plan, features, build order) and `docs/ACCURACY.md` (budgets and measured worst errors) |
@@ -910,9 +1039,10 @@ and fails on any byte of drift against the file already there.
 ## C API
 
 `src/sky/sky.h` is the single public header of the portable C99 sky library: every struct
-(`sky_observer`, `sky_time`, `sky_radec`, `sky_altaz`, `sky_vector`, `sky_state`,
-`sky_geocentric`, `sky_moon`, `sky_horizon_basis`), every entry point, and the ranges
-below are declared there, and the seven `.c` files under `src/sky/` only implement them.
+(`sky_observer`, `sky_time`, `sky_local_time`, `sky_radec`, `sky_altaz`, `sky_vector`,
+`sky_state`, `sky_geocentric`, `sky_moon`, `sky_horizon_basis`), every entry point, and
+the ranges below are declared there, and the eight `.c` files under `src/sky/` only
+implement them.
 The library includes no libdragon or platform header, allocates nothing, returns no status
 code, and every `out_*` result is caller-provided; the usual frame is one
 `sky_time_build` call plus the per-body calls that read the resulting
@@ -921,6 +1051,7 @@ code, and every `out_*` result is caller-provided; the usual frame is one
 | area | entry points, all in `src/sky/sky.h` |
 | --- | --- |
 | time | `skytime_jd_from_utc`, `skytime_julian_centuries`, `skytime_gmst_hours`, `skytime_lst_hours`, `skytime_normalize_deg`, `skytime_normalize_hours`, `sky_time_build` |
+| local time | `sky_us_eastern_offset_hours`, `skytime_jd_from_local` |
 | coordinates | `sky_sinf`, `sky_cosf`, `sky_atan2f`, `sky_asinf`, `sky_sqrtf`, `sky_deg_to_rad`, `sky_rad_to_deg`, `sky_unit_vector`, `sky_precession_matrix`, `sky_precess`, `sky_altaz_from_equatorial`, `sky_mean_obliquity_degrees`, `sky_radec_from_vector` |
 | observer | `sky_observer_horizon_basis`, `SKY_OBSERVER_BEACON` |
 | Sun | `sky_sun_apparent_position`, `sky_sun_distance_au`, `sky_sun_altitude` |

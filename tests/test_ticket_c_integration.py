@@ -74,6 +74,7 @@ SITES = ("beacon", "arctic", "antarctic")
 #: The cross-compiled units the cross gate must produce objects for.
 CROSS_UNITS = (
     "time",
+    "localtime",
     "coords",
     "observer",
     "sun",

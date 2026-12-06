@@ -26,6 +26,11 @@ is what its source states against the contracts it is written from:
  * /opt/libdragon-src/include/joypad.h declares joypad_get_buttons_pressed as the buttons
    pressed since the joypads were last read, which is the edge the C-down line toggle in
    the frame loop is built on.
+ * /opt/libdragon-src/include/rtc.h declares rtc_init as the bool the boot time-source
+   resolution keeps, rtc_get_source as the hardware source it reads beside it, and
+   rtc_error_str as the name of the RTC_E* outcome; docs/specs/N64P-7-prd.yaml's US-1
+   names the joybus/dd/bb readout and its error_handling_rules keep the ROM off the
+   clock's write side.
 
 These are the kind of change no other gate here would notice: a start altitude
 typed differently still compiles, a discarded dfs_init status still compiles, and
@@ -52,6 +57,15 @@ without a word -- not a rounding of the star origin that the diagnosis found no 
 Every primitive of either shape is still a fill rectangle rather than a point because
 libdragon has no rdpq_point (the same spec constraint).
 
+The N64P-7 structure gates name the frame loop's new stages and branches in order --
+the Start, Z and A pressed-edge branches, the mode-guarded clock poll, the dirty-flag
+sky_recompute_chain call, the view cache refresh and the time-source readout -- on the
+token-order gate the earlier tickets extended, hold those branches to the transition
+edge /opt/libdragon-src/include/joypad.h declares so one press is one job, and pin the
+clock's read side to rom/main.c: the rtc.h and time.h includes, the boot resolution
+that owns them, and SKY_UTC_OFFSET_DEFAULT as the session offset's one default source,
+with rtc.h's write side kept out of every source the ROM is built from.
+
 Run with `python3 -m pytest -q tests/test_rom_source.py` or as part of `make test`.
 """
 
@@ -68,6 +82,8 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 ROM_MAIN = ROOT / "rom" / "main.c"
 STARFIELD_C = ROOT / "src" / "render" / "starfield.c"
+STARFIELD_H = ROOT / "src" / "render" / "starfield.h"
+SKY_HEADER = ROOT / "src" / "sky" / "sky.h"
 PRD = ROOT / "docs" / "specs" / "N64P-3-prd.yaml"
 TOOLS = ROOT / "tools"
 CONSTELLATIONS_JSON = ROOT / "data" / "constellations" / "constellations.lines.json"
@@ -125,6 +141,10 @@ RDPQ_HEADER = _libdragon_header("rdpq.h")
 #: as the buttons pressed since the joypads were last read, and declares the c_down
 #: bitfield of joypad_buttons_t.
 JOYPAD_HEADER = _libdragon_header("joypad.h")
+#: The header the boot time-source resolution is written from: it declares
+#: rtc_init and rtc_get_source, the rtc_source_t sources, and rtc_error_str with
+#: the RTC_E* codes the resolution reports through.
+RTC_HEADER = _libdragon_header("rtc.h")
 ROM_MAKEFILE = ROOT / "rom" / "Makefile"
 
 #: The packer whose output the ROM's constellation loader reads, and the smoke screenshot
@@ -313,24 +333,32 @@ def test_the_rom_opens_the_emulator_debug_channel_the_header_declares() -> None:
 
 @pytest.mark.skipif(not DEBUG_HEADER.is_file(), reason=f"{DEBUG_HEADER} is not installed")
 def test_the_stage_debugf_lines_report_the_startup_counts() -> None:
-    """The five startup counts the ROM keeps in its stage log: how many records the
+    """The startup counts the ROM keeps in its stage log: how many records the
     catalog held, how many of them were above the horizon, how many of the seven
     solar-system bodies bodies_precompute placed and how many of those stood above
     the horizon, how many label anchors label_precompute filled in each of its
-    three tables, and what the first presented frame was worth.  Each debugf must sit
+    three tables, what the first presented frame was worth, and -- since the five
+    precompute stages ride on sky_recompute_chain, which runs once at startup and
+    once per applied time change -- how many times the chain has run and at which
+    applied instant (docs/specs/N64P-7-prd.yaml US-6).  Each debugf must sit
     directly on the stage it reports, so a stage that bails out leaves its line
     unprinted.
 
-    The sixth line allowed here is the N64P-9 per-stage tick timing, which is
-    rate-limited to once per second by the gate the tests below pin; every other
-    frame stays quiet so the startup counts are not buried in per-frame spam.
+    The lines split across the two bodies that run them: main() carries the
+    catalog line, the first-frame line and the N64P-9 per-stage tick timing line,
+    which is rate-limited to once per second by the gate the tests below pin;
+    sky_recompute_chain carries the sky, bodies and label lines of the stages it
+    calls plus its own recompute-count line.  Every other frame stays quiet so
+    the startup counts are not buried in per-frame spam.
     """
     body = _strip_c_comments(_main_body())
     flat = " ".join(body.split())
     calls = _debugf_calls(flat)
-    assert len(calls) == 6, (
+    assert len(calls) == 3, (
         f"rom/main.c logs {len(calls)} stage lines in main(); the only ones allowed are "
-        "the five startup counts and the rate-limited per-second stage timing line"
+        "the catalog and first-frame startup counts and the rate-limited per-second "
+        "stage timing line -- the sky, bodies and label lines ride on "
+        "sky_recompute_chain with the stages they report"
     )
     timing = [call for _, call in calls if "STAGE_LOG_TIMING" in call]
     assert len(timing) == 1, (
@@ -338,72 +366,90 @@ def test_the_stage_debugf_lines_report_the_startup_counts() -> None:
         "measurement gate reads out of the ROM is allowed"
     )
 
-    def stage_call(stage: str, macro: str, counters: tuple[str, ...], before: str) -> None:
-        found = [(offset, call) for offset, call in calls if macro in call]
+    def stage_call(source_calls: list[tuple[int, str]], source: str, stage: str,
+                   macro: str, counters: tuple[str, ...], before: str) -> None:
+        found = [(offset, call) for offset, call in source_calls if macro in call]
         assert len(found) == 1, (
             f"rom/main.c has {len(found)} debugf lines naming {macro} for the {stage} stage"
         )
         offset, call = found[0]
         for counter in counters:
             assert counter in call, f"rom/main.c's {stage} log line does not report {counter}"
-        assert flat[:offset].rstrip().endswith(before), (
+        assert source[:offset].rstrip().endswith(before), (
             f"rom/main.c's {stage} log line does not directly follow {before}, so it "
             "does not report that stage's outcome"
         )
 
-    stage_call("catalog_load", "STAGE_LOG_CATALOG", ("g_star_count",), "catalog_load();")
-    stage_call("sky_precompute", "STAGE_LOG_SKY", ("g_sky_star_count",), "sky_precompute();")
-    stage_call(
-        "bodies_precompute",
-        "STAGE_LOG_BODIES",
-        ("g_body_placed", "g_body_above_horizon"),
-        "bodies_precompute();",
+    stage_call(calls, flat, "catalog_load", "STAGE_LOG_CATALOG", ("g_star_count",),
+               "catalog_load();")
+    stage_call(calls, flat, "first frame", "STAGE_LOG_FIRST_FRAME", ("delta_time",),
+               "if (first_frame) { first_frame = 0;")
+
+    chain = " ".join(_function_body("sky_recompute_chain").split())
+    chain_calls = _debugf_calls(chain)
+    assert len(chain_calls) == 4, (
+        f"rom/main.c's sky_recompute_chain logs {len(chain_calls)} stage lines; the only "
+        "ones allowed are the sky, bodies and label lines of the stages it calls plus "
+        "the recompute-count line US-6 asks for"
     )
+    stage_call(chain_calls, chain, "sky_precompute", "STAGE_LOG_SKY", ("g_sky_star_count",),
+               "sky_precompute();")
+    stage_call(chain_calls, chain, "bodies_precompute", "STAGE_LOG_BODIES",
+               ("g_body_placed", "g_body_above_horizon"), "bodies_precompute();")
     stage_call(
-        "label_precompute",
-        "STAGE_LOG_LABELS",
+        chain_calls, chain, "label_precompute", "STAGE_LOG_LABELS",
         ("STARFIELD_STAR_NAME_COUNT", "STARFIELD_CONSTELLATION_NAME_COUNT", "BODY_COUNT"),
         "label_precompute();",
     )
-    stage_call(
-        "first frame",
-        "STAGE_LOG_FIRST_FRAME",
-        ("delta_time",),
-        "if (first_frame) { first_frame = 0;",
+    recompute = [call for _, call in chain_calls if "STAGE_LOG_RECOMPUTE" in call]
+    assert len(recompute) == 1, (
+        f"rom/main.c has {len(recompute)} recompute lines: exactly the one that reports "
+        "the chain's run count and the applied instant is allowed"
     )
+    for field in ("g_sky_recompute_count", "g_applied_local.year", "g_applied_local.minute"):
+        assert field in recompute[0], (
+            f"rom/main.c's recompute log line does not report {field}, so a run cannot "
+            "confirm the chain ran at most once a minute at the instant it applied"
+        )
 
     for name in ("STAGE_LOG_CATALOG", "STAGE_LOG_SKY", "STAGE_LOG_BODIES",
-                 "STAGE_LOG_LABELS", "STAGE_LOG_FIRST_FRAME"):
+                 "STAGE_LOG_LABELS", "STAGE_LOG_FIRST_FRAME", "STAGE_LOG_RECOMPUTE"):
         assert re.search(rf"#define\s+{name}\s+\"", _MAIN_C), (
             f"rom/main.c uses {name} without defining it as a stage name"
         )
 
 
 def test_no_body_sky_entry_point_runs_in_the_frame_loop() -> None:
-    """The seven bodies are placed once at startup, in bodies_precompute, at the
-    same fixed instant as the stars, and a frame only projects the unit vectors
-    that stage stored through the cached basis (docs/specs/N64P-6-prd.yaml US-1's
-    no-trig-in-the-frame-loop constraint): none of the three body entry points may
-    appear anywhere in main()'s frame loop, and the placement call must sit ahead
-    of the loop, exactly once, so the first frame never projects an unfilled
-    table and no frame ever re-fills it.
+    """The seven bodies are placed by bodies_precompute inside the one recompute
+    chain, at the applied instant as the stars are, and a frame only projects the
+    unit vectors that stage stored through the cached basis (docs/specs/N64P-6-prd.yaml
+    US-1's no-trig-in-the-frame-loop constraint, relaxed by docs/specs/N64P-7-prd.yaml
+    EPIC-4 to recompute-on-time-change): none of the three body entry points may
+    appear anywhere in main()'s frame loop, the placement call appears exactly once
+    in the whole program inside sky_recompute_chain, and the chain is defined ahead
+    of the loop, so the first frame never projects an unfilled table and no idle
+    frame ever re-fills it.
     """
-    main = _strip_c_comments(_main_body())
     loop = _frame_loop()
     for name in ("sky_sun_apparent_position", "sky_moon_altaz", "sky_planet_altaz"):
         assert name not in loop, (
             f"rom/main.c's frame loop calls {name}: body placement belongs to "
-            "bodies_precompute at startup, and a frame may only project the "
-            "vectors that stage stored"
+            "bodies_precompute in the recompute chain, and a frame may only project "
+            "the vectors that stage stored"
         )
-    assert main.count("bodies_precompute();") == 1, (
-        f"rom/main.c calls bodies_precompute() {main.count('bodies_precompute();')} times "
-        "in main(): the body table is filled once at startup, and a second call -- "
-        "inside the frame loop or after it -- would put the body entry points' trig "
-        "where the sky_* name check above cannot see it"
+    code = _strip_c_comments(_MAIN_C)
+    assert code.count("bodies_precompute();") == 1, (
+        f"rom/main.c calls bodies_precompute() {code.count('bodies_precompute();')} times "
+        "in the whole program: the body table is filled by the one recompute chain, and "
+        "a second call -- inside the frame loop or anywhere else -- would put the body "
+        "entry points' trig where the sky_* name check above cannot see it"
     )
-    assert main.index("bodies_precompute();") < main.index("while (1) {"), (
-        "rom/main.c calls bodies_precompute() only after the frame loop starts, "
+    chain = _function_body("sky_recompute_chain")
+    assert chain.count("bodies_precompute();") == 1, (
+        "the one bodies_precompute() call is not inside sky_recompute_chain"
+    )
+    assert code.index("static void sky_recompute_chain(void)") < code.index("while (1) {"), (
+        "rom/main.c defines the recompute chain only after the frame loop starts, "
         "so the first frames would project the never-filled body table"
     )
 
@@ -998,28 +1044,38 @@ def test_the_display_setup_is_the_one_the_diagnosis_left_settled() -> None:
 def test_each_frame_reestablishes_fill_mode_before_the_star_primitives() -> None:
     """rdpq_text_printf draws through its own render pass, so the frame that ran it
     does not leave fill mode and a star colour set up for the next one: the settled
-    frame re-attaches, enters standard mode for the constellation lines, re-enters fill
-    mode, draws the stars, marks the bodies, prints the labels, then writes the frame
-    time and hands the surface over -- in that order, every frame, with each star's fill
-    colour set once, inside the per-star loop and before any primitive of that star is
-    queued, so a disc's rows all carry its own tint and its neighbour keeps its own.
-    The lines come before the stars so the stars overwrite the crossings
-    (docs/specs/N64P-5-prd.yaml's US-4 ordering), the body markers come after the stars
-    and before the readout so the text is never covered by a marker
-    (docs/specs/N64P-6-prd.yaml's US-2 decision), and the labels come after the bodies
-    and before the readout so the readout wins any residual collision with a label
-    (the same spec's US-6 decision)."""
+    frame runs the N64P-7 input branches and recompute stages -- the Start, Z and A
+    pressed-edge branches, the mode-guarded clock poll, the dirty-flag recompute chain
+    and the view cache refresh -- and then re-attaches, enters standard mode for the
+    constellation lines, re-enters fill mode, draws the stars, marks the bodies,
+    prints the labels, writes the time-source readout and hands the surface over --
+    in that order, every frame, with each star's fill colour set once, inside the
+    per-star loop and before any primitive of that star is queued, so a disc's rows
+    all carry its own tint and its neighbour keeps its own.  The branches and stages
+    come ahead of the drawing they feed: the poll and the dirty flag run before the
+    frame's projection, and the recompute gate's cache invalidation is what the
+    refresh acts on (docs/specs/N64P-7-prd.yaml EPIC-4).  The lines come before the
+    stars so the stars overwrite the crossings (docs/specs/N64P-5-prd.yaml's US-4
+    ordering), the body markers come after the stars and before the readout so the
+    text is never covered by a marker (docs/specs/N64P-6-prd.yaml's US-2 decision),
+    and the labels come after the bodies and before the readout so the readout wins
+    any residual collision with a label (the same spec's US-6 decision)."""
     loop = _frame_loop()
     positions = []
-    for token in ("rdpq_attach_clear", "rdpq_set_mode_standard", "draw_constellations()",
+    for token in ("if (pressed.start)", "if (pressed.z)", "if (pressed.a)",
+                  "if (g_ui_mode != UI_MODE_SET_TIME) {\n            sky_clock_poll();",
+                  "if (g_sky_dirty)", "sky_recompute_chain();", "view_cache_refresh();",
+                  "rdpq_attach_clear", "rdpq_set_mode_standard", "draw_constellations()",
                   "rdpq_set_mode_fill", "draw_stars()", "draw_bodies()", "draw_labels()",
-                  "rdpq_text_printf", "rdpq_detach_show"):
-        assert token in loop, f"the frame loop never calls {token}"
+                  "rdpq_text_printf", "g_time_source_name", "rdpq_detach_show"):
+        assert token in loop, f"the frame loop never reaches {token}"
         positions.append(loop.index(token))
     assert positions == sorted(positions), (
-        "the frame loop does not attach, enter standard mode, draw the constellation "
-        "lines, enter fill mode, draw the stars, mark the bodies, print the labels, "
-        f"write the text and show the surface in that order: {positions}"
+        "the frame loop does not run the Start, Z and A pressed-edge branches, the "
+        "mode-guarded clock poll, the dirty-flag recompute chain and the view cache "
+        "refresh, then attach, enter standard mode, draw the constellation lines, "
+        "enter fill mode, draw the stars, mark the bodies, print the labels, write "
+        f"the time-source readout and show the surface in that order: {positions}"
     )
 
     body = _draw_stars_body()
@@ -1443,13 +1499,20 @@ def test_the_measurement_window_is_anchored_at_the_frame_loop_not_at_boot() -> N
         "already been counted into the tick it anchors to"
     )
     startup = [offset for offset, call in _debugf_calls(body[:loop_at])
-               if "STAGE_LOG_CATALOG" in call or "STAGE_LOG_SKY" in call]
-    assert len(startup) == 2, (
-        f"rom/main.c logs {len(startup)} startup stage lines before the frame loop"
+               if "STAGE_LOG_CATALOG" in call]
+    assert len(startup) == 1, (
+        f"rom/main.c logs {len(startup)} startup stage lines before the frame loop; "
+        "the sky, bodies and label lines ride on sky_recompute_chain, which main() "
+        "calls before the loop"
     )
     assert all(offset < anchor.start() for offset in startup), (
         "a startup stage line is logged after the window is anchored, so it can fall "
         "inside a measurement window and interleave with the measurement lines"
+    )
+    assert body.index("sky_recompute_chain();") < anchor.start(), (
+        "the recompute chain runs after the timing window is anchored, so its "
+        "startup stage lines can fall inside a measurement window and interleave "
+        "with the measurement lines"
     )
 
 
@@ -2051,14 +2114,18 @@ def test_the_rom_precesses_each_constellation_endpoint_once_at_startup() -> None
         "the endpoint carries no horizon classification computed from its own altitude"
     )
 
-    main = _strip_c_comments(_main_body())
-    assert main.count("constellation_precompute();") == 1, (
-        "main() does not run constellation_precompute() exactly once"
+    code = _strip_c_comments(_MAIN_C)
+    chain = _function_body("sky_recompute_chain")
+    assert code.count("constellation_precompute();") == 1, (
+        "the whole program does not run constellation_precompute() exactly once"
     )
-    assert main.index("sky_precompute();") < main.index("constellation_precompute();"), (
+    assert chain.count("constellation_precompute();") == 1, (
+        "the one constellation_precompute() call is not inside sky_recompute_chain"
+    )
+    assert chain.index("sky_precompute();") < chain.index("constellation_precompute();"), (
         "the endpoints are precessed before sky_precompute built the instant they precess to"
     )
-    assert main.index("constellation_precompute();") < main.index("while (1) {"), (
+    assert code.index("static void sky_recompute_chain(void)") < code.index("while (1) {"), (
         "constellation_precompute runs inside the frame loop rather than at startup"
     )
 
@@ -2129,12 +2196,12 @@ def test_the_label_anchors_are_precomputed_once_at_startup() -> None:
     star and constellation rows precessed through starfield_label_anchor (the
     same chain endpoint_precompute runs for a segment endpoint), the body anchors
     copied from the unit vectors bodies_precompute stored.  The stage runs exactly
-    once in main(), after sky_precompute built the instant and after
-    bodies_precompute stored the vectors it copies, and before the frame loop --
-    a frame that re-precessed them would pay the same precession and horizon
-    conversion 60 times a second for coordinates the night never moves."""
+    once per run of sky_recompute_chain, after sky_precompute built the instant and
+    after bodies_precompute stored the vectors it copies, and the chain is defined
+    ahead of the frame loop -- a frame that re-precessed them would pay the same
+    precession and horizon conversion 60 times a second for coordinates the night
+    never moves."""
     main_at = _MAIN_C.index("int main(void)")
-    main = _strip_c_comments(_main_body())
 
     for anchor, screen, count in _LABEL_ANCHOR_TABLES:
         for table, is_screen in ((anchor, False), (screen, True)):
@@ -2184,18 +2251,23 @@ def test_the_label_anchors_are_precomputed_once_at_startup() -> None:
         "are built by"
     )
 
-    assert main.count("label_precompute();") == 1, (
-        "main() does not run label_precompute() exactly once"
+    chain = _function_body("sky_recompute_chain")
+    code = _strip_c_comments(_MAIN_C)
+    assert code.count("label_precompute();") == 1, (
+        "the whole program does not run label_precompute() exactly once"
     )
-    assert main.index("sky_precompute();") < main.index("label_precompute();"), (
+    assert chain.count("label_precompute();") == 1, (
+        "the one label_precompute() call is not inside sky_recompute_chain"
+    )
+    assert chain.index("sky_precompute();") < chain.index("label_precompute();"), (
         "the anchors are precomputed before sky_precompute built the instant they "
         "precess to"
     )
-    assert main.index("bodies_precompute();") < main.index("label_precompute();"), (
+    assert chain.index("bodies_precompute();") < chain.index("label_precompute();"), (
         "the body anchors are copied before bodies_precompute stored the vectors "
         "they copy"
     )
-    assert main.index("label_precompute();") < main.index("while (1) {"), (
+    assert code.index("static void sky_recompute_chain(void)") < code.index("while (1) {"), (
         "label_precompute runs inside the frame loop rather than at startup"
     )
 
@@ -2570,14 +2642,16 @@ def test_c_up_advances_one_tier_per_press_through_the_transition_api() -> None:
 
     branch = _c_up_branch()
     assert re.fullmatch(
-        r"\{\s*g_label_tier\s*=\s*\(\s*g_label_tier\s*\+\s*1\s*\)\s*%\s*"
-        r"LABEL_TIER_COUNT\s*;\s*\}",
+        r"\{\s*if\s*\(\s*g_ui_mode\s*!=\s*UI_MODE_SET_TIME\s*\)\s*\{\s*"
+        r"g_label_tier\s*=\s*\(\s*g_label_tier\s*\+\s*1\s*\)\s*%\s*"
+        r"LABEL_TIER_COUNT\s*;\s*\}\s*\}",
         branch,
         re.S,
     ), (
         f"the C-up branch is {branch!r} rather than the three-state modulo of "
-        "g_label_tier over LABEL_TIER_COUNT, so one press does more or less than "
-        "advance exactly one tier"
+        "g_label_tier over LABEL_TIER_COUNT inside the set-time guard that keeps "
+        "the drawn sky unchanged while the set-time screen is open, so one press "
+        "does more or less than advance exactly one tier"
     )
     assert len(re.findall(r"g_label_tier\s*=[^=]", loop)) == 1, (
         "the frame loop writes g_label_tier more than once per frame, so one press "
@@ -3254,13 +3328,15 @@ def test_c_down_flips_the_flag_once_per_press_through_the_transition_api() -> No
 
     branch = _c_down_branch()
     assert re.fullmatch(
-        r"\{\s*g_lines_on\s*=\s*!\s*g_lines_on\s*;\s*g_view_cache_valid\s*=\s*0\s*;\s*\}",
+        r"\{\s*if\s*\(\s*g_ui_mode\s*!=\s*UI_MODE_SET_TIME\s*\)\s*\{\s*"
+        r"g_lines_on\s*=\s*!\s*g_lines_on\s*;\s*g_view_cache_valid\s*=\s*0\s*;\s*\}\s*\}",
         branch,
         re.S,
     ), (
         f"the C-down branch is {branch!r} rather than the flip of g_lines_on plus the view "
-        "cache invalidation the guarded segment projection needs, so one press does more "
-        "than toggle the lines"
+        "cache invalidation the guarded segment projection needs, inside the set-time guard "
+        "that keeps the drawn sky unchanged while the set-time screen is open, so one press "
+        "does more or less than toggle the lines"
     )
     assert len(re.findall(r"joypad_get_buttons_pressed\s*\(", loop)) == 1, (
         "the frame loop reads the transition buttons more than once per frame"
@@ -4222,5 +4298,1393 @@ def test_draw_stars_stacks_a_bigger_star_into_clamped_disc_strips() -> None:
     assert discs > 0, (
         "no size the render layer can report reaches a disc entry, so the disc path above "
         "replayed over an empty set"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The boot time source: which clock the night was built from (N64P-7)
+# ---------------------------------------------------------------------------
+
+
+def _time_source_boot() -> str:
+    """time_source_boot's body, comments stripped: the boot resolution
+    docs/specs/N64P-7-prd.yaml's EPIC-1 names, read whole so the rules below
+    can hold its shape rather than a copy of it."""
+    return _function_body("time_source_boot")
+
+
+@pytest.mark.skipif(not RTC_HEADER.is_file(), reason=f"{RTC_HEADER} is not installed")
+def test_the_rom_resolves_the_time_source_once_at_boot_and_never_writes_the_clock() -> None:
+    """docs/specs/N64P-7-prd.yaml EPIC-1: the cartridge RTC is initialized and
+    read once, at boot and before the night is computed -- rtc_init()'s bool
+    kept beside rtc_get_source(), the outcome named through rtc_error_str --
+    and the clock's write side is never reached.  The PRD's acceptance criteria
+    hold that no RTC write API is called anywhere in rom/main.c, so an applied
+    reading is the clock's and not the ROM's, and a reset returns to the same
+    source."""
+    header = RTC_HEADER.read_text(encoding="utf-8")
+    for declaration in (r"bool\s+rtc_init\s*\(\s*void\s*\)\s*;",
+                        r"rtc_source_t\s+rtc_get_source\s*\(\s*void\s*\)\s*;",
+                        r"const char\s*\*\s*rtc_error_str\s*\(\s*int\s+error\s*\)\s*;"):
+        assert re.search(declaration, header), (
+            f"{RTC_HEADER} no longer declares {declaration!r}, so the boot resolution's "
+            "contract has changed under it"
+        )
+    for source in ("RTC_SOURCE_NONE", "RTC_SOURCE_JOYBUS", "RTC_SOURCE_DD", "RTC_SOURCE_BB"):
+        assert source in header, f"{RTC_HEADER} no longer defines {source}"
+
+    code = _strip_c_comments(_MAIN_C)
+    inits = [match.start() for match in re.finditer(r"\brtc_init\s*\(\s*\)", code)]
+    assert len(inits) == 1, (
+        f"rom/main.c calls rtc_init() {len(inits)} times: the PRD resolves the time "
+        "source once, at boot, and a second init could re-detect a different source "
+        "under a night already computed from the first"
+    )
+    boot = _time_source_boot()
+    assert re.search(r"\brtc_init\s*\(\s*\)", boot), (
+        "the one rtc_init() call is not inside time_source_boot, so the resolution does "
+        "not own the init it reads the source from"
+    )
+    assert re.search(r"\brtc_get_source\s*\(\s*\)", boot), (
+        "time_source_boot does not keep rtc_get_source()'s source beside rtc_init()'s "
+        "bool, so the hardware-versus-software decision is not the PRD's"
+    )
+    assert re.search(r"\brtc_error_str\s*\(", boot), (
+        "time_source_boot does not name its outcome through rtc_error_str, so the stage "
+        "log carries a number instead of the header's own wording"
+    )
+    assert re.search(r"\btime\s*\(\s*NULL\s*\)", boot) and re.search(r"\bgmtime\s*\(", boot), (
+        "time_source_boot does not read the clock as time(NULL) plus gmtime wall-calendar "
+        "fields, the reading docs/specs/N64P-7-prd.yaml's Decision names"
+    )
+    assert re.search(r"\blocaltime\s*\(", code) is None, (
+        "rom/main.c calls localtime(): the PRD's Decision takes the RTC reading as "
+        "time(NULL) plus gmtime under libdragon's newlib hooks, per the ticket's "
+        "'treat the RTC as local time' rule"
+    )
+
+    main_body = _strip_c_comments(_main_body())
+    calls = [match.start() for match in re.finditer(r"\btime_source_boot\s*\(\s*\)\s*;", main_body)]
+    assert len(calls) == 1, (
+        f"main() calls time_source_boot() {len(calls)} times: the resolution runs once, "
+        "before the night is computed"
+    )
+    assert calls[0] < main_body.index("sky_recompute_chain();"), (
+        "time_source_boot runs after the recompute chain, so the night would be "
+        "computed before the source was resolved"
+    )
+
+    for forbidden in ("settimeofday", "rtc_set", "rtc_set_source", "rtc_get"):
+        assert re.search(rf"\b{forbidden}\s*\(", code) is None, (
+            f"rom/main.c calls {forbidden}(): the PRD's acceptance criteria keep the ROM "
+            "off the clock's write side, so the applied reading stays the clock's and a "
+            "reset returns to the same source"
+        )
+
+
+def test_the_rtc_path_fills_g_time_through_the_library_jd_entry_points() -> None:
+    """The RTC branch never calls sky_time_build -- the builder takes calendar
+    parts and the reading arrives as a JD.  It converts the wall reading with
+    skytime_jd_from_local under the session offset and populates struct sky_time
+    through the same downstream path the builder runs: the centuries against the
+    J2000 epoch src/sky/sky.h documents, the GMST and the site's LST, each
+    downcast to float where the per-body layers read them.  The fixed instant
+    stays the one sky_time_build call in the program, guarded by g_fixed_source
+    so an applied RTC reading is not rebuilt over by it, and the reading's year
+    stays inside the library calendar's 1900-2050 accepted-RTC window."""
+    code = _strip_c_comments(_MAIN_C)
+    builds = [match.start() for match in re.finditer(r"\bsky_time_build\s*\(", code)]
+    assert len(builds) == 1, (
+        f"rom/main.c calls sky_time_build {len(builds)} times: the fixed instant is the "
+        "builder's one call and the RTC path fills g_time from the JD instead"
+    )
+    precompute = _function_body("sky_precompute")
+    assert re.search(r"if\s*\(\s*g_fixed_source\s*\)\s*\{[^{}]*sky_time_build", precompute), (
+        "sky_precompute's sky_time_build is not inside the g_fixed_source branch: an "
+        "applied RTC reading would be rebuilt over by the fixed instant"
+    )
+
+    boot = _time_source_boot()
+    assert "sky_time_build" not in boot, (
+        "time_source_boot calls sky_time_build: the builder takes calendar parts, the "
+        "reading arrives as a JD, and a second call would rebuild the night twice"
+    )
+    for entry in ("skytime_jd_from_local", "skytime_julian_centuries",
+                  "skytime_gmst_hours", "skytime_lst_hours"):
+        assert re.search(rf"\b{entry}\s*\(", boot), (
+            f"time_source_boot does not fill g_time through {entry}(), so the RTC "
+            "instant does not follow the library's own downstream path"
+        )
+    assert re.search(r"skytime_julian_centuries\s*\(\s*jd\s*,\s*SKYTIME_J2000_EPOCH_JD\s*\)",
+                     boot), (
+        "the centuries are not taken against the J2000 epoch define, so they are not "
+        "the centuries src/sky/sky.h documents skytime_julian_centuries for"
+    )
+    assert _define_number(_MAIN_C, "SKYTIME_J2000_EPOCH_JD", ROM_MAIN) == 2451545.0
+    sky = SKY_HEADER.read_text(encoding="utf-8")
+    assert "skytime_julian_centuries(jd, 2451545.0)" in sky, (
+        f"{SKY_HEADER} no longer documents the J2000 epoch the define copies"
+    )
+
+    assert _define_number(_MAIN_C, "SKY_RTC_YEAR_MIN", ROM_MAIN) == 1900
+    assert _define_number(_MAIN_C, "SKY_RTC_YEAR_MAX", ROM_MAIN) == 2050
+    assert "1900-2050 for accepted RTC readings" in sky, (
+        f"{SKY_HEADER} no longer names 1900-2050 as the range of accepted RTC readings"
+    )
+    assert re.search(
+        r"local\.year\s*>=\s*SKY_RTC_YEAR_MIN\s*&&\s*local\.year\s*<=\s*SKY_RTC_YEAR_MAX",
+        boot,
+    ), (
+        "time_source_boot does not bound the reading's year by the library calendar's "
+        "range, so an out-of-range cart clock would reach the JD conversion"
+    )
+
+
+def test_the_frame_loop_prints_the_applied_instant_readout_the_prd_names() -> None:
+    """docs/specs/N64P-7-prd.yaml US-1: the applied local date, time, offset and
+    DST state are readable on screen in one short line, and the line names the
+    source -- the hardware source (joybus, dd or bb) when rtc_init() applied a
+    reading, "fixed" when the fallback did.  The line prints inside the reserved
+    readout rectangle below the frame-time readout, which stays the last text
+    written (docs/specs/N64P-6-prd.yaml US-6's decision), and the hardware names
+    come from time_source_name's mapping of rtc.h's three hardware sources."""
+    loop = _frame_loop()
+    readouts = [
+        match for match in re.finditer(
+            r'rdpq_text_printf\(\s*NULL,\s*STARS_FONT_ID,\s*(\d+),\s*(\d+),\s*"([^"]*)"',
+            loop)
+        if "%04d-%02d-%02d" in match.group(3)
+    ]
+    assert len(readouts) == 1, (
+        f"the frame loop prints {len(readouts)} date-carrying readout lines: the PRD "
+        "asks for the applied instant in one short line"
+    )
+    match = readouts[0]
+    x, y, fmt = int(match.group(1)), int(match.group(2)), match.group(3)
+    assert (x, y) == (8, 24), (
+        f"the time-source readout prints at ({x}, {y}), not the (8, 24) below the "
+        "frame-time readout and inside the reserved rectangle src/render/starfield.h "
+        "declares that the N64P-6 clearance gate holds every literal position to"
+    )
+    for token in ("%04d-%02d-%02d", "%02d:%02d", "%+.0f"):
+        assert token in fmt, (
+            f"the readout's format {fmt!r} does not carry {token}, so the applied "
+            "instant is not fully on screen"
+        )
+    assert fmt.count("%s") == 2, (
+        f"the readout's format {fmt!r} carries {fmt.count('%s')} name fields, not the "
+        "two US-1 names the source and the DST state are printed under"
+    )
+    arguments = loop[match.end():match.end() + 500]
+    for state in ("g_time_source_name", "g_applied_local.year", "g_applied_local.month",
+                  "g_applied_local.day", "g_applied_local.hour", "g_applied_local.minute",
+                  "g_applied_offset_hours", "g_applied_dst", '"DST"', '"STD"'):
+        assert state in arguments, (
+            f"the readout's arguments do not carry {state}, so the line does not name "
+            "what the PRD's US-1 asks to be readable on screen"
+        )
+
+    assert loop.index("draw_labels();") < match.start(), (
+        "the time-source readout prints before the label stage, so a label can land "
+        "over it with no later text to win the collision"
+    )
+    frame_time = re.search(
+        r'rdpq_text_printf\(\s*NULL,\s*STARS_FONT_ID,\s*8,\s*12,\s*"%', loop)
+    assert frame_time is not None and frame_time.start() > match.start(), (
+        "the frame-time readout is no longer the last text written after the "
+        "time-source line, so the N64P-6 US-6 decision that the readout wins any "
+        "residual collision with a label no longer holds"
+    )
+    assert match.start() < loop.index("rdpq_detach_show();"), (
+        "the time-source readout prints after the surface is handed over"
+    )
+
+    code = _strip_c_comments(_MAIN_C)
+    start = code.index("static const char *time_source_name(")
+    names = _brace_block(code, code.index("{", start))
+    for source, word in (("RTC_SOURCE_JOYBUS", "joybus"), ("RTC_SOURCE_DD", "dd"),
+                         ("RTC_SOURCE_BB", "bb")):
+        assert re.search(rf'case\s+{source}:\s*return\s+"{word}";', names), (
+            f"time_source_name does not map {source} to the PRD's \"{word}\", so the "
+            "readout cannot name the hardware source US-1 lists"
+        )
+    assert re.search(r'default:\s*return\s+"fixed";', names), (
+        "time_source_name does not fall back to \"fixed\", so a source the PRD does "
+        "not name would print under no name at all"
+    )
+    boot = _time_source_boot()
+    assert '"fixed"' in boot, (
+        "time_source_boot does not open on the \"fixed\" name, so the fallback the "
+        "PRD asks the readout to say is not what it says"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The recompute-on-time-change gate (docs/specs/N64P-7-prd.yaml EPIC-4 / US-6):
+# the five precompute stages behind one named chain, run once at startup and
+# once per dirty flag; the clock poll on its 60-frame counter; and the sky
+# stamp, dirty flag and recompute counter that drive the gate.  What the source
+# can be held to here, because no emulator runs in the host gates: the chain is
+# the one caller of every stage and is defined ahead of the frame loop, the
+# poll's counter gate precedes every clock read inside it, and the flag's only
+# writers are the poll's minute-change apply and the gate's own clear -- so an
+# idle frame reaches neither sky_time_build nor a body position entry point,
+# and one minute change or one edit recomputes the whole chain exactly once.
+# ---------------------------------------------------------------------------
+
+
+def _sky_dirty_branch() -> str:
+    """The whole ``if (g_sky_dirty) { ... }`` branch of the frame loop, comments
+    stripped: everything the recompute gate does in the one frame the flag is
+    set."""
+    loop = _frame_loop()
+    match = re.search(r"if\s*\(\s*g_sky_dirty\s*\)\s*\{", loop)
+    assert match is not None, "the frame loop has no if (g_sky_dirty) branch at all"
+    return _brace_block(loop, loop.index("{", match.start()))
+
+
+def test_the_precompute_chain_is_one_function_called_at_startup_and_behind_the_dirty_flag() -> None:
+    """The five precompute stages ride on one named chain, called once at startup
+    and once per dirty flag -- and nowhere else: each stage call appears exactly
+    once in the whole program, inside sky_recompute_chain, in the order the
+    stages depend on (the instant before the endpoints, the bodies before the
+    anchors that copy their vectors), and the chain is defined ahead of the frame
+    loop, so the first frame never projects an unfilled table.  main() calls the
+    chain exactly twice -- the startup call before the loop and the one inside
+    the if (g_sky_dirty) branch -- the loop itself reaches no stage directly, and
+    the two tables the stages fill by appending or counting are reset per run, so
+    one minute change or one edit recomputes the whole chain exactly once
+    (docs/specs/N64P-7-prd.yaml US-6)."""
+    code = _strip_c_comments(_MAIN_C)
+    loop_at = code.index("while (1) {")
+    chain_at = code.index("static void sky_recompute_chain(void)")
+    assert chain_at < loop_at, (
+        "sky_recompute_chain is not defined before the frame loop, so its "
+        "precompute calls do not precede the first frame"
+    )
+
+    chain = _function_body("sky_recompute_chain")
+    stages = ("sky_precompute();", "constellation_precompute();", "bodies_precompute();",
+              "label_precompute();", "draw_precompute();")
+    positions = []
+    for stage in stages:
+        assert code.count(stage) == 1, (
+            f"rom/main.c calls {stage} {code.count(stage)} times in the whole program: "
+            "the one recompute chain is the only caller, so a minute change or one "
+            "edit recomputes each stage exactly once"
+        )
+        positions.append(chain.index(stage))
+    assert positions == sorted(positions), (
+        f"sky_recompute_chain does not run the five stages in their dependency order: "
+        f"{positions}"
+    )
+
+    assert chain.index("g_sky_star_count = 0;") < chain.index("sky_precompute();"), (
+        "the kept-star table is not reset before the chain's sky stage, so a "
+        "recompute would append the new night onto the old one"
+    )
+    for reset in ("g_body_placed = 0;", "g_body_above_horizon = 0;"):
+        assert chain.index(reset) < chain.index("bodies_precompute();"), (
+            f"{reset} does not precede bodies_precompute, so the chain's body line "
+            "would report the counts of every run before it"
+        )
+
+    main_body = _strip_c_comments(_main_body())
+    main_loop_at = main_body.index("while (1) {")
+    calls = [match.start() for match in
+             re.finditer(r"\bsky_recompute_chain\s*\(\s*\)\s*;", main_body)]
+    assert len(calls) == 2, (
+        f"main() calls sky_recompute_chain() {len(calls)} times: the startup call and "
+        "the one behind the dirty flag are all of them"
+    )
+    assert calls[0] < main_loop_at, (
+        "the startup recompute-chain call does not run before the frame loop"
+    )
+    assert calls[1] > main_loop_at, (
+        "the second sky_recompute_chain() call does not run inside the frame loop"
+    )
+    assert _sky_dirty_branch().count("sky_recompute_chain();") == 1, (
+        "the dirty-flag branch does not run the chain exactly once"
+    )
+
+    loop = _frame_loop()
+    for stage in ("sky_precompute", "constellation_precompute", "bodies_precompute",
+                  "label_precompute", "draw_precompute"):
+        assert re.search(rf"\b{stage}\s*\(", loop) is None, (
+            f"the frame loop reaches {stage} directly, so an idle frame runs a "
+            "precompute stage instead of going through the dirty-flag chain"
+        )
+
+
+def test_the_clock_poll_is_gated_by_the_sixty_frame_counter() -> None:
+    """The poll reads the clock at most once per SKY_CLOCK_POLL_FRAMES frames: the
+    counter gate is the first thing sky_clock_poll does, ahead of the fixed-source
+    guard, the time(NULL)/gmtime read and every conversion, so an idle frame -- and
+    every frame but the polled one -- reaches no clock call at all (the PRD's
+    Decision: the poll runs once per second and never per frame).  The frame loop
+    calls the poll every frame -- paused while the set-time screen is open, so no
+    reading applies over the edit -- and reads no clock of its own, the dirty flag
+    is set in exactly two places, the poll's whole-minute apply and the set-time
+    screen's apply, and cleared in one, the recompute gate, and the stamp moves
+    with the applied minute, so the same minute never goes dirty twice
+    (docs/specs/N64P-7-prd.yaml US-6: view-only actions never set the flag)."""
+    assert re.search(r"#define\s+SKY_CLOCK_POLL_FRAMES\s+60\b", _MAIN_C), (
+        "rom/main.c does not name the clock-poll counter as 60 frames, so the gate "
+        "the PRD's Decision pins has no constant to read"
+    )
+    main_at = _MAIN_C.index("int main(void)")
+    counter = re.search(r"^static\s+uint32_t\s+g_sky_poll_frames\s*;", _MAIN_C, re.M)
+    assert counter is not None, "rom/main.c keeps no file-scope clock-poll counter"
+    assert counter.start() < main_at, "the clock-poll counter is a local of main()"
+
+    poll = _function_body("sky_clock_poll")
+    gate = re.search(r"g_sky_poll_frames\s*\+\+\s*;\s*if\s*\(\s*g_sky_poll_frames\s*<\s*"
+                     r"SKY_CLOCK_POLL_FRAMES\s*\)\s*\{\s*return;\s*\}\s*"
+                     r"g_sky_poll_frames\s*=\s*0\s*;", poll)
+    assert gate is not None, (
+        "sky_clock_poll does not open with the 60-frame counter gate and its reset, "
+        "so the clock would be read every frame"
+    )
+    for read in (r"\btime\s*\(\s*NULL\s*\)", r"\bgmtime\s*\(",
+                 r"\bsky_us_eastern_offset_hours\s*\(", r"\bskytime_\w+\s*\("):
+        found = re.search(read, poll)
+        assert found is not None, f"sky_clock_poll never reaches {read}"
+        assert gate.end() < found.start(), (
+            f"sky_clock_poll reads the clock or converts a reading ({read}) before "
+            "the counter gate, so the poll runs every frame"
+        )
+
+    stamp = re.search(r"if\s*\(\s*minute\s*==\s*g_sky_stamp\s*\)\s*\{\s*return;\s*\}", poll)
+    dirty = re.search(r"g_sky_dirty\s*=\s*1\s*;", poll)
+    assert stamp is not None and dirty is not None, (
+        "sky_clock_poll does not compare the reading's minute key against the sky "
+        "stamp before setting the dirty flag, so every poll would recompute"
+    )
+    assert stamp.start() < dirty.start(), (
+        "the dirty flag is set before the whole-minute stamp comparison, so the "
+        "poll would recompute on every poll of the same minute"
+    )
+    assert re.search(r"g_sky_stamp\s*=\s*minute\s*;", poll), (
+        "the poll does not move the stamp to the minute it applied, so the same "
+        "minute would go dirty again on the next poll"
+    )
+
+    loop = _frame_loop()
+    assert re.search(r"\bsky_clock_poll\s*\(\s*\)\s*;", loop), (
+        "the frame loop does not run the clock poll, so the stamp never sees a "
+        "new minute"
+    )
+    assert loop.index("sky_clock_poll();") < loop.index("if (g_sky_dirty)"), (
+        "the frame loop does not run the clock poll ahead of the dirty-flag branch, "
+        "so the branch would act on the previous frame's flag"
+    )
+    assert re.search(r"\btime\s*\(\s*NULL\s*\)", loop) is None, (
+        "the frame loop reads the clock directly instead of through the "
+        "counter-gated poll"
+    )
+    assert re.search(r"\bgmtime\s*\(", loop) is None, (
+        "the frame loop breaks the clock down directly instead of through the "
+        "counter-gated poll"
+    )
+
+    code = _strip_c_comments(_MAIN_C)
+    assert code.count("g_sky_dirty = 1;") == 2, (
+        f"rom/main.c sets g_sky_dirty in {code.count('g_sky_dirty = 1;')} places: "
+        "the counter-gated poll's minute change and the set-time screen's apply "
+        "are the two setters, and no view-only action sets it"
+    )
+    assert code.count("g_sky_dirty = 0;") == 1, (
+        "the dirty flag is cleared somewhere other than the recompute gate"
+    )
+
+
+def test_the_sky_stamp_dirty_flag_and_recompute_counter_drive_the_gate() -> None:
+    """The gate's state is file-scope: the minute-resolution sky stamp, the dirty
+    flag, the recompute counter and the clock-poll counter are statics declared
+    before main(), the boot resolution pins the stamp to the reading it applies,
+    and the dirty branch runs the chain, rebuilds the tonight list from g_time
+    while the panel is open, clears the flag and invalidates the view cache --
+    with the loop's view_cache_refresh following the branch, so the same frame
+    rebuilds the screen tables from the new vectors (docs/specs/N64P-7-prd.yaml
+    EPIC-4: run the chain once when dirty, then invalidate the view cache)."""
+    code = _strip_c_comments(_MAIN_C)
+    main_at = code.index("int main(void)")
+    for declaration in (r"^static\s+int64_t\s+g_sky_stamp\s*;",
+                        r"^static\s+int\s+g_sky_dirty\s*;",
+                        r"^static\s+int\s+g_sky_recompute_count\s*;",
+                        r"^static\s+uint32_t\s+g_sky_poll_frames\s*;",
+                        r"^static\s+int\s+g_tonight_panel_open\s*;",
+                        r"^static\s+struct\s+star_tonight_list\s+g_tonight_list\s*;"):
+        found = re.search(declaration, code, re.M)
+        assert found is not None, (
+            f"rom/main.c declares no file-scope {declaration!r}, so the recompute "
+            "gate has no state to read"
+        )
+        assert found.start() < main_at, "the recompute state is a local of main()"
+
+    boot = _time_source_boot()
+    assert re.search(r"g_sky_stamp\s*=\s*sky_jd_minute_key\s*\(\s*jd\s*\)\s*;", boot), (
+        "time_source_boot does not pin the sky stamp to the reading it applies, so "
+        "the first poll would go dirty on the boot instant itself"
+    )
+
+    branch = _sky_dirty_branch()
+    chain_at = branch.index("sky_recompute_chain();")
+    clear_at = branch.index("g_sky_dirty = 0;")
+    invalidate_at = branch.index("g_view_cache_valid = 0;")
+    assert chain_at < clear_at < invalidate_at, (
+        "the dirty branch does not run the chain, clear the flag and invalidate the "
+        "view cache in that order, so the flag could outlive the recompute it "
+        "asked for"
+    )
+    assert re.search(
+        r"if\s*\(\s*g_tonight_panel_open\s*\)\s*\{\s*"
+        r"starfield_tonight_build\s*\(\s*&g_time,\s*&SKY_OBSERVER_BEACON,\s*"
+        r"&g_tonight_list\s*\)\s*;\s*\}",
+        branch,
+    ), (
+        "the dirty branch does not rebuild the tonight list from g_time while the "
+        "panel is open, so the list would keep the instant the previous recompute "
+        "gathered it at"
+    )
+
+    loop = _frame_loop()
+    assert loop.index("if (g_sky_dirty)") < loop.index("view_cache_refresh();"), (
+        "the loop's view_cache_refresh does not follow the dirty-flag branch, so "
+        "the invalidated cache would not be rebuilt from the new vectors until a "
+        "later frame"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The set-time screen gate (docs/specs/N64P-7-prd.yaml EPIC-2 / US-3): the
+# pressed-edge Start branch beside the C-down and C-up branches, the file-scope
+# edit state it moves, the D-pad block that edits it, the paused clock poll and
+# frozen stick pan that keep the drawn sky unchanged while the screen is open,
+# the apply that recomputes exactly once and shows the new time in the
+# readout, and the screen's own text.  The no-RTC-write half of US-3 is held
+# for the whole program by the boot resolution's gate above; the gates here
+# hold the set-time paths to it too, because the screen is the one place an
+# edited instant could reach a clock.
+# ---------------------------------------------------------------------------
+
+
+def _start_branch() -> str:
+    """The whole ``if (pressed.start) { ... }`` branch of the frame loop, comments
+    stripped: what one Start press does."""
+    loop = _frame_loop()
+    match = re.search(r"if\s*\(\s*pressed\.start\s*\)\s*\{", loop)
+    assert match is not None, "the frame loop has no if (pressed.start) branch at all"
+    return _brace_block(loop, loop.index("{", match.start()))
+
+
+def test_the_start_branch_opens_and_closes_the_set_time_screen_through_the_transition_api() -> None:
+    """docs/specs/N64P-7-prd.yaml EPIC-2 / US-3: Start opens the set-time screen
+    and Start closes it, through the same pressed-edge reading the C-down and
+    C-up branches use -- the same joypad_get_buttons_pressed snapshot, so one
+    press opens or closes the screen exactly once and a button held through
+    several frames does it once.  The branch is the open/close pair on the UI
+    mode and writes no state of its own: set_time_open seeds the editor,
+    set_time_close applies it, and the recompute gate behind the dirty flag
+    runs the chain in the closing frame."""
+    loop = _frame_loop()
+    snapshot = re.search(
+        r"pressed\s*=\s*joypad_get_buttons_pressed\s*\(\s*JOYPAD_PORT_1\s*\)\s*;", loop)
+    assert snapshot is not None, (
+        "the frame loop reads no joypad_get_buttons_pressed snapshot, so the Start "
+        "branch has no pressed edge to read"
+    )
+    start = _start_branch()
+    assert loop.index("joypad_get_buttons_pressed") < loop.index("if (pressed.start)"), (
+        "the Start branch reads the pressed edge after the snapshot, so one press "
+        "would open or close the screen on a frame that already reported the button "
+        "as held"
+    )
+    assert re.search(
+        r"if\s*\(\s*g_ui_mode\s*==\s*UI_MODE_SKY\s*\)\s*\{\s*"
+        r"set_time_open\s*\(\s*\)\s*;\s*\}\s*"
+        r"else\s+if\s*\(\s*g_ui_mode\s*==\s*UI_MODE_SET_TIME\s*\)\s*\{\s*"
+        r"set_time_close\s*\(\s*\)\s*;\s*\}",
+        start,
+    ), (
+        f"the Start branch is {start!r} rather than the UI_MODE_SKY open and the "
+        "UI_MODE_SET_TIME close, so Start does not open and close the screen"
+    )
+    for token in ("g_sky_dirty", "g_set_time_local", "g_set_time_offset_hours",
+                  "g_applied_local"):
+        assert token not in start, (
+            f"the Start branch writes {token} itself: the open and the apply own "
+            "that state, and a second writer in the branch is a second source of "
+            "truth for the edit"
+        )
+
+
+def test_the_dpad_edits_the_cursor_field_while_the_set_time_screen_is_open() -> None:
+    """The D-pad block edits only while the screen is open: left and right move
+    the cursor across the six fields and wrap over SET_TIME_FIELD_COUNT, up and
+    down move the field under the cursor by one whole step through the library's
+    wrap helpers, on the same pressed-edge snapshot.  The step function is the
+    one caller of the sky_local_step_* family, so the calendar arithmetic stays
+    in src/sky/localtime.c where the host harness proves it (the PRD's EPIC-2:
+    the wrap rules live in the library, not in the emulator)."""
+    loop = _frame_loop()
+    match = re.search(
+        r"if\s*\(\s*g_ui_mode\s*==\s*UI_MODE_SET_TIME\s*\)\s*\{\s*"
+        r"if\s*\(\s*pressed\.d_left\s*\)",
+        loop)
+    assert match is not None, (
+        "the frame loop has no set-time editing block at all, so the D-pad edits "
+        "nothing"
+    )
+    block = _brace_block(loop, loop.index("{", match.start()))
+    assert re.search(r"if\s*\(\s*pressed\.d_left\s*\)\s*\{\s*g_set_time_cursor\s*=", block), (
+        "the editing block does not move the cursor with D-pad left"
+    )
+    assert re.search(r"if\s*\(\s*pressed\.d_right\s*\)\s*\{\s*g_set_time_cursor\s*=", block), (
+        "the editing block does not move the cursor with D-pad right"
+    )
+    assert re.search(
+        r"if\s*\(\s*pressed\.d_up\s*\)\s*\{\s*set_time_step_field\s*\(\s*1\s*\)\s*;\s*\}",
+        block), (
+        "the editing block does not step the field up with D-pad up"
+    )
+    assert re.search(
+        r"if\s*\(\s*pressed\.d_down\s*\)\s*\{\s*set_time_step_field\s*\(\s*-1\s*\)\s*;\s*\}",
+        block), (
+        "the editing block does not step the field down with D-pad down"
+    )
+    assert "SET_TIME_FIELD_COUNT" in block, (
+        "the cursor movement does not wrap over SET_TIME_FIELD_COUNT, so the cursor "
+        "walks off the end of the field list"
+    )
+
+    step = _function_body("set_time_step_field")
+    for call in ("sky_local_step_year", "sky_local_step_month", "sky_local_step_day",
+                 "sky_local_step_hour", "sky_local_step_minute",
+                 "sky_local_step_offset_hours"):
+        assert re.search(rf"\b{call}\s*\(", step), (
+            f"set_time_step_field does not reach {call}, so the field under the "
+            "cursor does not step through the library's wrap helper"
+        )
+
+
+def test_the_set_time_state_is_file_scope_static() -> None:
+    """The mode and the editor's three fields are file-scope statics declared
+    before main(), like every other piece of frame-to-frame state: the mode
+    opens on UI_MODE_SKY and the three UI modes are named, and no local of
+    main() shadows any of them, which would reset the edit every frame."""
+    code = _strip_c_comments(_MAIN_C)
+    main_at = code.index("int main(void)")
+    for declaration in (r"^static\s+int\s+g_ui_mode\s*=\s*UI_MODE_SKY\s*;",
+                        r"^static\s+struct\s+sky_local_time\s+g_set_time_local\s*;",
+                        r"^static\s+float\s+g_set_time_offset_hours\s*;",
+                        r"^static\s+int\s+g_set_time_cursor\s*;"):
+        found = re.search(declaration, code, re.M)
+        assert found is not None, (
+            f"rom/main.c declares no file-scope {declaration!r}, so the set-time "
+            "screen has no state to edit"
+        )
+        assert found.start() < main_at, "the set-time state is a local of main()"
+    for mode in ("UI_MODE_SKY", "UI_MODE_SET_TIME", "UI_MODE_TONIGHT"):
+        assert re.search(rf"#define\s+{mode}\s+\d+", code), (
+            f"rom/main.c does not define {mode}, so the mode state is not the "
+            "sky / set_time / tonight trio EPIC-2 names"
+        )
+    assert re.search(r"\bstruct\s+sky_local_time\s+g_set_time_local\b", code[main_at:]) is None, (
+        "g_set_time_local is also a local of main(), which resets the edit every frame"
+    )
+    assert re.search(r"\bint\s+g_set_time_cursor\b", code[main_at:]) is None, (
+        "g_set_time_cursor is also a local of main(), which resets the cursor every frame"
+    )
+    assert re.search(r"\bfloat\s+g_set_time_offset_hours\b", code[main_at:]) is None, (
+        "g_set_time_offset_hours is also a local of main(), which resets the offset "
+        "every frame"
+    )
+
+
+def test_the_set_time_screen_leaves_the_sky_unchanged_while_it_is_open() -> None:
+    """US-3's first acceptance criterion at source level: the drawn sky is
+    unchanged while the screen is open.  The clock poll is paused, so no reading
+    applies over the edit and no recompute runs; the stick pan is frozen, so a
+    pan moves nothing; opening applies nothing -- no dirty flag, no stamp, no
+    g_time write -- and the editor is seeded from the applied reading and the
+    session offset.  Closing is the one apply: the applied statics move, the
+    instant is built through the library's JD entry points exactly as the boot
+    resolution and the poll build theirs, the stamp moves to the edited
+    instant's minute, and the dirty flag -- set exactly once -- asks the frame
+    loop's gate for exactly one recompute, so the readout, which prints
+    g_applied_local, shows the new time.  Neither path reaches a clock write:
+    the edited instant lives in RAM only and is lost on reset."""
+    loop = _frame_loop()
+
+    poll_guard = re.search(
+        r"if\s*\(\s*g_ui_mode\s*!=\s*UI_MODE_SET_TIME\s*\)\s*\{\s*sky_clock_poll\s*\(\s*\)\s*;\s*\}",
+        loop)
+    assert poll_guard is not None, (
+        "the frame loop does not pause the clock poll while the set-time screen is "
+        "open, so a reading could apply over the edit and recompute the sky while "
+        "it is open"
+    )
+    pan_guard = re.search(
+        r"if\s*\(\s*g_ui_mode\s*!=\s*UI_MODE_SET_TIME\s*\)\s*\{\s*"
+        r"stick_azimuth\s*=\s*stick_delta_degrees\s*\(\s*inputs\.stick_x,\s*delta_time\s*\)\s*;\s*"
+        r"stick_altitude\s*=\s*stick_delta_degrees\s*\(\s*inputs\.stick_y,\s*delta_time\s*\)\s*;\s*\}",
+        loop)
+    assert pan_guard is not None, (
+        "the frame loop does not freeze the stick pan while the set-time screen is "
+        "open, so a pan would move the drawn sky while it is open"
+    )
+
+    open_body = _function_body("set_time_open")
+    assert re.search(r"g_set_time_local\s*=\s*g_applied_local\s*;", open_body), (
+        "set_time_open does not seed the editor from the applied reading, so the "
+        "screen would not open on what is applied"
+    )
+    assert re.search(r"g_set_time_offset_hours\s*=\s*g_session_offset_hours\s*;", open_body), (
+        "set_time_open does not seed the editor from the session offset"
+    )
+    assert re.search(r"g_ui_mode\s*=\s*UI_MODE_SET_TIME\s*;", open_body), (
+        "set_time_open does not move the mode to UI_MODE_SET_TIME"
+    )
+    for token in ("g_sky_dirty", "g_sky_stamp", "g_time.", "skytime_"):
+        assert token not in open_body, (
+            f"set_time_open reaches {token}: opening the screen must apply nothing, "
+            "so no recompute can run while it is open"
+        )
+
+    close_body = _function_body("set_time_close")
+    assert re.search(r"g_applied_local\s*=\s*g_set_time_local\s*;", close_body), (
+        "set_time_close does not apply the edited reading to g_applied_local, so the "
+        "readout would not show the new time"
+    )
+    assert re.search(r"g_session_offset_hours\s*=\s*g_set_time_offset_hours\s*;", close_body), (
+        "set_time_close does not apply the edited offset to the session offset"
+    )
+    assert re.search(r"\bskytime_jd_from_local\s*\(", close_body), (
+        "set_time_close does not build the edited instant through "
+        "skytime_jd_from_local, so the applied JD would not be the library's"
+    )
+    assert re.search(r"g_sky_stamp\s*=\s*sky_jd_minute_key\s*\(\s*jd\s*\)\s*;", close_body), (
+        "set_time_close does not move the sky stamp to the edited instant's minute, "
+        "so the next poll would go dirty on the instant the screen applied"
+    )
+    assert close_body.count("g_sky_dirty = 1;") == 1, (
+        "set_time_close does not set the dirty flag exactly once, so closing the "
+        "screen would not recompute exactly once"
+    )
+    assert re.search(r"g_ui_mode\s*=\s*UI_MODE_SKY\s*;", close_body), (
+        "set_time_close does not return the mode to UI_MODE_SKY"
+    )
+    for body in (open_body, close_body):
+        for token in ("rtc_set", "rtc_set_source", "rtc_get", "settimeofday"):
+            assert re.search(rf"\b{token}\s*\(", body) is None, (
+                f"the set-time screen reaches {token}(): US-3 keeps the ROM off the "
+                "clock's write side, so an edited instant is lost on reset"
+            )
+
+
+def test_the_c_toggles_are_inert_while_the_set_time_screen_is_open() -> None:
+    """US-3's first acceptance criterion's other half, for the two sky toggles:
+    the drawn sky is unchanged while the screen is open.  The C-down and C-up
+    branches are the frame loop's only writers of the drawn sky's toggles --
+    g_lines_on plus the view-cache invalidation behind it, and the label tier --
+    so a press over the edit would change visible lines or labels on the sky
+    still drawn behind the screen.  Both branches therefore guard their write
+    with ``g_ui_mode != UI_MODE_SET_TIME``, and the write happens inside that
+    guard and nowhere else in the branch."""
+    for name, branch, write in (("C-down", _c_down_branch(), "g_lines_on"),
+                                ("C-up", _c_up_branch(), "g_label_tier")):
+        guard = re.search(
+            r"if\s*\(\s*g_ui_mode\s*!=\s*UI_MODE_SET_TIME\s*\)\s*\{", branch)
+        assert guard is not None, (
+            f"the {name} branch is not guarded on the set-time mode, so pressing "
+            "that button while the set-time screen is open changes the drawn sky "
+            "(US-3: the sky is unchanged while the screen is open)"
+        )
+        guarded = _brace_block(branch, branch.index("{", guard.start()))
+        assert re.search(rf"\b{write}\b", guarded), (
+            f"the {name} branch's set-time guard does not contain the {write} "
+            "write, so the guard does not gate the toggle"
+        )
+        assert not re.search(rf"\b{write}\b", branch.replace(guarded, "", 1)), (
+            f"the {name} branch writes {write} outside the set-time guard, so the "
+            "toggle still reaches the drawn sky while the screen is open"
+        )
+
+
+def test_the_set_time_screen_shows_the_edited_fields_offset_and_dst() -> None:
+    """US-3's screen content: the edited local fields, the field under the
+    cursor, the session offset with its provenance -- build default or session
+    override -- and the DST state and applied offset the edited reading will
+    get, read from the library's own rule and not restated.  The screen prints
+    in the text stage between the labels and the readouts, so the readouts stay
+    the last text written and the applied instant stays readable beside the
+    edit, and every line starts below the reserved readout rectangle's bottom
+    bound src/render/starfield.h declares, so the screen and the readouts never
+    share a pixel."""
+    draw = _function_body("draw_set_time_screen")
+    for field in ("g_set_time_local.year", "g_set_time_local.month", "g_set_time_local.day",
+                  "g_set_time_local.hour", "g_set_time_local.minute"):
+        assert field in draw, (
+            f"the set-time screen does not show {field}, so the edited local fields "
+            "are not fully on screen"
+        )
+    assert "g_set_time_offset_hours" in draw, (
+        "the set-time screen does not show the edited session offset"
+    )
+    assert "SKY_UTC_OFFSET_DEFAULT" in draw, (
+        "the set-time screen does not compare the offset with the build default, so "
+        "it cannot name the offset's provenance"
+    )
+    assert re.search(r"sky_us_eastern_offset_hours\s*\(\s*&g_set_time_local\s*\)", draw), (
+        "the set-time screen does not read the DST state of the edited reading from "
+        "the library's own rule"
+    )
+    assert "SKY_DST_OFFSET_HOURS" in draw, (
+        "the set-time screen does not name the DST offset it applies, so the applied "
+        "offset is not on screen"
+    )
+
+    loop = _frame_loop()
+    call = re.search(
+        r"if\s*\(\s*g_ui_mode\s*==\s*UI_MODE_SET_TIME\s*\)\s*\{\s*"
+        r"draw_set_time_screen\s*\(\s*\)\s*;\s*\}",
+        loop)
+    assert call is not None, (
+        "the frame loop does not draw the set-time screen while the screen is open"
+    )
+    assert loop.index("draw_labels();") < call.start(), (
+        "the set-time screen prints before the label stage, so a label can land "
+        "over it with no later text to win the collision"
+    )
+    readout = re.search(r'rdpq_text_printf\(\s*NULL,\s*STARS_FONT_ID,\s*8,\s*24,', loop)
+    assert readout is not None, "the frame loop prints no time-source readout at all"
+    assert call.end() < readout.start(), (
+        "the set-time screen prints after the time-source readout, so the readout "
+        "is no longer the last text written"
+    )
+
+    bound = _define_number(STARFIELD_H.read_text(encoding="utf-8"),
+                           "STARFIELD_LABEL_RESERVED_MAX_Y", STARFIELD_H)
+    panel = re.search(
+        r"rdpq_fill_rectangle\(\s*([0-9.]+)f?\s*,\s*([0-9.]+)f?\s*,\s*"
+        r"([0-9.]+)f?\s*,\s*([0-9.]+)f?\s*\)",
+        draw)
+    assert panel is not None, "the set-time screen draws no background panel"
+    assert float(panel.group(2)) > bound, (
+        f"the panel starts at y {panel.group(2)}, inside the reserved readout "
+        f"rectangle's band below y {bound:g}, so the screen and the readouts share pixels"
+    )
+    for baseline in re.findall(
+            r"rdpq_text_printf\(\s*NULL,\s*STARS_FONT_ID,\s*\d+,\s*(\d+),", draw):
+        assert int(baseline) > bound, (
+            f"the screen prints a line at baseline {baseline}, inside the reserved "
+            f"readout rectangle's band below y {bound:g}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# The tonight panel gate (docs/specs/N64P-7-prd.yaml EPIC-3 / US-5): the
+# pressed-edge Z and A branches beside Start, the open/close pair that gathers
+# the list once on open and leaves the drawn sky alone, the aim that writes
+# g_view through starfield_view_aim and nothing else, the list that is built
+# on open and on recompute while open but never per frame, the panel's rows
+# and its empty-list reason line inside a reserved rectangle below the
+# readouts, and the D-pad cursor move with its paging.  The gathering's own
+# rules -- the gate, the ordering, the cap and the compass names -- are held
+# by the render harness over src/render/starfield.c; what these gates hold is
+# the ROM's wiring to them.
+# ---------------------------------------------------------------------------
+
+
+def _z_branch() -> str:
+    """The whole ``if (pressed.z) { ... }`` branch of the frame loop, comments
+    stripped: what one Z press does."""
+    loop = _frame_loop()
+    match = re.search(r"if\s*\(\s*pressed\.z\s*\)\s*\{", loop)
+    assert match is not None, "the frame loop has no if (pressed.z) branch at all"
+    return _brace_block(loop, loop.index("{", match.start()))
+
+
+def _a_branch() -> str:
+    """The whole ``if (pressed.a) { ... }`` branch of the frame loop, comments
+    stripped: what one A press does."""
+    loop = _frame_loop()
+    match = re.search(r"if\s*\(\s*pressed\.a\s*\)\s*\{", loop)
+    assert match is not None, "the frame loop has no if (pressed.a) branch at all"
+    return _brace_block(loop, loop.index("{", match.start()))
+
+
+def _tonight_dpad_block() -> str:
+    """The ``if (g_ui_mode == UI_MODE_TONIGHT) { ... }`` D-pad block of the
+    frame loop, comments stripped: what the D-pad does while the panel is
+    open."""
+    loop = _frame_loop()
+    match = re.search(
+        r"if\s*\(\s*g_ui_mode\s*==\s*UI_MODE_TONIGHT\s*\)\s*\{\s*"
+        r"if\s*\(\s*pressed\.d_up\s*\)", loop)
+    assert match is not None, (
+        "the frame loop has no tonight D-pad block at all, so the list's "
+        "cursor moves on nothing"
+    )
+    return _brace_block(loop, loop.index("{", match.start()))
+
+
+def test_the_z_branch_opens_and_closes_the_tonight_panel_without_disturbing_the_field() -> None:
+    """docs/specs/N64P-7-prd.yaml EPIC-3 / US-5: Z toggles the tonight panel
+    beside Start, on the same joypad_get_buttons_pressed snapshot the C-down,
+    C-up and Start branches read, so one press opens or closes the panel
+    exactly once and a button held through several frames does it once.  The
+    branch is the open/close pair on the UI mode and writes no state of its
+    own: tonight_open gathers the list once and tonight_close shuts it, and
+    neither touches the look direction, the view cache, the sky stamp or the
+    dirty flag -- the star field keeps drawing behind the panel exactly as it
+    drew before the press, which is also why no mode gate may wrap the star
+    or body draw stages."""
+    loop = _frame_loop()
+    start = re.search(r"if\s*\(\s*pressed\.start\s*\)\s*\{", loop)
+    z = re.search(r"if\s*\(\s*pressed\.z\s*\)\s*\{", loop)
+    assert start is not None and z is not None, (
+        "the frame loop has no Start or Z branch at all"
+    )
+    assert loop.index("joypad_get_buttons_pressed") < z.start(), (
+        "the Z branch reads the pressed edge before the snapshot, so one press "
+        "would toggle on a frame that already reported the button as held"
+    )
+    assert start.start() < z.start(), (
+        "the Z branch does not sit beside the Start branch, so the two "
+        "open/close controls are not in the documented frame-loop order"
+    )
+
+    branch = _z_branch()
+    assert re.search(
+        r"if\s*\(\s*g_ui_mode\s*==\s*UI_MODE_SKY\s*\)\s*\{\s*"
+        r"tonight_open\s*\(\s*\)\s*;\s*\}\s*"
+        r"else\s+if\s*\(\s*g_ui_mode\s*==\s*UI_MODE_TONIGHT\s*\)\s*\{\s*"
+        r"tonight_close\s*\(\s*\)\s*;\s*\}",
+        branch,
+    ), (
+        f"the Z branch is {branch!r} rather than the UI_MODE_SKY open and the "
+        "UI_MODE_TONIGHT close, so Z does not toggle the tonight panel"
+    )
+    for token in ("g_sky_dirty", "g_sky_stamp", "g_time", "g_view",
+                  "starfield_tonight_build"):
+        assert token not in branch, (
+            f"the Z branch reaches {token} itself: the open and the close own "
+            "the panel's state, and a sky or view write in the toggle branch "
+            "is the disturbance US-5 rules out"
+        )
+
+    open_body = _function_body("tonight_open")
+    close_body = _function_body("tonight_close")
+    assert re.search(
+        r"starfield_tonight_build\s*\(\s*&g_time,\s*&SKY_OBSERVER_BEACON,\s*"
+        r"&g_tonight_list\s*\)\s*;", open_body), (
+        "tonight_open does not gather the list through "
+        "starfield_tonight_build(&g_time, &SKY_OBSERVER_BEACON, "
+        "&g_tonight_list), so the panel would open on a list the open never "
+        "built"
+    )
+    for body, name, mode, flag in ((open_body, "open", "UI_MODE_TONIGHT", "1"),
+                                   (close_body, "close", "UI_MODE_SKY", "0")):
+        assert re.search(rf"g_tonight_panel_open\s*=\s*{flag}\s*;", body), (
+            f"tonight_{name} does not move g_tonight_panel_open with the mode, "
+            "so the recompute gate and the panel would disagree about whether "
+            "it is open"
+        )
+        assert re.search(rf"g_ui_mode\s*=\s*{mode}\s*;", body), (
+            f"tonight_{name} does not move the mode to {mode}"
+        )
+        for token in ("g_view", "g_view_cache_valid", "g_sky_dirty", "g_sky_stamp"):
+            assert token not in body, (
+                f"tonight_{name} writes {token}: the panel is an overlay on the "
+                "drawn field, and the toggle must leave the sky and the view "
+                "exactly as they were"
+            )
+        assert re.search(r"g_time\s*\.\s*\w+\s*=", body) is None, (
+            f"tonight_{name} writes g_time: the gathering reads the applied "
+            "instant, it never moves it"
+        )
+    assert re.search(r"g_tonight_cursor\s*=\s*0\s*;", open_body), (
+        "tonight_open does not reset the cursor, so a reopened panel would "
+        "select the row the last visit left on it"
+    )
+    assert re.search(r"g_tonight_page\s*=\s*0\s*;", open_body), (
+        "tonight_open does not reset the page, so a reopened panel could open "
+        "mid-list on a page the new list never reached"
+    )
+
+    code = _strip_c_comments(_MAIN_C)
+    for call in ("tonight_open();", "tonight_close();"):
+        assert code.count(call) == 1, (
+            f"rom/main.c calls {call} {code.count(call)} times: the Z branch is "
+            "the one caller of each, and a second caller is a second toggle"
+        )
+    assert re.search(r"if\s*\(\s*g_ui_mode[^)]*\)\s*\{\s*draw_stars\s*\(", loop) is None, (
+        "the frame loop gates draw_stars on the UI mode: the star field must "
+        "keep drawing behind the open panel, which is what Z toggles over it"
+    )
+
+
+def test_the_a_branch_aims_the_view_through_starfield_view_aim_and_nothing_else() -> None:
+    """docs/specs/N64P-7-prd.yaml EPIC-3 / US-5: A turns the view to the
+    selected entry -- the entry's own altitude and azimuth into g_view through
+    starfield_view_aim, the render layer's aim helper that keeps the documented
+    view ranges -- and invalidates the view cache so the field recentres on it
+    in the same frame.  It sits beside the Z branch in the documented order
+    (Start, then Z, then A), acts only while the panel is open on a list that
+    holds a row, and is the view-only action US-6 names: it never writes the
+    sky stamp or the dirty flag, so aiming never triggers a recompute.  And it
+    is the only selection write to g_view in the program: no line of rom/main.c
+    assigns a view field directly, and starfield_view_aim is called exactly
+    once, in this branch."""
+    loop = _frame_loop()
+    start = re.search(r"if\s*\(\s*pressed\.start\s*\)\s*\{", loop)
+    z = re.search(r"if\s*\(\s*pressed\.z\s*\)\s*\{", loop)
+    a = re.search(r"if\s*\(\s*pressed\.a\s*\)\s*\{", loop)
+    assert start is not None and z is not None and a is not None, (
+        "the frame loop has no Start, Z or A branch at all"
+    )
+    assert loop.index("joypad_get_buttons_pressed") < a.start(), (
+        "the A branch reads the pressed edge before the snapshot, so one press "
+        "would aim on a frame that already reported the button as held"
+    )
+    assert start.start() < z.start() < a.start(), (
+        "the A branch does not sit in the documented frame-loop order beside "
+        "Start and Z"
+    )
+
+    branch = _a_branch()
+    assert re.search(
+        r"g_ui_mode\s*==\s*UI_MODE_TONIGHT\s*&&\s*g_tonight_list\.count\s*>\s*0",
+        branch), (
+        f"the A branch is {branch!r} rather than the panel-open and non-empty "
+        "list it acts on, so A could aim at a selection the panel does not show"
+    )
+    assert re.search(
+        r"starfield_view_aim\s*\(\s*entry->altitude_degrees\s*,\s*"
+        r"entry->azimuth_degrees\s*,\s*&g_view\s*\)\s*;",
+        branch), (
+        "the A branch does not aim g_view at the selected entry's own altitude "
+        "and azimuth through starfield_view_aim, so the field would not "
+        "recentre on the selection"
+    )
+    assert re.search(r"g_view_cache_valid\s*=\s*0\s*;", branch), (
+        "the A branch does not invalidate the view cache, so the aimed view "
+        "would not re-project the field until some later action moved it"
+    )
+    for token in ("g_sky_dirty", "g_sky_stamp"):
+        assert token not in branch, (
+            f"the A branch writes {token}: aiming is a view-only action "
+            "(docs/specs/N64P-7-prd.yaml US-6), and a dirty write would make "
+            "one press recompute the sky"
+        )
+
+    code = _strip_c_comments(_MAIN_C)
+    assert code.count("starfield_view_aim") == 1, (
+        f"rom/main.c reaches starfield_view_aim {code.count('starfield_view_aim')} "
+        "times: the A branch is the one selection write to g_view, and a second "
+        "caller is a second aim path the gate cannot see"
+    )
+    assert re.search(r"g_view\s*\.\s*(azimuth|altitude)_degrees\s*=(?!=)", code) is None, (
+        "rom/main.c assigns a g_view field directly: the look direction moves "
+        "only through starfield_apply_view and starfield_view_aim, the two "
+        "helpers that keep the documented view ranges"
+    )
+
+
+def test_the_tonight_list_is_built_on_open_and_on_recompute_never_per_frame() -> None:
+    """docs/specs/N64P-7-prd.yaml EPIC-3 / US-5 and EPIC-4: the list is built
+    by starfield_tonight_build in exactly two places -- once by tonight_open,
+    the open path, and once by the recompute gate's rebuild while the panel is
+    open, so the list reflects the newest applied instant -- and nowhere else:
+    the frame loop's only occurrence is the one inside the dirty-flag branch,
+    behind the flag and behind g_tonight_panel_open, so an idle frame with the
+    panel open reaches no gathering call, and the Z branch reaches the builder
+    only through tonight_open.  The list is the static g_tonight_list the
+    builder was given, never a copy or a table the precompute chain reads."""
+    code = _strip_c_comments(_MAIN_C)
+    assert code.count("starfield_tonight_build(") == 2, (
+        f"rom/main.c calls starfield_tonight_build {code.count('starfield_tonight_build(')} "
+        "times: tonight_open's build on the open path and the recompute gate's "
+        "rebuild while the panel is open are the two, and a third caller -- or "
+        "one in the frame loop's ungated path -- builds the list per frame"
+    )
+
+    open_body = _function_body("tonight_open")
+    assert open_body.count("starfield_tonight_build(") == 1, (
+        "tonight_open does not build the list exactly once, so the open path "
+        "either skips the gather or gathers it twice"
+    )
+    assert code.index("static void tonight_open(void)") < code.index("int main(void)"), (
+        "tonight_open is not defined ahead of main(), so the Z branch would "
+        "call it before the file has seen it"
+    )
+
+    dirty = _sky_dirty_branch()
+    assert dirty.count("starfield_tonight_build(") == 1, (
+        "the dirty-flag branch does not rebuild the tonight list exactly once"
+    )
+    assert re.search(
+        r"if\s*\(\s*g_tonight_panel_open\s*\)\s*\{\s*"
+        r"starfield_tonight_build\s*\(\s*&g_time,\s*&SKY_OBSERVER_BEACON,\s*"
+        r"&g_tonight_list\s*\)\s*;\s*\}",
+        dirty), (
+        "the recompute gate does not rebuild the list into g_tonight_list "
+        "while the panel is open, so the list would keep the instant the "
+        "previous build gathered it at"
+    )
+
+    loop = _frame_loop()
+    assert loop.count("starfield_tonight_build(") == 1, (
+        "the frame loop reaches starfield_tonight_build more than once: the "
+        "dirty branch's rebuild is the one occurrence a frame may have"
+    )
+    assert loop.replace(dirty, "").count("starfield_tonight_build(") == 0, (
+        "the frame loop calls starfield_tonight_build outside the dirty-flag "
+        "branch: an idle frame with the panel open would gather the list every "
+        "frame instead of only when the sky recomputes"
+    )
+    assert "starfield_tonight_build" not in _z_branch(), (
+        "the Z branch calls starfield_tonight_build itself instead of through "
+        "tonight_open, so the open path and the toggle branch build separately"
+    )
+
+
+def test_the_tonight_panel_draws_the_cursor_row_and_the_empty_list_reason() -> None:
+    """docs/specs/N64P-7-prd.yaml EPIC-3 / US-5: the panel is the existing
+    rdpq text stage's -- one opaque reserved rectangle and one line per entry
+    -- inside a rectangle that never reaches into the reserved readout band
+    the frame-time and time-source readouts own, with the name, the compass
+    point and the whole-degree altitude of each row and the cursor marker on
+    the selected one.  An empty list draws the builder's reason string in
+    place of rows, never a blank panel: the count-of-zero branch prints
+    g_tonight_list.reason and returns before the row loop.  The stage prints
+    after the labels and before the readouts, so the readouts stay the last
+    text written and win any residual collision."""
+    draw = _function_body("draw_tonight_panel")
+
+    reason = re.search(
+        r"if\s*\(\s*g_tonight_list\.count\s*<=\s*0\s*\)\s*\{[^{}]*\}", draw)
+    assert reason is not None, (
+        "draw_tonight_panel has no count-of-zero branch, so an empty list "
+        "would draw a blank panel instead of the builder's reason"
+    )
+    assert "g_tonight_list.reason" in reason.group(0), (
+        "the empty-list branch does not print g_tonight_list.reason, so the "
+        "panel would show no deterministic reason string"
+    )
+    assert re.search(r"return\s*;", reason.group(0)), (
+        "the empty-list branch does not return before the row loop, so the "
+        "reason line and rows could both print on one frame"
+    )
+
+    assert '"%s%-15s %s %3d deg"' in draw, (
+        "draw_tonight_panel does not print the row format -- cursor marker, "
+        "name, compass point and whole-degree altitude -- the US-5 rows are"
+    )
+    for field in ("entry->name", "entry->direction", "(int)entry->altitude_degrees"):
+        assert field in draw, (
+            f"the panel's rows do not print {field}, so a row is missing the "
+            "name, the compass point or the integer altitude of its entry"
+        )
+    assert re.search(r"index\s*==\s*g_tonight_cursor\s*\?\s*\"> \"\s*:\s*\"  \"", draw), (
+        "the panel does not mark the cursor's row, so the selection is not "
+        "visible on the list"
+    )
+    assert "g_tonight_page" in draw and "TONIGHT_PANEL_VISIBLE_ROWS" in draw, (
+        "the panel does not walk the page's window of TONIGHT_PANEL_VISIBLE_ROWS "
+        "rows, so a list longer than the rectangle would walk off the panel"
+    )
+
+    bound = _define_number(STARFIELD_H.read_text(encoding="utf-8"),
+                           "STARFIELD_LABEL_RESERVED_MAX_Y", STARFIELD_H)
+    for name in ("TONIGHT_PANEL_Y0", "TONIGHT_PANEL_HEADER_Y", "TONIGHT_PANEL_ROW_Y0"):
+        value = _define_number(_MAIN_C, name, ROM_MAIN)
+        assert value > bound, (
+            f"rom/main.c places the panel at {name} {value:g}, inside the "
+            f"reserved readout rectangle's band below y {bound:g}, so the panel "
+            "and the readouts share pixels"
+        )
+    last_row = (_define_number(_MAIN_C, "TONIGHT_PANEL_ROW_Y0", ROM_MAIN)
+                + (int(_define_number(_MAIN_C, "TONIGHT_PANEL_VISIBLE_ROWS", ROM_MAIN)) - 1)
+                * _define_number(_MAIN_C, "TONIGHT_PANEL_ROW_PITCH", ROM_MAIN))
+    assert _define_number(_MAIN_C, "TONIGHT_PANEL_Y1", ROM_MAIN) > last_row, (
+        "the panel's rectangle does not reach below its last visible row's "
+        "baseline, so the bottom row would print off the panel"
+    )
+
+    loop = _frame_loop()
+    call = re.search(
+        r"if\s*\(\s*g_ui_mode\s*==\s*UI_MODE_TONIGHT\s*\)\s*\{\s*"
+        r"draw_tonight_panel\s*\(\s*\)\s*;\s*\}",
+        loop)
+    assert call is not None, (
+        "the frame loop does not draw the tonight panel while the panel is open"
+    )
+    assert loop.index("draw_labels();") < call.start(), (
+        "the tonight panel prints before the label stage, so a label can land "
+        "over it with no later text to win the collision"
+    )
+    for readout in (r'rdpq_text_printf\(\s*NULL,\s*STARS_FONT_ID,\s*8,\s*24,',
+                    r'rdpq_text_printf\(\s*NULL,\s*STARS_FONT_ID,\s*8,\s*12,'):
+        found = re.search(readout, loop)
+        assert found is not None, "the frame loop prints no readout line at all"
+        assert call.end() < found.start(), (
+            "the tonight panel prints after a readout, so the readout is no "
+            "longer the last text written"
+        )
+
+
+def test_the_tonight_dpad_moves_the_cursor_and_pages_the_window() -> None:
+    """docs/specs/N64P-7-prd.yaml EPIC-3 / US-5: the D-pad moves the list's
+    cursor while the panel is open -- up and down one row per press on the
+    same pressed-edge snapshot as every other branch -- and pages the window
+    when the list runs longer than the visible rows, so the cursor is always a
+    row the panel shows marked.  The paging and the clamping are one fit
+    function, called after every move and after the recompute gate's rebuild,
+    because a rebuild can shrink the count under a cursor that stood near its
+    end; it clamps at both list ends, keeps the cursor inside the page's
+    window, never pages past the last window the list can show, and parks both
+    numbers at zero on an empty list.  The cursor, the page and the visible-row
+    count are file-scope statics and defines before main(), and the visible
+    rows are fewer than the list's capacity, which is what makes paging
+    reachable at all."""
+    block = _tonight_dpad_block()
+    assert re.search(r"if\s*\(\s*pressed\.d_up\s*\)\s*\{\s*"
+                     r"g_tonight_cursor--\s*;\s*"
+                     r"tonight_fit_cursor\s*\(\s*\)\s*;\s*\}", block), (
+        "the tonight D-pad block does not move the cursor up one row per press "
+        "and fit it, so D-pad up does not walk the selection"
+    )
+    assert re.search(r"if\s*\(\s*pressed\.d_down\s*\)\s*\{\s*"
+                     r"g_tonight_cursor\+\+\s*;\s*"
+                     r"tonight_fit_cursor\s*\(\s*\)\s*;\s*\}", block), (
+        "the tonight D-pad block does not move the cursor down one row per "
+        "press and fit it, so D-pad down does not walk the selection"
+    )
+    assert "pressed.d_left" not in block and "pressed.d_right" not in block, (
+        "the tonight D-pad block reads the horizontal edges: the list pages "
+        "and walks vertically, and the left/right cursor move belongs to the "
+        "set-time editor alone"
+    )
+
+    fit = _function_body("tonight_fit_cursor")
+    assert re.search(r"if\s*\(\s*count\s*<=\s*0\s*\)\s*\{[^{}]*\}", fit), (
+        "tonight_fit_cursor has no empty-list branch, so an empty list would "
+        "leave the cursor and page pointing at rows that do not exist"
+    )
+    assert re.search(r"g_tonight_cursor\s*>\s*count\s*-\s*1", fit), (
+        "tonight_fit_cursor does not clamp the cursor at the list's last row"
+    )
+    assert "TONIGHT_PANEL_VISIBLE_ROWS" in fit, (
+        "tonight_fit_cursor does not page over TONIGHT_PANEL_VISIBLE_ROWS, so "
+        "a list longer than the window would walk the cursor off the panel"
+    )
+    assert re.search(r"g_tonight_page\s*>\s*last_page", fit), (
+        "tonight_fit_cursor does not clamp the page at the last window the "
+        "list can show, so a shrunk list could leave the panel on empty rows"
+    )
+
+    dirty = _sky_dirty_branch()
+    assert re.search(r"tonight_fit_cursor\s*\(\s*\)\s*;", dirty), (
+        "the recompute gate does not fit the cursor and page after the "
+        "rebuild, so a rebuild that shrank the list would leave the cursor "
+        "past its end until the next D-pad press"
+    )
+
+    code = _strip_c_comments(_MAIN_C)
+    main_at = code.index("int main(void)")
+    for declaration in (r"^static\s+int\s+g_tonight_cursor\s*;",
+                        r"^static\s+int\s+g_tonight_page\s*;"):
+        found = re.search(declaration, code, re.M)
+        assert found is not None, (
+            f"rom/main.c declares no file-scope {declaration!r}, so the panel's "
+            "selection state is a local of main() and resets every frame"
+        )
+        assert found.start() < main_at, "the tonight selection state is a local of main()"
+    visible = int(_define_number(_MAIN_C, "TONIGHT_PANEL_VISIBLE_ROWS", ROM_MAIN))
+    capacity = int(_define_number(STARFIELD_H.read_text(encoding="utf-8"),
+                                  "STARFIELD_TONIGHT_CAPACITY", STARFIELD_H))
+    assert visible < capacity, (
+        f"TONIGHT_PANEL_VISIBLE_ROWS is {visible}, not fewer than the list's "
+        f"capacity {capacity}, so the list never exceeds the window and the "
+        "paging the PRD names is unreachable"
+    )
+    assert visible >= 1, (
+        "TONIGHT_PANEL_VISIBLE_ROWS is under one row, so the panel would show "
+        "no entries at all"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The N64P-7 source gates the bead rom-source-gates extends: the frame loop's
+# new stages and branches named in order (the token-order gate above carries
+# them), the pressed-edge one-flip-per-press pattern for Start, Z and A read
+# from joypad.h, the rtc.h / time.h includes confined to rom/main.c, no RTC
+# write symbol anywhere in the ROM's sources, and the SKY_UTC_OFFSET_DEFAULT
+# define read by the ROM.  sky_recompute_chain as the named precompute wrapper
+# called at startup and from the dirty-flag block is held by the recompute
+# gate above, whose two calls the token-order gate names among the stages.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not JOYPAD_HEADER.is_file(), reason=f"{JOYPAD_HEADER} is not installed")
+def test_the_start_z_and_a_branches_read_the_pressed_edge_joypad_h_declares() -> None:
+    """docs/specs/N64P-7-prd.yaml EPIC-2 / US-3 and EPIC-3 / US-5: Start, Z and A
+    each act once per press because the frame loop reads them from the transition
+    edge /opt/libdragon-src/include/joypad.h declares -- joypad_get_buttons_pressed
+    reports the buttons that went from released to pressed since the joypads were
+    last read, and joypad_buttons_t carries the a, z and start bits the branches
+    condition on.  One snapshot per frame, taken after joypad_poll and ahead of all
+    three branches, is what makes one press one flip: a button held through several
+    frames reports as held rather than as pressed on the later frames, so the
+    branches fire once.  A branch rewritten on the level-based reads --
+    joypad_get_buttons, joypad_get_buttons_held or joypad_get_buttons_released --
+    fires on every frame of the hold instead, which is the regression this gate
+    fails on."""
+    header = JOYPAD_HEADER.read_text(encoding="utf-8")
+    assert re.search(r"joypad_buttons_t\s+joypad_get_buttons_pressed\s*\(\s*"
+                     r"joypad_port_t\s+\w+\s*\)\s*;", header), (
+        f"{JOYPAD_HEADER} does not declare joypad_get_buttons_pressed returning "
+        "joypad_buttons_t"
+    )
+    assert "buttons that were pressed since the last" in header, (
+        f"{JOYPAD_HEADER} no longer documents joypad_get_buttons_pressed as the "
+        "transition read, which is what makes one press one flip"
+    )
+    buttons = header[header.index("typedef union joypad_buttons_u"):]
+    buttons = buttons[:buttons.index("joypad_buttons_t;")]
+    for bit in ("a", "z", "start"):
+        assert re.search(rf"unsigned\s+{bit}\s*:\s*1\s*;", buttons), (
+            f"{JOYPAD_HEADER} no longer declares the {bit} bit of joypad_buttons_t, "
+            "so the branch that reads it has no pressed edge to condition on"
+        )
+
+    loop = _frame_loop()
+    assert len(re.findall(r"joypad_get_buttons_pressed\s*\(", loop)) == 1, (
+        "the frame loop reads the transition buttons more than once per frame, so "
+        "the branches no longer share the one snapshot the one-flip-per-press "
+        "pattern is built on"
+    )
+    assert loop.index("joypad_poll();") < loop.index("joypad_get_buttons_pressed"), (
+        "the transition read comes before joypad_poll, so the branches would read "
+        "the previous frame's edge rather than this frame's"
+    )
+    for button in ("start", "z", "a"):
+        branch = re.search(rf"if\s*\(\s*pressed\.{button}\s*\)\s*\{{", loop)
+        assert branch is not None, (
+            f"the frame loop has no if (pressed.{button}) branch, so the {button} "
+            "button acts on nothing"
+        )
+        assert loop.index("joypad_get_buttons_pressed") < branch.start(), (
+            f"the {button} branch reads the pressed edge after the snapshot, so one "
+            "press would act on a frame that already reported the button as held"
+        )
+    for level in ("joypad_get_buttons_held", "joypad_get_buttons_released",
+                  "joypad_get_buttons"):
+        assert re.search(rf"\b{level}\s*\(", loop) is None, (
+            f"the frame loop reads the level-based {level}, which cannot tell a new "
+            "press from a held button: the branch would fire on every frame of the "
+            "hold instead of once per press"
+        )
+
+
+def test_the_rtc_and_time_includes_are_confined_to_rom_main_c() -> None:
+    """The clock the boot resolution reads is named by two headers -- rtc.h the
+    init/source/error API and time.h the time()/gmtime() reading beside it -- and
+    both includes live in rom/main.c alone: no src/ library file pulls a console
+    clock header (the library's own gate in tests/test_c_source_rules.py forbids
+    the OS and console headers there, which is what keeps src/sky host-testable),
+    and no other ROM file reaches the clock behind time_source_boot's back.  A
+    second includer is a second reader of a clock the PRD resolves once."""
+    sources = sorted([*ROOT.glob("rom/**/*.c"), *ROOT.glob("rom/**/*.h"),
+                      *ROOT.glob("src/**/*.c"), *ROOT.glob("src/**/*.h")])
+    assert ROM_MAIN in sources, "the gate does not see rom/main.c, so the rule is vacuous"
+    for path in sources:
+        text = path.read_text(encoding="utf-8")
+        for header in ("rtc.h", "time.h"):
+            included = re.search(rf'#\s*include\s*[<"]{re.escape(header)}[>"]', text)
+            if included is not None:
+                assert path == ROM_MAIN, (
+                    f"{path} includes {header}: the clock headers belong to the boot "
+                    "resolution in rom/main.c alone"
+                )
+    for header in ("rtc.h", "time.h"):
+        assert re.search(rf"#\s*include\s*<\s*{re.escape(header)}\s*>", _MAIN_C), (
+            f"rom/main.c no longer includes {header}, so the clock headers are "
+            "confined to the one file that does not include them"
+        )
+
+
+@pytest.mark.skipif(not RTC_HEADER.is_file(), reason=f"{RTC_HEADER} is not installed")
+def test_no_rtc_write_symbol_appears_in_any_rom_source() -> None:
+    """docs/specs/N64P-7-prd.yaml's error_handling_rules keep the ROM off the
+    clock's write side -- no settimeofday, no rtc_set_source, no RTC write API --
+    so an applied reading is the clock's and not the ROM's, a reset returns to the
+    same source, and the set-time screen's edit lives in RAM only.  The write side
+    is read out of rtc.h rather than restated here: every rtc_ function the header
+    declares whose name carries a setter, plus the settimeofday hook the header
+    names as the POSIX write path rtc_init installs.  None of them appears as a
+    call in any source the ROM is built from -- rom/main.c's boot resolution, a
+    src/ library file, or one of their headers -- and the boot resolution's gate
+    above holds rom/main.c to the same rule for the whole program."""
+    header = RTC_HEADER.read_text(encoding="utf-8")
+    writers = sorted(set(re.findall(r"\b(rtc_set\w*)\s*\(", header)))
+    assert writers, f"{RTC_HEADER} declares no rtc_set* write API, so this gate is vacuous"
+    assert "settimeofday" in header, (
+        f"{RTC_HEADER} no longer names the settimeofday hook rtc_init installs, so "
+        "the PRD's write-side list has no POSIX half to read"
+    )
+    writers.append("settimeofday")
+
+    sources = sorted([*ROOT.glob("rom/**/*.c"), *ROOT.glob("rom/**/*.h"),
+                      *ROOT.glob("src/**/*.c"), *ROOT.glob("src/**/*.h")])
+    assert ROM_MAIN in sources, "the gate does not see rom/main.c, so the rule is vacuous"
+    for path in sources:
+        code = _strip_c_comments(path.read_text(encoding="utf-8"))
+        for writer in writers:
+            assert re.search(rf"\b{writer}\s*\(", code) is None, (
+                f"{path} calls {writer}(): the PRD keeps the ROM off the clock's "
+                "write side, so an applied reading stays the clock's and the "
+                "set-time screen's edit lives in RAM only"
+            )
+
+
+def test_the_utc_offset_default_define_is_read_by_the_session_offset() -> None:
+    """N64P-7's Decision: the session's default UTC offset has one source,
+    SKY_UTC_OFFSET_DEFAULT -- the define the rom/Makefile knob feeds as
+    -DSKY_UTC_OFFSET_DEFAULT, carried by the #ifndef fallback that gives the
+    default build its -5 for a compile that never saw the Makefile.  The gate
+    reads the define's number out of rom/main.c rather than restating it, keeps
+    the fallback inside the real-world UTC offset band, and holds the
+    session-offset static to the define as its initialiser: the set-time screen
+    overrides the session offset in RAM only, never the define, and a session
+    offset that opens on a second literal is a default the knob does not move.
+    The knob's own stamps and the Makefile's default number are held by
+    tests/test_utc_offset_knob.py; what this gate adds is that the ROM reads the
+    define."""
+    fallback = re.search(
+        r"#\s*ifndef\s+SKY_UTC_OFFSET_DEFAULT\s*\n\s*"
+        r"#\s*define\s+SKY_UTC_OFFSET_DEFAULT\s*\(\s*(-?[0-9.]+)f?\s*\)\s*\n\s*#\s*endif",
+        _MAIN_C,
+    )
+    assert fallback is not None, (
+        "rom/main.c does not carry the #ifndef SKY_UTC_OFFSET_DEFAULT fallback, so "
+        "a compile that never saw rom/Makefile would have no default session offset"
+    )
+    value = float(fallback.group(1))
+    assert -12.0 <= value <= 14.0, (
+        f"the SKY_UTC_OFFSET_DEFAULT fallback is {value} hours, outside the "
+        "real-world UTC offset band, so the default build's session offset is not "
+        "an offset any site keeps"
+    )
+    assert re.search(
+        r"static\s+float\s+g_session_offset_hours\s*=\s*SKY_UTC_OFFSET_DEFAULT\s*;",
+        _MAIN_C,
+    ), (
+        "the session offset does not open on SKY_UTC_OFFSET_DEFAULT, so the define "
+        "is not the one default-offset source the set-time screen overrides in RAM "
+        "only"
     )
 

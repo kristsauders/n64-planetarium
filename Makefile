@@ -68,8 +68,9 @@ VECTOR_DIR := tests/vectors
 # harness itself writes its worst-error report under build/.
 CC ?= gcc
 HOST_CFLAGS := -std=c99 -Wall -Wextra -Werror -O2
-SKY_SRCS := src/sky/time.c src/sky/coords.c src/sky/observer.c src/sky/sun.c \
-src/sky/moon.c src/sky/planets.c src/sky/twilight.c
+SKY_SRCS := src/sky/time.c src/sky/localtime.c src/sky/coords.c \
+src/sky/observer.c src/sky/sun.c src/sky/moon.c src/sky/planets.c \
+src/sky/twilight.c
 C_HARNESS_SOURCES := $(SKY_SRCS) tests/c/main.c
 C_BUILD_DIR := build/c
 C_HARNESS_OBJECTS := $(addprefix $(C_BUILD_DIR)/,$(addsuffix .o,$(notdir $(basename $(C_HARNESS_SOURCES)))))
@@ -302,9 +303,9 @@ test-c:
 # with $(CROSS_FLAGS) into $(CROSS_BUILD_DIR), link the ELF with the compiler
 # driver and -lm --no-undefined, then fail on any symbol nm -u still reports.
 # The stub calls one entry point per area (time, coords, sun, moon, planets,
-# twilight, observer) and keeps every argument and result volatile: -O2 folds
-# constant arguments and drops unused results, and a stub that folded away would
-# link nothing and prove nothing.
+# twilight, observer, localtime) and keeps every argument and result volatile:
+# -O2 folds constant arguments and drops unused results, and a stub that folded
+# away would link nothing and prove nothing.
 cross:
 	@set -e; \
 	$(CROSS_PROBE); \
@@ -354,6 +355,7 @@ cross:
 	'    struct sky_state helio;' \
 	'    struct sky_geocentric geo;' \
 	'    struct sky_horizon_basis basis;' \
+	'    struct sky_local_time local;' \
 	'    volatile float ra;' \
 	'    volatile float dec;' \
 	'    volatile float degrees;' \
@@ -364,6 +366,8 @@ cross:
 	'    volatile float distance;' \
 	'    volatile const char *phase;' \
 	'    volatile const char *twilight;' \
+	'    volatile float offset;' \
+	'    volatile double jd;' \
 	'' \
 	'    ra = 6.5f;' \
 	'    dec = 24.0f;' \
@@ -410,8 +414,18 @@ cross:
 	'    /* twilight (src/sky/twilight.c) */' \
 	'    twilight = sky_twilight_class(degrees);' \
 	'' \
+	'    /* localtime (src/sky/localtime.c) */' \
+	'    local.year = 2026;' \
+	'    local.month = 11;' \
+	'    local.day = 29;' \
+	'    local.hour = 22;' \
+	'    local.minute = 0;' \
+	'    local.second = 0;' \
+	'    offset = sky_us_eastern_offset_hours(&local);' \
+	'    jd = skytime_jd_from_local(&local, -5.0f);' \
+	'' \
 	'    /* the volatile results are also summed so no store is dead */' \
-	'    if (sidereal + axis + angle + distance != 0.0f) {' \
+	'    if (sidereal + axis + angle + distance + offset + jd != 0.0f) {' \
 	'        return phase == twilight ? 0 : 0;' \
 	'    }' \
 	'    return 0;' \

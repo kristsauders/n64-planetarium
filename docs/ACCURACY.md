@@ -522,10 +522,15 @@ fails.
 | `src/sky/twilight.c` | `file scope` | `SKY_TWILIGHT_NAUTICAL_LIMIT`: −12 deg, the nautical/astronomical rung |
 | `src/sky/twilight.c` | `file scope` | `SKY_TWILIGHT_ASTRONOMICAL_LIMIT`: −18 deg, the last fixed point a class is decided against |
 | `src/sky/twilight.c` | `sky_twilight_class` | `altitude_degrees`: the float32 altitude promoted to double so the rung is compared, not the store, that decided it |
+| `src/sky/localtime.c` | `skytime_jd_from_local` | `skytime_jd_from_local` returns double: a 2.46e6 Julian date built from local wall time, JD spacing at 2.4e6 |
+| `src/sky/localtime.c` | `skytime_jd_from_local` | `utc_seconds`: the UTC seconds of the reading, whose offset term a float32 cannot hold |
+| `src/sky/localtime.c` | `skytime_jd_from_local` | `day_shift`: the whole-day carry, the floor in the double seconds domain the JD is built in |
+| `src/sky/localtime.c` | `skytime_jd_from_local` | `seconds_of_day`: the carried seconds of the UTC day, the fraction added to the 2.46e6-day JD |
 | `src/sky/sky.h` | `file scope` | `skytime_jd_from_utc` returns double: a 2.46e6 Julian date holding 40 microseconds |
 | `src/sky/sky.h` | `file scope` | `skytime_julian_centuries` returns double: T at 1e-12 |
 | `src/sky/sky.h` | `file scope` | `skytime_gmst_hours` returns double: the sidereal sum before the 24-hour wrap |
 | `src/sky/sky.h` | `file scope` | `skytime_lst_hours` returns double: the same sum with Beacon's longitude added |
+| `src/sky/sky.h` | `file scope` | `skytime_jd_from_local` returns double: the local-to-UTC Julian date, 40 microseconds of it |
 | `src/sky/sky.h` | `skytime_julian_centuries` | `jd` (prototype parameter): the date to measure |
 | `src/sky/sky.h` | `skytime_julian_centuries` | `epoch_jd` (prototype parameter): the epoch to measure about |
 | `src/sky/sky.h` | `skytime_gmst_hours` | `jd` (prototype parameter): the double-only time interface's argument |
