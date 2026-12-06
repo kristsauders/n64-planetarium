@@ -200,8 +200,10 @@ def colour_run(tmp_path_factory: pytest.TempPathFactory) -> dict[str, object]:
     """Build and run tests/c/star_colour_main.c once per session over the packed catalog.
 
     The objects land under the names `make test-c` already uses for the render layer
-    (starfield.o, coords.o, time.o, observer.o) so the gate compiles the same translation
-    units the console render layer is made of, with the same flags.
+    (starfield.o, coords.o, time.o, observer.o, sun.o, moon.o, planets.o) so the gate
+    compiles the same translation units the console render layer is made of, with the
+    same flags; the three body units are there because starfield.c now gathers the
+    bodies into the tonight list.
     """
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     catalog = _stage_catalog(BUILD_DIR)
@@ -210,6 +212,9 @@ def colour_run(tmp_path_factory: pytest.TempPathFactory) -> dict[str, object]:
         (ROOT / "src" / "sky" / "coords.c", BUILD_DIR / "coords.o"),
         (ROOT / "src" / "sky" / "time.c", BUILD_DIR / "time.o"),
         (ROOT / "src" / "sky" / "observer.c", BUILD_DIR / "observer.o"),
+        (ROOT / "src" / "sky" / "sun.c", BUILD_DIR / "sun.o"),
+        (ROOT / "src" / "sky" / "moon.c", BUILD_DIR / "moon.o"),
+        (ROOT / "src" / "sky" / "planets.c", BUILD_DIR / "planets.o"),
         (STAR_COLOUR_MAIN_C, BUILD_DIR / "star_colour_main.o"),
     )
     for source, object_file in units:

@@ -244,10 +244,13 @@ def test_the_knob_leaves_the_runtime_c_down_toggle_in_place():
     alone (tests/test_rom_source.py pins the stage it gates and what it must not gate)."""
     loop = _frame_loop(_MAIN_C)
     assert re.search(
-        r"if\s*\(\s*pressed\.c_down\s*\)\s*\{\s*g_lines_on\s*=\s*!\s*g_lines_on\s*;",
+        r"if\s*\(\s*pressed\.c_down\s*\)\s*\{\s*"
+        r"if\s*\(\s*g_ui_mode\s*!=\s*UI_MODE_SET_TIME\s*\)\s*\{\s*"
+        r"g_lines_on\s*=\s*!\s*g_lines_on\s*;",
         loop,
         re.S,
-    ), "the C-down branch no longer flips g_lines_on on its first statement"
+    ), ("the C-down branch no longer flips g_lines_on inside its set-time guard, "
+        "which keeps the drawn sky unchanged while the set-time screen is open")
     assert re.search(r"if\s*\(\s*g_lines_on\s*\)\s*\{", loop), (
         "the frame no longer gates the line stage on g_lines_on"
     )

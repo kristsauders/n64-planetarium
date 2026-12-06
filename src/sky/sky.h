@@ -41,6 +41,10 @@
  *   2050, i.e. 1900-01-01 through 2050-01-01 inclusive (the window the
  *   committed Keplerian element table was fitted to, JD 2415020.5 through
  *   2469807.5).
+ * RANGE local time: the calendar fields of struct sky_local_time are a local
+ *   wall-clock reading at the observing site, not UTC: the year is 2000-2040
+ *   for set-time edits and 1900-2050 for accepted RTC readings, month 1-12,
+ *   day a real day of that month, hour 0-23, minute and second 0-59.
  * ------------------------------------------------------------------------- */
 
 /* Site the sky is computed for.  Longitude is east-positive, so Beacon, NY is
@@ -64,6 +68,21 @@ struct sky_time {
     double t_centuries;
     float gmst_hours; /* Greenwich mean sidereal time, [0, 24) hours. */
     float lst_hours;  /* Local mean sidereal time, [0, 24) hours. */
+};
+
+/* One local wall-clock reading: the date and time a person reads on a clock
+ * at the observing site, which skytime_jd_from_local converts to the UTC
+ * Julian date the sky model works on.
+ * RANGE local time: the fields are a wall-clock reading -- year 2000-2040 for
+ * set-time edits and 1900-2050 for accepted RTC readings, month 1-12, day a
+ * real day of that month, hour 0-23, minute and second 0-59. */
+struct sky_local_time {
+    int year;
+    int month;
+    int day;
+    int hour;
+    int minute;
+    int second;
 };
 
 struct sky_radec {
@@ -182,6 +201,51 @@ float skytime_normalize_hours(float hours);
 void sky_time_build(int year, int month, int day, int hour, int minute,
                     int second, const struct sky_observer *observer,
                     struct sky_time *out_time);
+
+/* ---------------------------------------------------------------------------
+ * Local wall-clock time (src/sky/localtime.c).  The clock-to-model step: the
+ * US Eastern offsets and the local-to-UTC Julian date, with the 2026-2030 DST
+ * rule (02:00 local on the second Sunday of March to 02:00 local on the first
+ * Sunday of November) derived from the calendar itself, never a timezone
+ * database, and the documented fall-back fold and spring-forward gap policies.
+ * ------------------------------------------------------------------------- */
+
+/* The US Eastern offset from UTC for a local wall-clock reading: -4.0f inside
+ * the DST window and -5.0f everywhere else.
+ * RANGE local time: local obeys the struct sky_local_time ranges. */
+float sky_us_eastern_offset_hours(const struct sky_local_time *local);
+
+/* Stays double: JD spacing -- a float32 Julian date near 2.4e6 resolves
+ * 0.25 day, hours of error -- and the UTC seconds this builds are the 1e-12
+ * argument of the time setup downstream.  The applied offset is -4.0f inside
+ * the DST window whatever base_offset_hours says, and base_offset_hours
+ * everywhere else, so a session override is honoured.
+ * RANGE local time: local obeys the struct sky_local_time ranges.
+ * RANGE finite angles: base_offset_hours, the offset in hours applied when
+ * DST is off, must be finite. */
+double skytime_jd_from_local(const struct sky_local_time *local,
+                             float base_offset_hours);
+
+/* The set-time editor's field steps: each steps one field of local by whole
+ * steps -- one D-pad press is one step -- and wraps it inside the field's
+ * documented range, carrying into the next larger field when it rolls over
+ * (minute into hour, hour into day, day into month, month into year), and
+ * the year wraps inside the 2000-2040 edit range.  The year and month steps
+ * clamp the day to the new month's length; the second field is never touched.
+ * RANGE local time: local obeys the struct sky_local_time ranges; steps is
+ * the number of whole steps to move, each in the field's own unit. */
+void sky_local_step_year(struct sky_local_time *local, int steps);
+void sky_local_step_month(struct sky_local_time *local, int steps);
+void sky_local_step_day(struct sky_local_time *local, int steps);
+void sky_local_step_hour(struct sky_local_time *local, int steps);
+void sky_local_step_minute(struct sky_local_time *local, int steps);
+
+/* Steps the session UTC offset by whole hours and clamps it to the civil
+ * offset range, UTC-12 to UTC+14: an offset is clamped, never wrapped, and a
+ * whole-hour step keeps whole hours whole.
+ * RANGE finite angles: hours must be finite; steps is the number of whole
+ * hours to move. */
+float sky_local_step_offset_hours(float hours, int steps);
 
 /* ---------------------------------------------------------------------------
  * Coordinates and math wrappers (src/sky/coords.c).  The frame spine and the

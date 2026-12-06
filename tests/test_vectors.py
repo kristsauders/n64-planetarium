@@ -34,6 +34,15 @@ five tolerance tables declare one band entry for every field the JSON header car
 and no entry for a field the JSON does not carry, which also bands every cross-check
 field; and the calendar components it declares are exactly the 20 instants it declares
 jd values for, in the same order as the records.
+
+The local-time family (``model_outputs.json``'s ``localtime`` block and the
+header's ``SkyLocaltime`` table) is held to its own contract: the readings cover
+every 2026-2030 DST boundary -- noon the day before each transition Sunday and
+01:59, 02:00 and 02:01 on it -- plus the fixed fallback instant as a Beacon
+local reading and readings outside the rule window; every record matches the
+Python reference's offset, DST flag and Julian date within the band the block
+declares; the fold and gap rows follow the policies the rule states; and the
+header's struct table, label array and JD tolerance define echo the block.
 """
 
 from __future__ import annotations
@@ -46,7 +55,7 @@ import re
 import shutil
 import subprocess
 import sys
-from datetime import timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -71,6 +80,7 @@ import generate_vectors as vectors  # noqa: E402
 from skymodel import (  # noqa: E402
     catalog,
     coordinates,
+    localtime,
     observer,
     planets,
     precision,
@@ -81,14 +91,21 @@ from skymodel import (  # noqa: E402
 ISO_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 FIXED_DECIMAL_PATTERN = re.compile(r"^-?\d+\.\d{6}$")
 INTEGER_VALUE_KEYS = {
+    "day",
     "decimals",
+    "hour",
     "hr",
     "instant_count",
     "instants",
+    "minute",
+    "month",
     "planets",
+    "record_count",
     "schema",
+    "second",
     "star_count",
     "stars",
+    "year",
 }
 
 RECORD_BLOCKS = ("gmst_hours", "instant", "jd", "lst_hours", "moon", "planets", "stars", "sun")
@@ -481,8 +498,10 @@ def test_committed_numbers_are_canonical_fixed_decimals():
             if FIXED_DECIMAL_PATTERN.match(value):
                 seen += 1
                 continue
-            assert value in {"true", "false"}, f"{path.relative_to(ROOT)}: {line}"
-            raise AssertionError(f"{path.relative_to(ROOT)}: not a fixed 6-decimal value: {line}")
+            if value not in {"true", "false"}:
+                raise AssertionError(
+                    f"{path.relative_to(ROOT)}: not a fixed 6-decimal value: {line}"
+                )
         expected = 4 if path == INSTANTS_PATH else 1000
         assert seen >= expected, f"{path.relative_to(ROOT)}: only {seen} committed numbers"
         text = path.read_text(encoding="utf-8")
@@ -569,13 +588,16 @@ MANDATORY_HRS = {
     2061: "Betelgeuse",
 }
 
-#: How many fixed-decimal numbers one record commits, and how many the
+#: How many fixed-decimal numbers one record commits, how many the
 #: ``model_outputs.json`` header commits (its 28 tolerance bands plus the 4
-#: observer numbers).  Pinned so a field added to or dropped from a record, or a
-#: band added to or dropped from the contract, shows up as a count the test
-#: refuses.
+#: observer numbers), and how many the ``localtime`` block commits (the base
+#: offset, the family's JD tolerance band, and the offset plus Julian date of
+#: each of its 45 readings).  Pinned so a field added to or dropped from a
+#: record, or a band added to or dropped from the contract, shows up as a count
+#: the test refuses.
 RECORD_NUMBERS = 308
 HEADER_NUMBERS = 32
+LOCALTIME_NUMBERS = 92
 
 
 def _entry_label(value: object, index: int) -> str:
@@ -823,7 +845,7 @@ def test_vectors_schema_and_counts(instants_document, outputs_document):
     assert checked == 20 * (2 + 50 + 8)
 
     numbers = _json_numbers(outputs_document)
-    assert numbers == 20 * RECORD_NUMBERS + HEADER_NUMBERS, numbers
+    assert numbers == 20 * RECORD_NUMBERS + HEADER_NUMBERS + LOCALTIME_NUMBERS, numbers
     assert _json_numbers(instants_document) == 4, instants_document
 
 
@@ -876,7 +898,10 @@ def test_required_instant_and_bright_stars_present(instants_document, outputs_do
 def test_vector_float_precision_is_fixed():
     """Every committed number carries exactly the documented 6 fixed decimals."""
     assert _load(MODEL_OUTPUTS_PATH)["format"]["decimals"] == vectors.FLOAT_DECIMALS == 6
-    expected_tokens = {INSTANTS_PATH: 4, MODEL_OUTPUTS_PATH: 20 * RECORD_NUMBERS + HEADER_NUMBERS}
+    expected_tokens = {
+        INSTANTS_PATH: 4,
+        MODEL_OUTPUTS_PATH: 20 * RECORD_NUMBERS + HEADER_NUMBERS + LOCALTIME_NUMBERS,
+    }
     for path, expected in expected_tokens.items():
         text = path.read_text(encoding="utf-8")
         tokens = _fixed_decimal_tokens(text)
@@ -968,6 +993,10 @@ static const double probe_numbers[] = {
     SKY_SITE_XCHECK_ARCTIC_MOON_PARALLAX_DEGREES[3],
     SKY_SITE_XCHECK_ANTARCTIC_STARS_ALTITUDE_DEGREES[SKY_VECTORS_STAR_COUNT - 1],
     SKY_SITE_XCHECK_ARCTIC_PLANETS_DISTANCE_AU[2 * SKY_VECTORS_PLANET_COUNT + 1],
+    SKY_LOCALTIMES[0].jd,
+    SKY_LOCALTIMES[SKY_LOCALTIME_COUNT - 1].offset_hours,
+    SKY_LOCALTIME_BASE_OFFSET_HOURS,
+    SKY_LOCALTIME_JD_TOLERANCE_DAYS,
 };
 static const int probe_counts[] = {
     SKY_VECTORS_SCHEMA,
@@ -984,6 +1013,9 @@ static const int probe_counts[] = {
     sizeof(SKY_SITE_XCHECK_SITES) / sizeof(SkySite),
     SKY_SITE_XCHECK_SITES[0].latitude_degrees > 0,
     SKY_SITE_XCHECK_SITES[1].latitude_degrees < 0,
+    SKY_LOCALTIME_COUNT,
+    SKY_LOCALTIMES[0].year,
+    SKY_LOCALTIMES[SKY_LOCALTIME_COUNT - 1].dst,
 };
 static const char *const probe_text[] = {
     SKY_VECTORS_MODEL_VERSION,
@@ -1000,6 +1032,7 @@ static const char *const probe_text[] = {
     SKY_SITE_XCHECK_TOLERANCES_FROM,
     SKY_SITE_XCHECK_SITES[0].key,
     SKY_SITE_XCHECK_ARCTIC_TWILIGHT_CLASS[1],
+    SKY_LOCALTIME_LABELS[0],
 };
 const void *const probe_all[] = {
     probe_numbers,
@@ -1007,6 +1040,7 @@ const void *const probe_all[] = {
     probe_text,
     &SKY_INSTANTS[0],
     &SKY_TOLERANCES_DAYS[0],
+    &SKY_LOCALTIMES[0],
 };
 """
 
@@ -1632,6 +1666,275 @@ def test_site_crosscheck_header_arrays_match_the_committed_crosscheck(
         for path in _field_paths({"records": site["records"]})
         if path not in vectors.CROSSCHECK_HEADER_SKIP
     ), "a committed cross-check field got no header array"
+
+
+# ---------------------------------------------------------------------------
+# The local-time family: the US Eastern DST rule's reference readings (bead
+# utc-vectors).  The block in model_outputs.json and the SkyLocaltime table in
+# the generated header are checked against the Python reference and against
+# each other, so a wrong offset, a flipped DST flag or a stale JD cannot pass.
+# ---------------------------------------------------------------------------
+
+#: The outside-window readings the family is required to carry, stated here as
+#: literals so the generator's input list cannot silently change under them:
+#: the two years just outside the 2026-2030 rule window, in both seasons.
+MANDATORY_LOCALTIME_OUTSIDE = (
+    "2025-01-15T12:00:00",
+    "2025-07-15T12:00:00",
+    "2031-01-15T12:00:00",
+    "2031-07-15T12:00:00",
+)
+
+#: One entry of the generated ``SKY_LOCALTIMES`` table: the label comment, the
+#: wall-clock fields, the applied offset, the DST flag and the committed jd.
+C_LOCALTIME_ENTRY_RE = re.compile(
+    r"^\s*/\* (?P<local>\S+) \*/ "
+    r"\{(?P<year>\d+), (?P<month>\d+), (?P<day>\d+), (?P<hour>\d+), (?P<minute>\d+), "
+    r"(?P<second>\d+), (?P<offset>[^,]+), (?P<dst>[01]), (?P<jd>[^,]+)\},$",
+    re.MULTILINE,
+)
+
+
+def _local_label(fields: tuple[int, int, int, int, int, int]) -> str:
+    """Return *fields* as the family's ``YYYY-MM-DDTHH:MM:SS`` local label."""
+    year, month, day, hour, minute, second = fields
+    return f"{year:04d}-{month:02d}-{day:02d}T{hour:02d}:{minute:02d}:{second:02d}"
+
+
+def _expected_localtime_labels() -> list[str]:
+    """Return the local readings the family must carry, derived from the rule.
+
+    Four readings on each 2026-2030 transition Sunday -- noon the day before
+    and 01:59, 02:00 and 02:01 on the Sunday itself -- plus the fixed fallback
+    instant as a Beacon local reading (the reference instant moved by the
+    standard offset, which the rule places that instant under) plus the
+    documented outside-window readings.  Derived, not copied from the
+    committed file, so a missing boundary row fails here rather than passing
+    as "whatever was generated".
+    """
+    labels: list[str] = []
+    for year in range(localtime.DST_FIRST_YEAR, localtime.DST_LAST_YEAR + 1):
+        for sunday in (
+            localtime.second_sunday_of_march(year),
+            localtime.first_sunday_of_november(year),
+        ):
+            day_before = sunday - timedelta(days=1)
+            labels.append(
+                _local_label((day_before.year, day_before.month, day_before.day, 12, 0, 0))
+            )
+            transition = datetime(
+                sunday.year, sunday.month, sunday.day, localtime.TRANSITION_LOCAL_HOUR
+            )
+            for minutes in (-1, 0, 1):
+                moment = transition + timedelta(minutes=minutes)
+                labels.append(
+                    _local_label(
+                        (
+                            moment.year,
+                            moment.month,
+                            moment.day,
+                            moment.hour,
+                            moment.minute,
+                            moment.second,
+                        )
+                    )
+                )
+    reference = vectors.parse_instant(vectors.REFERENCE_INSTANT)
+    fallback = reference + timedelta(hours=localtime.US_EASTERN_STANDARD_OFFSET_HOURS)
+    assert not localtime.is_dst(fallback.year, fallback.month, fallback.day, fallback.hour), (
+        "the reference instant is not standard-time local, so the family's "
+        "fallback reading has no unambiguous local label"
+    )
+    labels.append(
+        _local_label(
+            (fallback.year, fallback.month, fallback.day, fallback.hour,
+             fallback.minute, fallback.second)
+        )
+    )
+    for iso in MANDATORY_LOCALTIME_OUTSIDE:
+        moment = datetime.fromisoformat(iso)
+        labels.append(
+            _local_label(
+                (moment.year, moment.month, moment.day, moment.hour,
+                 moment.minute, moment.second)
+            )
+        )
+    return labels
+
+
+def _localtime_records(document: dict) -> list[dict]:
+    return document["localtime"]["records"]
+
+
+def test_localtime_block_declares_the_base_offset_and_band(outputs_document):
+    """The family's inputs: the base offset, the JD band it declares, the count."""
+    block = outputs_document["localtime"]
+    assert sorted(block) == ["base_offset_hours", "jd_tolerance_days", "record_count", "records"]
+    assert block["base_offset_hours"] == localtime.US_EASTERN_STANDARD_OFFSET_HOURS == -5.0
+    band = block["jd_tolerance_days"]
+    assert band == vectors.LOCALTIME_JD_TOLERANCE_DAYS == 1e-6
+    assert 0.0 < band < 1.0, "the family band is not a fraction the C side can round-trip"
+    assert block["record_count"] == len(block["records"]) == vectors.LOCALTIME_RECORD_COUNT == 45
+    assert set(vectors.LOCALTIME_OUTSIDE_INSTANTS) == set(MANDATORY_LOCALTIME_OUTSIDE), (
+        "the generator's outside-window readings no longer match the documented ones"
+    )
+
+
+def test_localtime_records_are_the_documented_readings_in_order(outputs_document):
+    """The 45 readings: every boundary, the fallback and the outside window, sorted."""
+    records = _localtime_records(outputs_document)
+    labels = [record["local"] for record in records]
+    assert labels == sorted(labels), "the family is not in local chronological order"
+    assert len(set(labels)) == len(labels), "a local reading is committed twice"
+    expected = _expected_localtime_labels()
+    assert len(labels) == len(expected) == 45, (len(labels), len(expected))
+    assert sorted(labels) == sorted(expected), sorted(set(labels) ^ set(expected))
+    for record in records:
+        assert sorted(record) == sorted(vectors.LOCALTIME_RECORD_FIELDS), record["local"]
+        fields = (
+            record["year"],
+            record["month"],
+            record["day"],
+            record["hour"],
+            record["minute"],
+            record["second"],
+        )
+        assert record["local"] == _local_label(fields), record["local"]
+
+
+def test_localtime_records_match_the_python_reference(outputs_document):
+    """Every record is what skymodel.localtime answers for its reading."""
+    block = outputs_document["localtime"]
+    base = block["base_offset_hours"]
+    band = block["jd_tolerance_days"]
+    for record in _localtime_records(outputs_document):
+        fields = (
+            record["year"],
+            record["month"],
+            record["day"],
+            record["hour"],
+            record["minute"],
+            record["second"],
+        )
+        dst = localtime.is_dst(*fields[:4])
+        assert record["dst"] is dst, record["local"]
+        offset = localtime.DST_OFFSET_HOURS if dst else base
+        assert record["offset_hours"] == offset, record["local"]
+        assert record["offset_hours"] == localtime.us_eastern_offset_hours(*fields[:4]), (
+            record["local"]
+        )
+        jd = localtime.jd_from_local(fields, base)
+        assert record["jd"] == pytest.approx(jd, abs=band), record["local"]
+        utc = datetime(*fields) - timedelta(hours=offset)
+        converted = timeutils.julian_date_from_utc(utc)
+        assert record["jd"] == pytest.approx(converted, abs=band), record["local"]
+
+    reference = next(
+        record
+        for record in outputs_document["records"]
+        if record["instant"] == vectors.REFERENCE_INSTANT
+    )
+    reference_moment = vectors.parse_instant(vectors.REFERENCE_INSTANT)
+    fallback_moment = reference_moment + timedelta(
+        hours=localtime.US_EASTERN_STANDARD_OFFSET_HOURS
+    )
+    fallback = next(
+        record
+        for record in _localtime_records(outputs_document)
+        if record["local"]
+        == _local_label(
+            (
+                fallback_moment.year,
+                fallback_moment.month,
+                fallback_moment.day,
+                fallback_moment.hour,
+                fallback_moment.minute,
+                fallback_moment.second,
+            )
+        )
+    )
+    assert fallback["jd"] == pytest.approx(reference["jd"], abs=band), (
+        "the fallback local reading does not convert back to the reference instant"
+    )
+
+
+def test_localtime_boundary_rows_follow_the_fold_and_gap_policies(outputs_document):
+    """The skipped spring hour reads as DST; the repeated fall hour reads DST-side."""
+    rows = {record["local"]: record for record in _localtime_records(outputs_document)}
+
+    def label(day: date, hour: int, minute: int) -> str:
+        return f"{day.isoformat()}T{hour:02d}:{minute:02d}:00"
+
+    for year in range(localtime.DST_FIRST_YEAR, localtime.DST_LAST_YEAR + 1):
+        start = localtime.second_sunday_of_march(year)
+        end = localtime.first_sunday_of_november(year)
+        # spring forward: 01:59 is standard; the skipped 02:00 hour reads as DST
+        assert rows[label(start, 1, 59)]["dst"] is False, year
+        assert rows[label(start, 1, 59)]["offset_hours"] == -5.0, year
+        assert rows[label(start, 2, 0)]["dst"] is True, year
+        assert rows[label(start, 2, 0)]["offset_hours"] == -4.0, year
+        assert rows[label(start, 2, 1)]["dst"] is True, year
+        assert rows[label(start, 2, 1)]["offset_hours"] == -4.0, year
+        # fall back: the fold hour 01:59 reads on the DST side, the earliest instant
+        assert rows[label(end, 1, 59)]["dst"] is True, year
+        assert rows[label(end, 1, 59)]["offset_hours"] == -4.0, year
+        assert rows[label(end, 2, 0)]["dst"] is False, year
+        assert rows[label(end, 2, 0)]["offset_hours"] == -5.0, year
+        # the day before each boundary sits where the rule leaves it
+        assert rows[label(start - timedelta(days=1), 12, 0)]["dst"] is False, year
+        assert rows[label(end - timedelta(days=1), 12, 0)]["dst"] is True, year
+
+
+def test_localtime_header_family_matches_the_committed_block(header_text, outputs_document):
+    """The header's defines, label array and SkyLocaltime table echo the JSON block."""
+    block = outputs_document["localtime"]
+    records = _localtime_records(outputs_document)
+    assert f"#define SKY_LOCALTIME_COUNT {len(records)}" in header_text
+    assert (
+        f"#define SKY_LOCALTIME_BASE_OFFSET_HOURS "
+        f"{vectors.format_number(block['base_offset_hours'])}" in header_text
+    )
+    assert (
+        f"#define SKY_LOCALTIME_JD_TOLERANCE_DAYS "
+        f"{vectors.format_number(block['jd_tolerance_days'])}" in header_text
+    )
+    labels = [token.strip('"') for token in _header_array(header_text, "SKY_LOCALTIME_LABELS")]
+    assert labels == [record["local"] for record in records]
+    assert "} SkyLocaltime;" in header_text, "the header commits no SkyLocaltime type"
+    table = re.search(
+        r"^static const SkyLocaltime SKY_LOCALTIMES\[(?P<count>\d+)\] = \{$",
+        header_text,
+        re.MULTILINE,
+    )
+    assert table is not None, "the header commits no SKY_LOCALTIMES table"
+    assert int(table.group("count")) == len(records), table.group("count")
+    body = header_text[table.end() : header_text.index("};", table.end())]
+    entries = list(C_LOCALTIME_ENTRY_RE.finditer(body))
+    assert len(entries) == len(records), (
+        f"{len(entries)} table entries for {len(records)} committed records"
+    )
+    for found, record in zip(entries, records, strict=True):
+        assert found.group("local") == record["local"]
+        assert (
+            int(found.group("year")),
+            int(found.group("month")),
+            int(found.group("day")),
+            int(found.group("hour")),
+            int(found.group("minute")),
+            int(found.group("second")),
+        ) == (
+            record["year"],
+            record["month"],
+            record["day"],
+            record["hour"],
+            record["minute"],
+            record["second"],
+        ), record["local"]
+        assert found.group("offset") == vectors.format_number(record["offset_hours"]), (
+            record["local"]
+        )
+        assert found.group("dst") == ("1" if record["dst"] else "0"), record["local"]
+        assert found.group("jd") == vectors.format_number(record["jd"]), record["local"]
 
 
 

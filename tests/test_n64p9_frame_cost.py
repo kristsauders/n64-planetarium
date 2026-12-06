@@ -67,10 +67,16 @@ README_PATH = ROOT / "README.md"
 MEASUREMENTS_PATH = ROOT / "docs" / "specs" / "N64P-9-measurements.md"
 SMOKE_ARES_LOG = ROOT / "build" / "ares_stdout.log"
 
+# The src/sky/ units the harness link reaches, plus the three body units
+# starfield_tonight_build reaches (sun.c, moon.c, planets.c) because
+# starfield.c now gathers the bodies into the tonight list.
 LINK_SRCS = (
     ROOT / "src" / "sky" / "coords.c",
     ROOT / "src" / "sky" / "time.c",
     ROOT / "src" / "sky" / "observer.c",
+    ROOT / "src" / "sky" / "sun.c",
+    ROOT / "src" / "sky" / "moon.c",
+    ROOT / "src" / "sky" / "planets.c",
 )
 
 HOST_CFLAGS = ("-std=c99", "-Wall", "-Wextra", "-Werror", "-O2")

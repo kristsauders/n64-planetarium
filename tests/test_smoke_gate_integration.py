@@ -109,6 +109,26 @@ def _text_origins(text: str) -> list[tuple[int, int]]:
     return [(int(a), int(b)) for a, b in re.findall(pattern, text)]
 
 
+def _without_set_time_screen(text: str) -> str:
+    """rom/main.c with the set-time screen's own text removed: the screen is
+    modal text (docs/specs/N64P-7-prd.yaml EPIC-2 / US-3) -- drawn only while
+    the screen is open, never in the frame the smoke capture takes, after the
+    labels, and below the reserved readout rectangle that the set-time gate in
+    tests/test_rom_source.py holds it to -- so the smoke text box does not
+    cover it and the origin scan drops the screen's text alone."""
+    start = text.index("static void draw_set_time_screen(void)")
+    brace = text.index("{", start)
+    depth = 0
+    for end in range(brace, len(text)):
+        if text[end] == "{":
+            depth += 1
+        elif text[end] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[:start] + text[end + 1 :]
+    raise AssertionError("draw_set_time_screen has no balanced body")
+
+
 def test_picture_size_is_one_contract_across_all_files() -> None:
     """The checker, the smoke crop, the ROM and starfield must all agree on the size."""
     checker_size = (checker.PICTURE_WIDTH, checker.PICTURE_HEIGHT)
@@ -210,9 +230,12 @@ def test_checker_exit_codes_survive_the_real_scaling_chain() -> None:
 
 
 def test_text_region_excludes_rom_text_but_keeps_star_sky() -> None:
-    """US-5: the frame-time text sits in the excluded box, yet the box leaves star sky."""
+    """US-5: the frame-time text sits in the excluded box, yet the box leaves star sky.
+    The set-time screen's modal text is the one exception: it is drawn only while
+    the screen is open -- never in the frame the smoke capture takes -- and below
+    the reserved readout rectangle, so the box does not cover it."""
     box_x0, box_y0, box_x1, box_y1 = checker.TEXT_REGION_EXCLUDE
-    origins = _text_origins(_read("rom/main.c"))
+    origins = _text_origins(_without_set_time_screen(_read("rom/main.c")))
     assert origins, "no rdpq_text_printf call found in rom/main.c"
     assert (8, 12) in origins and (8, 28) in origins
     for x, y in origins:

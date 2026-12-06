@@ -61,11 +61,16 @@ MAIN_C = ROOT / "tests" / "c" / "constellation_clip_main.c"
 STARFIELD_C = ROOT / "src" / "render" / "starfield.c"
 STARFIELD_H = ROOT / "src" / "render" / "starfield.h"
 # The src/sky/ units the clip link reaches: precession and the horizon conversion
-# (coords.c), the one sky_time_build (time.c) and the Beacon observer (observer.c).
+# (coords.c), the one sky_time_build (time.c), the Beacon observer (observer.c)
+# and the three body units starfield_tonight_build reaches (sun.c, moon.c,
+# planets.c) because starfield.c now gathers the bodies into the tonight list.
 SKY_LINK_SRCS = (
     ROOT / "src" / "sky" / "coords.c",
     ROOT / "src" / "sky" / "time.c",
     ROOT / "src" / "sky" / "observer.c",
+    ROOT / "src" / "sky" / "sun.c",
+    ROOT / "src" / "sky" / "moon.c",
+    ROOT / "src" / "sky" / "planets.c",
 )
 
 SRC = ROOT / "src"

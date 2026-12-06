@@ -152,6 +152,119 @@ float starfield_magnitude_scale(float vmag);
 void starfield_apply_view(float daz, float dalt, struct star_view *view);
 
 /* ---------------------------------------------------------------------------
+ * Compass naming and aim-to-view (src/render/starfield.c).
+ *
+ * The two presentation helpers the tonight list of docs/specs/N64P-7-prd.yaml
+ * EPIC-3 reads: the compass point an azimuth names, and the view an alt/az
+ * place aims.  They sit beside starfield_apply_view because both keep the
+ * struct star_view ranges and the azimuth convention it documents -- azimuth
+ * measured north through east, the convention src/sky/sky.h's
+ * sky_altaz_from_equatorial states -- so N is 0 degrees, E is 90, S is 180
+ * and W is 270.  Both are float32 and allocate nothing.
+ * ------------------------------------------------------------------------- */
+
+/* Names the compass point an azimuth falls in: one of "N", "NE", "E", "SE",
+ * "S", "SW", "W", "NW", the nearest of the eight 45-degree buckets measured
+ * from north through east.  The bucket boundaries are 22.5 + 45*k degrees, so
+ * an azimuth takes the point it is nearest to and a boundary itself takes the
+ * point clockwise from it (22.5 is NE, 67.5 is E, and so on, and 337.5 is N
+ * again).  The azimuth is normalised into [0, 360) with skytime_normalize_deg
+ * before the bucket is picked, so a negative or over-360 input names the same
+ * point as the value it wraps to.  The returned string is a literal of the
+ * function; nothing is allocated.
+ * RANGE finite angles: azimuth_degrees must be finite. */
+const char *starfield_compass_direction(float azimuth_degrees);
+
+/* Builds the look direction of an alt/az place into out: altitude_degrees is
+ * clamped into [0, 90] and azimuth_degrees normalised into [0, 360) -- the
+ * same two limits and the same two helpers starfield_apply_view keeps a view
+ * within (RANGE view altitude, RANGE view azimuth) -- so a view aimed through
+ * this helper stays inside the documented view limits however far past them
+ * the place it is aimed at lies.  out is caller-provided; nothing is
+ * allocated.
+ * RANGE finite angles: altitude_degrees and azimuth_degrees must be finite. */
+void starfield_view_aim(float altitude_degrees, float azimuth_degrees,
+                        struct star_view *out);
+
+/* ---------------------------------------------------------------------------
+ * The tonight list (src/render/starfield.c).
+ *
+ * The "what's up tonight" gathering of docs/specs/N64P-7-prd.yaml EPIC-3: the
+ * Moon, the five committed planets and the first ten rows of the committed
+ * star name table, gathered at one instant and one site into a fixed list the
+ * Z panel draws.  Plain float32 and no allocation: the list is a fixed-capacity
+ * array, every name points into a committed table or a literal, and no
+ * magnitude is read at runtime -- the star source is the committed table's own
+ * order (already brightest first, by vmag then hr), so "the ten brightest" is
+ * a row count, not a computation.
+ *
+ * The gate is uniform: an entry is kept only when its altitude is strictly
+ * above ten degrees, for the Moon, the planets and the stars alike, with no
+ * solar-elongation or daytime filtering (docs/specs/N64P-7-interview.yaml
+ * Q03a and Q03b).  The order is descending altitude with ties broken by table
+ * order then name: the builder gathers the Moon first, then the five committed
+ * planets in the sky.h planet-name order, then the star table's rows, and the
+ * ordered insert keeps equal altitudes in that gathered order (the name clause
+ * is the final key of the documented rule; each body holds one table position,
+ * so it never has to decide a pair).  At most one entry per body and at most
+ * ten star entries hold because each body is gathered exactly once and the
+ * star source is the first ten rows.
+ * ------------------------------------------------------------------------- */
+
+/* The tonight list's fixed capacity: one Moon, five committed planets and ten
+ * star rows fill the slots exactly (docs/specs/N64P-7-prd.yaml "Capacity is
+ * bounded at 16 entries"). */
+#define STARFIELD_TONIGHT_CAPACITY 16
+
+/* One row of the tonight list: the body's display name -- "Moon", a planet's
+ * name, or a star's committed proper name from starfield_star_names -- its
+ * geometric altitude and azimuth in degrees in the convention struct sky_altaz
+ * documents (azimuth north through east, [0, 360)), and the eight-point
+ * compass point starfield_compass_direction names for that azimuth. */
+struct star_tonight_entry {
+    const char *name;           /* display name, never NULL */
+    float altitude_degrees;     /* geometric altitude, strictly above the gate */
+    float azimuth_degrees;      /* [0, 360) degrees, north through east */
+    const char *direction;      /* compass point of the azimuth, never NULL */
+};
+
+/* The gathered tonight list: count rows in entries[], ordered by descending
+ * altitude, ties kept in the gathered (table) order.  The rows at index >=
+ * count are untouched by a build.  reason is NULL whenever count > 0; when
+ * count == 0 it is always set -- "Sun is up" when sky_sun_altitude is above
+ * the horizon at the built instant and site, "nothing above 10 deg" otherwise
+ * -- so an empty build never carries no reason (docs/specs/N64P-7-prd.yaml
+ * US-4).  With the committed sixteen-body set the list is never actually
+ * empty -- a 2026 scan over every whole-degree latitude and every ten-minute
+ * instant finds the highest body never below 24.09 degrees (see
+ * tests/c/render_main.c "the tonight list") -- so the reason path is the
+ * defensive one the PRD's "never a blank panel" rule asks for. */
+struct star_tonight_list {
+    struct star_tonight_entry entries[STARFIELD_TONIGHT_CAPACITY];
+    int count;              /* [0, STARFIELD_TONIGHT_CAPACITY] */
+    const char *reason;     /* NULL unless count == 0 */
+};
+
+/* Gathers the tonight list for the instant in time and the site in observer:
+ * the Moon through sky_moon_altaz, the five committed planet names (mercury,
+ * venus, mars, jupiter, saturn -- the five the ROM draws, no Uranus, Neptune
+ * or Pluto) through sky_planet_altaz, and the first ten rows of
+ * starfield_star_names precessed to the equator and equinox of date and turned
+ * into horizon places through sky_altaz_from_equatorial -- the same chain
+ * starfield_label_anchor runs for a star's anchor.  Each gathered body is kept
+ * only when its altitude is strictly above ten degrees, is inserted into
+ * descending-altitude order (ties in the gathered order the struct documents),
+ * and carries the compass point of its azimuth; when nothing is kept, out gets
+ * the reason struct star_tonight_list documents.  out is caller-provided;
+ * nothing is allocated.
+ * RANGE finite angles: every field of time must be finite -- the struct
+ * sky_time ranges src/sky/sky.h states for an instant apply -- and RANGE
+ * latitude / RANGE longitude: observer obeys the struct sky_observer ranges. */
+void starfield_tonight_build(const struct sky_time *time,
+                             const struct sky_observer *observer,
+                             struct star_tonight_list *out);
+
+/* ---------------------------------------------------------------------------
  * Cached view basis and precomputed-vector projection (src/render/starfield.c).
  *
  * The same gnomonic maths as starfield_project, split so a ROM frame loop can

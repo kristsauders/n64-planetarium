@@ -103,15 +103,33 @@
  *      `labelstar index=... hr=... alt=... az=... x=... y=... visible=...`
  *      data rows the label oracle (tests/test_label_harness_c.py) recomputes
  *      from the committed table.
+ *  13. the tonight list (starfield_tonight_build) at three committed instants
+ *      over Beacon -- the fixed instant 2026-11-29 03:00 UTC, a 2026 DST-window
+ *      night instant (2026-08-01 04:00 UTC) and a daytime instant (2026-11-29
+ *      15:00 UTC, which also witnesses that no daytime filter drops the bodies
+ *      above the gate): every listed entry clears the strict 10-degree gate,
+ *      the altitudes are non-increasing, at most 10 entries carry a committed
+ *      star name, no body is listed twice, every name is a committed body or
+ *      star name, the count fits the fixed capacity, every entry's compass
+ *      direction matches its azimuth, and the reason contract holds (NULL when
+ *      the list is non-empty; the Sun-matching string when it is empty).  Each
+ *      listed entry is also printed as a `tonight inst=... entry=...
+ *      alt=... az=... dir=... name=...` data row.  With the committed
+ *      sixteen-body set the list is never empty at any latitude or instant (a
+ *      2026 scan over every whole-degree latitude and every ten-minute instant
+ *      finds the highest body never below 24.09 degrees), so the empty-build
+ *      reason rows are the defensive contract the PRD's "never a blank panel"
+ *      rule asks for, held conditionally.
  *
- * Everything but the body and labelstar rows is pure geometry; the body and
- * labelstar rows are the places that call sky_time_build, and they build the
- * one instant rom/main.c fixes rather than advancing a clock.
+ * Everything but the body, labelstar and tonight rows is pure geometry; the
+ * body, labelstar and tonight rows are the places that call sky_time_build,
+ * and they build committed instants rather than advancing a clock.
  */
 
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "src/render/starfield.h"
 #include "src/sky/sky.h"
@@ -1489,6 +1507,324 @@ static void test_label_placement(void)
           frame_ok, frame_detail);
 }
 
+/* ---- the tonight list ------------------------------------------------------ */
+
+/* The committed body labels the tonight list may name outside the star table:
+ * the Moon and the five committed planets, in the order rom/main.c's body
+ * table draws them. */
+static const char *const TONIGHT_BODY_LABELS[6] = {
+    "Moon", "Mercury", "Venus", "Mars", "Jupiter", "Saturn",
+};
+
+/* 1 when name is one of the committed star table's proper names, 0 otherwise;
+ * a NULL name is not one. */
+static int tonight_name_is_star(const char *name)
+{
+    int i;
+
+    if (name == NULL) {
+        return 0;
+    }
+    for (i = 0; i < STARFIELD_STAR_NAME_COUNT; i++) {
+        if (strcmp(name, starfield_star_names[i].name) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 1 when name is one of the committed body labels or one of the committed
+ * star names, 0 otherwise: the only names the builder may carry. */
+static int tonight_name_committed(const char *name)
+{
+    int i;
+
+    if (name == NULL) {
+        return 0;
+    }
+    for (i = 0; i < 6; i++) {
+        if (strcmp(name, TONIGHT_BODY_LABELS[i]) == 0) {
+            return 1;
+        }
+    }
+    return tonight_name_is_star(name);
+}
+
+/* Builds the tonight list at one instant over Beacon and holds it to the
+ * properties the tonight rows claim, printing one `tonight inst=... entry=...`
+ * data row per listed entry.  prefix names the check group ("tonight fixed",
+ * "tonight dst" or "tonight day"), inst tags the data rows, and
+ * sun_up_expected says which side of the horizon the Sun stands at that
+ * instant: the scenario row holds the builder's instant to it, and the reason
+ * rows read it -- an empty build over a Sun-up instant would report "Sun is
+ * up", one over a Sun-down instant "nothing above 10 deg".
+ *
+ * The empty-build reason rows are conditional on purpose.  With the committed
+ * sixteen-body set (the Moon, the five committed planets and the first ten
+ * star rows) the list is never empty at any latitude or instant: a 2026 scan
+ * over every whole-degree latitude (-90 through +90) and every ten-minute
+ * instant finds the highest of the sixteen bodies never below 24.09 degrees
+ * (Vega, at latitude -23), far above the 10-degree gate.  The reason path is
+ * the defensive one docs/specs/N64P-7-prd.yaml's "never a blank panel" rule
+ * asks for, so these rows hold the contract an empty build would have to
+ * meet; the non-empty rows below are what the committed sky actually
+ * exercises at every instant. */
+static void tonight_check_build(const char *prefix, const char *inst,
+                                int sun_up_expected, int year, int month,
+                                int day, int hour, int minute)
+{
+    const struct sky_observer *observer = &SKY_OBSERVER_BEACON;
+    struct sky_time time;
+    struct star_tonight_list list;
+    char name[192];
+    char detail[256];
+    char direction_pair[160];
+    float sun_altitude;
+    int i;
+    int j;
+    int star_entries;
+    int gate_ok;
+    int ordered_ok;
+    int unique_ok;
+    int names_ok;
+    int directions_ok;
+    int capacity_ok;
+    int non_empty_ok;
+    int no_reason_ok;
+    int empty_reason_ok;
+    int gate_bad_index;
+    int ordered_bad_index;
+    int unique_bad_index;
+    int names_bad_index;
+    int directions_bad_index;
+    float gate_bad_altitude;
+
+    sky_time_build(year, month, day, hour, minute, 0, observer, &time);
+    starfield_tonight_build(&time, observer, &list);
+    sun_altitude = sky_sun_altitude(&time, observer);
+
+    /* The scenario row: the Sun's side of the horizon at this instant, the
+     * input the reason contract reads. */
+    snprintf(name, sizeof(name), "%s: the Sun is %s the horizon", prefix,
+             sun_up_expected ? "above" : "below");
+    snprintf(detail, sizeof(detail), "got sun altitude=%.6f",
+             (double)sun_altitude);
+    check(name, (sun_altitude > 0.0f) == (sun_up_expected != 0), detail);
+
+    /* The capacity row: the count stays inside the fixed slots. */
+    snprintf(name, sizeof(name), "%s: the count fits the fixed capacity",
+             prefix);
+    snprintf(detail, sizeof(detail), "got count=%d capacity=%d", list.count,
+             STARFIELD_TONIGHT_CAPACITY);
+    capacity_ok = (list.count >= 0)
+                  && (list.count <= STARFIELD_TONIGHT_CAPACITY);
+    check(name, capacity_ok, detail);
+
+    /* The non-empty row: at these three committed instants the sky always
+     * lists something, so the property rows below are not vacuous. */
+    snprintf(name, sizeof(name), "%s: the list is non-empty", prefix);
+    snprintf(detail, sizeof(detail), "got count=%d", list.count);
+    non_empty_ok = list.count > 0;
+    check(name, non_empty_ok, detail);
+
+    gate_ok = 1;
+    ordered_ok = 1;
+    unique_ok = 1;
+    names_ok = 1;
+    directions_ok = 1;
+    star_entries = 0;
+    gate_bad_index = -1;
+    ordered_bad_index = -1;
+    unique_bad_index = -1;
+    names_bad_index = -1;
+    directions_bad_index = -1;
+    gate_bad_altitude = 0.0f;
+
+    for (i = 0; i < list.count; i++) {
+        const struct star_tonight_entry *entry = &list.entries[i];
+
+        /* The uniform gate: strictly above 10 degrees, restated here as the
+         * rule the bead documents rather than read from the builder. */
+        if (!(entry->altitude_degrees > 10.0f)) {
+            gate_ok = 0;
+            if (gate_bad_index < 0) {
+                gate_bad_index = i;
+                gate_bad_altitude = entry->altitude_degrees;
+            }
+        }
+
+        /* The compass direction matches the entry's own azimuth. */
+        if (entry->direction == NULL
+            || strcmp(entry->direction,
+                      starfield_compass_direction(
+                          entry->azimuth_degrees)) != 0) {
+            directions_ok = 0;
+            if (directions_bad_index < 0) {
+                directions_bad_index = i;
+            }
+        }
+
+        /* The name is one the builder may carry. */
+        if (!tonight_name_committed(entry->name)) {
+            names_ok = 0;
+            if (names_bad_index < 0) {
+                names_bad_index = i;
+            }
+        }
+
+        /* At most one entry per body: no name twice. */
+        if (entry->name != NULL) {
+            for (j = 0; j < i; j++) {
+                if (list.entries[j].name != NULL
+                    && strcmp(entry->name, list.entries[j].name) == 0) {
+                    unique_ok = 0;
+                    if (unique_bad_index < 0) {
+                        unique_bad_index = i;
+                    }
+                }
+            }
+        }
+
+        if (tonight_name_is_star(entry->name)) {
+            star_entries++;
+        }
+
+        printf("tonight inst=%s entry=%d alt=%.6f az=%.6f dir=%s name=%s\n",
+               inst, i, (double)entry->altitude_degrees,
+               (double)entry->azimuth_degrees,
+               entry->direction != NULL ? entry->direction : "(null)",
+               entry->name != NULL ? entry->name : "(null)");
+    }
+
+    /* The order row: altitudes non-increasing along the list. */
+    for (i = 1; i < list.count; i++) {
+        if (list.entries[i].altitude_degrees
+            > list.entries[i - 1].altitude_degrees) {
+            ordered_ok = 0;
+            if (ordered_bad_index < 0) {
+                ordered_bad_index = i;
+            }
+        }
+    }
+
+    snprintf(name, sizeof(name), "%s: every entry clears the 10 degree gate",
+             prefix);
+    if (gate_bad_index >= 0) {
+        snprintf(detail, sizeof(detail),
+                 "entry %d has altitude=%.6f, not above 10.0", gate_bad_index,
+                 (double)gate_bad_altitude);
+    } else {
+        snprintf(detail, sizeof(detail), "all %d entries above 10.0",
+                 list.count);
+    }
+    check(name, gate_ok, detail);
+
+    snprintf(name, sizeof(name), "%s: altitudes are non-increasing", prefix);
+    if (ordered_bad_index >= 0) {
+        snprintf(detail, sizeof(detail),
+                 "entry %d rises above entry %d: %.6f > %.6f",
+                 ordered_bad_index, ordered_bad_index - 1,
+                 (double)list.entries[ordered_bad_index].altitude_degrees,
+                 (double)list.entries[ordered_bad_index - 1]
+                     .altitude_degrees);
+    } else {
+        snprintf(detail, sizeof(detail), "all %d entries non-increasing",
+                 list.count);
+    }
+    check(name, ordered_ok, detail);
+
+    snprintf(name, sizeof(name),
+             "%s: at most 10 entries carry a committed star name", prefix);
+    snprintf(detail, sizeof(detail), "got %d star entries", star_entries);
+    check(name, star_entries <= 10, detail);
+
+    snprintf(name, sizeof(name),
+             "%s: every compass direction matches its azimuth", prefix);
+    if (directions_bad_index >= 0) {
+        snprintf(direction_pair, sizeof(direction_pair),
+                 "entry %d has direction '%s', its azimuth names '%s'",
+                 directions_bad_index,
+                 list.entries[directions_bad_index].direction != NULL
+                     ? list.entries[directions_bad_index].direction : "(null)",
+                 starfield_compass_direction(
+                     list.entries[directions_bad_index].azimuth_degrees));
+        snprintf(detail, sizeof(detail), "%s", direction_pair);
+    } else {
+        snprintf(detail, sizeof(detail),
+                 "all %d directions match their azimuths", list.count);
+    }
+    check(name, directions_ok, detail);
+
+    snprintf(name, sizeof(name), "%s: no body is listed twice", prefix);
+    if (unique_bad_index >= 0) {
+        snprintf(detail, sizeof(detail),
+                 "entry %d repeats the name of an earlier entry",
+                 unique_bad_index);
+    } else {
+        snprintf(detail, sizeof(detail), "all %d names distinct", list.count);
+    }
+    check(name, unique_ok, detail);
+
+    snprintf(name, sizeof(name),
+             "%s: every name is a committed body or star name", prefix);
+    if (names_bad_index >= 0) {
+        snprintf(detail, sizeof(detail), "entry %d carries an uncommitted name",
+                 names_bad_index);
+    } else {
+        snprintf(detail, sizeof(detail), "all %d names committed", list.count);
+    }
+    check(name, names_ok, detail);
+
+    /* The reason contract: a non-empty build carries no reason. */
+    snprintf(name, sizeof(name),
+             "%s: a non-empty build carries no reason", prefix);
+    no_reason_ok = (list.count == 0) || (list.reason == NULL);
+    snprintf(detail, sizeof(detail), "got count=%d reason=%s", list.count,
+             list.reason != NULL ? list.reason : "(null)");
+    check(name, no_reason_ok, detail);
+
+    /* The empty-build reason row: conditional, see the block comment above.
+     * At these instants the list is non-empty, so the row passes on its
+     * first clause; were the builder ever to come back empty, the reason it
+     * carries would have to be the Sun-matching string. */
+    snprintf(name, sizeof(name),
+             "%s: an empty build would carry the %s reason", prefix,
+             sun_up_expected ? "Sun-up" : "below-horizon");
+    if (list.count == 0) {
+        empty_reason_ok = (list.reason != NULL)
+                          && ((sun_altitude > 0.0f
+                               && strcmp(list.reason, "Sun is up") == 0)
+                              || (sun_altitude <= 0.0f
+                                  && strcmp(list.reason,
+                                            "nothing above 10 deg") == 0));
+    } else {
+        empty_reason_ok = 1;
+    }
+    snprintf(detail, sizeof(detail), "got count=%d reason=%s sun=%.6f",
+             list.count, list.reason != NULL ? list.reason : "(null)",
+             (double)sun_altitude);
+    check(name, empty_reason_ok, detail);
+}
+
+static void test_tonight_list(void)
+{
+    /* The fixed instant rom/main.c uses: 2026-11-29 03:00 UTC over Beacon,
+     * a Sun-down night (the Sun sits 60 degrees below the horizon). */
+    tonight_check_build("tonight fixed", "fixed", 0, 2026, 11, 29, 3, 0);
+
+    /* A 2026 DST-window night instant: 2026-08-01 04:00 UTC is 00:00 EDT on
+     * August 1, inside the 2026 window (02:00 local on the second Sunday of
+     * March through 02:00 local on the first Sunday of November), and the Sun
+     * is down there too. */
+    tonight_check_build("tonight dst", "dst", 0, 2026, 8, 1, 4, 0);
+
+    /* A daytime instant: 2026-11-29 15:00 UTC over Beacon, the Sun 22 degrees
+     * above the horizon.  The list is still full there -- the gate is the only
+     * filter (docs/specs/N64P-7-interview.yaml Q03b: no solar-elongation or
+     * daytime filtering) -- which is what this instant witnesses. */
+    tonight_check_build("tonight day", "day", 1, 2026, 11, 29, 15, 0);
+}
+
 int main(void)
 {
     test_centre();
@@ -1502,6 +1838,7 @@ int main(void)
     test_apply_view();
     test_body_placement();
     test_label_placement();
+    test_tonight_list();
 
     printf("render harness checks %d failures %d\n", checks, failures);
     printf("result %s\n", failures == 0 ? "PASS" : "FAIL");

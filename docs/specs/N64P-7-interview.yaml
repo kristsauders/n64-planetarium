@@ -1,0 +1,308 @@
+schema_version: 1
+ticket_id: N64P-7
+artifact: interview
+status: approved
+generated_by:
+  winner_model: local/strata-flashnext-b
+  generated_at: '2026-12-05T10:51:59.560Z'
+  canonicalization: server_normalized
+questions:
+  - id: Q01
+    phase: Foundation
+    prompt: >-
+      What year range should the set-time screen permit, given the sky library is validated for 1900-01-01 to 2050-01-01
+      while a Joybus/EverDrive RTC can report dates well past 2050? Relatedly, the RTC can report dates outside the
+      2026-2030 DST window (an EverDrive clock left at its default epoch, or a 2031 date): when the RTC reading — or a
+      manual edit on the set-time screen — falls outside 2026-2030 but inside the library range, should the ROM use US
+      Eastern's standard offset (-5) with no DST applied and still show the real date, fall back entirely to the fixed
+      2026-11-29T03:00:00Z instant, or clamp the date into 2026-2030? If nobody answers I will assume: the set-time
+      screen permits the library range 1900-2050; real date with fixed -5 offset (no DST) outside the DST window; and
+      the fixed instant only when no RTC source exists or the reading is outside the library calendar range.
+    source: compiled
+    follow_up_round: null
+    answer_type: free_text
+    options: []
+    answer:
+      skipped: true
+      selected_option_ids: []
+      free_text: ''
+      answered_by: ai_skip
+      answered_at: ''
+  - id: Q02
+    phase: Foundation
+    prompt: >-
+      How should the 'configurable UTC offset' be configurable: only as a build-time knob in rom/Makefile turned into a
+      -D define (the existing LINES / SIMULATED_PAN_FRAMES pattern, so a rebuilt ROM targets another zone), or must it
+      also be adjustable on the console (e.g. a field on the set-time screen)? Separately, when the user edits
+      date/hour/minute on the set-time screen while a cartridge RTC source is active, should the ROM write the new time
+      back to the hardware RTC (libdragon's settimeofday; rtc_set is deprecated) — permanently changing the cart clock —
+      or hold the edited instant in RAM for that session only? If nobody answers I will assume: build-time knob only,
+      defaulting to -5 with the 2026-2030 US DST rules applied automatically; set-time edits stay in RAM and are not
+      written back to the RTC.
+    source: compiled
+    follow_up_round: null
+    answer_type: free_text
+    options: []
+    answer:
+      skipped: true
+      selected_option_ids: []
+      free_text: ''
+      answered_by: ai_skip
+      answered_at: ''
+  - id: Q03
+    phase: Structure
+    prompt: >-
+      For the Z-button tonight list, please confirm the membership rules: does the '10 brightest stars' cap apply to the
+      star entries only (so the list can be longer than 10 rows because the Moon and planets are added on top), does the
+      10-degree altitude gate apply to the Moon and planets too, and are 'visible planets' the five planets the ROM
+      already draws (Mercury, Venus, Mars, Jupiter, Saturn) rather than all eight names sky_planet_altaz accepts? For
+      'visible', should the only gate be altitude above 10 degrees (which can list a planet washed out near the Sun in
+      daylight), or should the list additionally exclude bodies within some solar elongation of the Sun? And if nothing
+      qualifies (Sun up, or everything below 10 degrees), should the list show an empty/'nothing up' panel or the best
+      few bodies regardless of altitude? If nobody answers I will assume: stars capped at 10 brightest, altitude gate
+      applied to every entry with no solar-elongation filter, the five existing planets, and an explicit 'nothing up'
+      message when empty.
+    source: compiled
+    follow_up_round: null
+    answer_type: free_text
+    options: []
+    answer:
+      skipped: true
+      selected_option_ids: []
+      free_text: ''
+      answered_by: ai_skip
+      answered_at: ''
+  - id: Q01a
+    phase: Foundation
+    prompt: What calendar range should the set-time screen allow the user to navigate?
+    source: prompt_follow_up
+    follow_up_round: 1
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: 1900–2050 (full library validity range)
+      - id: opt2
+        label: 2026–2030 only (DST-rule window)
+      - id: opt3
+        label: 2000–2040 (a narrower practical window)
+    answer:
+      skipped: false
+      selected_option_ids:
+        - opt3
+      free_text: >-
+        2000-2040: a 40-year practical window covers real RTC use and any date a tester would plausibly set, while
+        keeping the DST-approximation and test surface bounded. The full library range (1900-2050) would extend
+        correctness claims far beyond what this ROM demonstrates.
+      answered_by: user
+      answered_at: '2026-12-05T10:37:33.227Z'
+  - id: Q01b
+    phase: Foundation
+    prompt: >-
+      When the RTC reading (or a manual edit) falls outside the 2026–2030 DST window but inside the library range, what
+      should the ROM do?
+    source: prompt_follow_up
+    follow_up_round: 1
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: Use US Eastern standard offset (−5, no DST) and show the real date
+      - id: opt2
+        label: Fall back entirely to the fixed 2026-11-29T03:00:00Z instant
+      - id: opt3
+        label: Clamp the displayed date into 2026-2030
+    answer:
+      skipped: false
+      selected_option_ids:
+        - opt1
+      free_text: >-
+        Use US Eastern standard offset (-5, no DST) and show the real date. Silently falling back to the fixed
+        2026-11-29 instant would break the real-time promise, and clamping would display a date the user never chose.
+        Record the offset rule and its limitation as a Decision in the PRD.
+      answered_by: user
+      answered_at: '2026-12-05T10:37:33.227Z'
+  - id: Q02a
+    phase: Foundation
+    prompt: How should the UTC offset be configurable?
+    source: prompt_follow_up
+    follow_up_round: 2
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: Build-time knob only (-D define in Makefile; rebuild to change zone)
+      - id: opt2
+        label: On-console field on the set-time screen (adjustable without rebuilding)
+      - id: opt3
+        label: 'Both: build-time default that can be overridden on-console for the session'
+    answer:
+      skipped: false
+      selected_option_ids:
+        - opt3
+      free_text: >-
+        Both: a build-time default (-D define, e.g. -5 for US Eastern) that the set-time screen can override for the
+        session. The build-time default keeps the normal boot path simple and deterministic for make smoke; the
+        on-console override makes the feature usable without recompiling, which is the point of a set-time screen.
+      answered_by: user
+      answered_at: '2026-12-05T10:43:34.271Z'
+  - id: Q02b
+    phase: Structure
+    prompt: >-
+      When the user edits date/hour/minute on the set-time screen while a cartridge RTC is active, should the ROM write
+      the new time back to the hardware RTC?
+    source: prompt_follow_up
+    follow_up_round: 2
+    answer_type: single_choice
+    options:
+      - id: 'yes'
+        label: 'Yes'
+      - id: 'no'
+        label: 'No'
+    answer:
+      skipped: false
+      selected_option_ids:
+        - 'no'
+      free_text: >-
+        No. Edits stay session-local: the ROM uses the edited time for display and sky maths until reset, but never
+        writes to the hardware RTC. Hardware writes are untestable under ares/make smoke, could surprise users by
+        persisting an unintended offset across power cycles, and the ticket is about showing the sky, not about being a
+        clock setter. Record this as a Decision.
+      answered_by: user
+      answered_at: '2026-12-05T10:43:34.271Z'
+  - id: Q03a
+    phase: Structure
+    prompt: Does the 10-degree altitude gate apply to the Moon and planets, or only to stars?
+    source: prompt_follow_up
+    follow_up_round: 3
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: Altitude gate applies to all entries uniformly (Moon, planets, stars)
+      - id: opt2
+        label: Only stars are gated; Moon and planets always appear regardless of altitude
+    answer:
+      skipped: false
+      selected_option_ids:
+        - opt1
+      free_text: >-
+        Uniform: the 10-degree altitude gate applies to every entry (Moon, planets, stars). A body below 10 degrees is
+        not worth recommending whether it is a star or a planet, and one uniform gate keeps the rule, the tests and the
+        host oracle simple.
+      answered_by: user
+      answered_at: '2026-12-05T10:46:49.890Z'
+  - id: Q03b
+    phase: Structure
+    prompt: >-
+      Should the list additionally exclude bodies within a solar elongation window (i.e. too close to the Sun to be
+      practically visible)?
+    source: prompt_follow_up
+    follow_up_round: 3
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: No — altitude > 10 deg is the only gate
+      - id: opt2
+        label: Yes — also exclude bodies within ~15 deg of the Sun
+      - id: opt3
+        label: Yes — also exclude bodies when the Sun is above the horizon (daytime)
+    answer:
+      skipped: false
+      selected_option_ids:
+        - opt1
+      free_text: >-
+        No - altitude > 10 deg is the only gate. An elongation window is a second tuning constant with its own test
+        vectors for a marginal quality gain in a demo ROM; the altitude gate already removes the worst cases. If the
+        list feels wrong in practice a later ticket can add it.
+      answered_by: user
+      answered_at: '2026-12-05T10:46:49.890Z'
+  - id: Q03c
+    phase: Structure
+    prompt: When nothing qualifies for the tonight list, what should the screen show?
+    source: prompt_follow_up
+    follow_up_round: 3
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: Show a 'nothing up' message with the reason (e.g. 'Sun is up')
+      - id: opt2
+        label: Show the best few bodies regardless of altitude (relax the gate)
+      - id: opt3
+        label: Show an empty list with no explanatory text
+    answer:
+      skipped: false
+      selected_option_ids:
+        - opt1
+      free_text: >-
+        Show a 'nothing up' message with the reason (e.g. 'Sun is up'). An empty screen with no text looks broken, and
+        relaxing the gate silently would contradict the rule the screen states. The reason string is deterministic from
+        the gate inputs and testable.
+      answered_by: user
+      answered_at: '2026-12-05T10:46:49.890Z'
+  - id: Q04
+    phase: Assembly
+    prompt: >-
+      Anything else to add before PRD generation? Note: the next step is an interview coverage check, which may still
+      create targeted follow-up questions if gaps are found, and there is an interview approval step before PRD drafting
+      begins.
+    source: final_free_form
+    follow_up_round: null
+    answer_type: free_text
+    options: []
+    answer:
+      skipped: false
+      selected_option_ids: []
+      free_text: >-
+        Nothing to add. Proceed to PRD generation with the decisions recorded above: set-time calendar window 2000-2040;
+        outside the 2026-2030 DST window use US Eastern standard offset (-5) and show the real date; UTC offset is a
+        build-time default overridable on-console for the session; set-time edits never write to the hardware RTC; the
+        10-degree altitude gate applies uniformly to stars, Moon and planets; no solar-elongation window; when nothing
+        qualifies show a 'nothing up' message with the reason. All of these should appear as Decision items in the PRD.
+      answered_by: user
+      answered_at: '2026-12-05T10:49:55.806Z'
+follow_up_rounds:
+  - round_number: 1
+    source: prom4
+    question_ids:
+      - Q01a
+      - Q01b
+  - round_number: 2
+    source: prom4
+    question_ids:
+      - Q02a
+      - Q02b
+  - round_number: 3
+    source: prom4
+    question_ids:
+      - Q03a
+      - Q03b
+      - Q03c
+summary:
+  goals:
+    - Read cartridge RTC when present, fall back to fixed instant otherwise, show which source is active
+    - Set-time screen (Start button) to change date/hour/minute within 2000-2040; sky recomputes on exit
+    - >-
+      Tonight list (Z button) with Moon, five planets, 10 brightest stars above 10 deg altitude, sorted by altitude; A
+      selects to aim view
+    - Recompute sky only when time changes, not every frame
+  constraints:
+    - 'Set-time calendar window: 2000-2040'
+    - 'Outside 2026-2030 DST window: use -5 offset with no DST, show real date'
+    - 'UTC offset: build-time -D default, overridable on-console for session'
+    - Set-time edits are session-local; never write to hardware RTC
+    - 10-degree altitude gate applies uniformly to all bodies
+    - No solar-elongation filter; altitude > 10 deg is the only inclusion gate
+    - Empty tonight list shows 'nothing up' message with reason
+    - Host tests for time conversion, DST rules, and list ordering
+    - make test, make rom, make smoke must all pass
+  non_goals:
+    - Solar-elongation visibility filter
+    - Writing edited time back to hardware RTC
+    - Full 1900-2050 set-time range
+    - Adjustable UTC offset persistence across power cycles
+  final_free_form_answer: >-
+    Nothing to add. Proceed to PRD generation with the decisions recorded above: set-time calendar window 2000-2040;
+    outside the 2026-2030 DST window use US Eastern standard offset (-5) and show the real date; UTC offset is a
+    build-time default overridable on-console for the session; set-time edits never write to the hardware RTC; the
+    10-degree altitude gate applies uniformly to stars, Moon and planets; no solar-elongation window; when nothing
+    qualifies show a 'nothing up' message with the reason. All of these should appear as Decision items in the PRD.
+approval:
+  approved_by: user
+  approved_at: '2026-12-05T11:07:48.113Z'

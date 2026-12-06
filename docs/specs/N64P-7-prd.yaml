@@ -1,0 +1,476 @@
+schema_version: 1
+ticket_id: N64P-7
+artifact: prd
+status: approved
+source_interview:
+  content_sha256: 8cb6fa371d472f5c95b5a0a10b22be0e5bebaa3aed50279306b0932afdec2ad5
+product:
+  problem_statement: >-
+    The ROM shows only one frozen instant (2026-11-29 03:00 UTC), so it cannot answer "what is up in the sky right now
+    over Beacon, NY". Add a real clock source (cartridge RTC when present, the fixed instant otherwise), a set-time
+    screen, and a Z-button "what's up tonight" list that names the Moon, the five planets and the 10 brightest stars
+    above 10 degrees altitude with compass direction and altitude, and turns the view to the selected body.
+  target_users:
+    - A visitor at FN31 holding an N64 controller who wants tonight's sky, with or without an EverDrive 64 X7 RTC
+    - A tester or developer who needs a deterministically reproducible instant and time source for the ROM gates
+    - Maintainers who need the time conversion, DST rules and list ordering held by host tests
+scope:
+  in_scope:
+    - RTC read via libdragon rtc.h (rtc_init / rtc_get_source) with the fixed instant 2026-11-29T03:00:00Z as fallback
+    - On-screen readout naming the time source in use (hardware source, or fixed fallback) and the local time applied
+    - Local-to-UTC conversion with a configurable UTC offset and US DST rules applied only for 2026-2030
+    - 'Set-time screen opened by Start: D-pad edits date, hour, minute and the session UTC offset; sky recomputes on exit'
+    - >-
+      Tonight list opened by Z: Moon, five planets, 10 brightest stars, altitude gate above 10 degrees, sorted by
+      altitude
+    - Compass direction (N, NE, E, SE, S, SW, W, NW) plus altitude per entry; A aims the view at the selected entry
+    - A 'nothing up' panel with a deterministic reason string when no entry qualifies
+    - Recompute the sky only when the time changes; never per frame
+    - Host tests for the time conversion, the DST rules and the list ordering; README.md and docs/specs records updated
+  out_of_scope:
+    - >-
+      Build order step 5: shoulder-button time speed-up/rewind, twilight gradient, star fading, horizon silhouette, moon
+      phases
+    - Writing an edited time back to the hardware RTC (no settimeofday, no rtc_set_source, no rtc write API)
+    - Persisting an on-console UTC offset override across reset or power loss
+    - Set-time navigation beyond 2000-2040
+    - Solar-elongation or daytime filtering of the tonight list
+    - Any new DragonFS asset, packed binary or network ephemeris download
+technical_requirements:
+  architecture_constraints:
+    - >-
+      src/sky/ stays plain C99 with no OS/console headers (no time.h, no gmtime, no mktime): the DST rule and the
+      local-to-UTC conversion are pure calendar arithmetic in src/sky/time.c's days_from_civil style
+    - >-
+      Decision: the conversion lands in a new portable unit src/sky/localtime.c declared in src/sky/sky.h, so the ROM
+      and the host harness compile the same unit; tests/test_c_source_rules.py's SOURCE_FILES and root Makefile's
+      SKY_SRCS are extended in the same change (both are named as modification targets for this ticket)
+    - >-
+      Decision: the tonight-list building (gathering, altitude gate, 10-star cap, altitude sort, compass naming,
+      aim-to-view) lands in src/render/starfield.c/h beside starfield_apply_view, following N64P-6's Decision that
+      render helpers live there
+    - >-
+      Only rom/main.c may reach rtc.h, time.h, joypad.h and libdragon text/draw APIs; every table is static with no
+      allocation, and no trig call runs in the frame loop
+    - >-
+      Decision: RTC polling runs once per second and marks the sky dirty only when the whole-minute local time changes,
+      so a recompute happens at most once a minute plus once per user edit, never per frame
+    - >-
+      Decision: the RTC reading is taken as wall-calendar fields (time(NULL) plus gmtime under libdragon's newlib
+      hooks), per the ticket's 'treat the RTC as local time' rule; libdragon's deprecated rtc_get/rtc_set are not used
+    - >-
+      Frame-loop control keeps the existing joypad_get_buttons_pressed one-flip-per-press pattern (as with C-down/C-up)
+      for Start, Z and A
+    - >-
+      Departure from N64P-3/N64P-6: the frozen 'sky computed once at the fixed instant, sky_time_build never called
+      after startup' constraint is deliberately relaxed to recompute-on-time-change; the fixed instant remains only as
+      the fallback
+    - >-
+      Decision: rom/Makefile adds a UTC_OFFSET command-line knob with a stamp file (same pattern as LINES and
+      SIMULATED_PAN_FRAMES), feeding -DSKY_UTC_OFFSET_DEFAULT into main.c; the set-time screen overrides it for the
+      session in RAM
+  data_model:
+    - >-
+      struct sky_local_time { int year, month, day, hour, minute, second; } - broken-down local wall time, RANGE
+      2000-2040 for edits and 1900-2050 for accepted RTC readings
+    - >-
+      A UTC-offset-in-hours float (whole hours: -5 US Eastern standard, -4 DST) supplied at build time and overridable
+      in RAM
+    - >-
+      struct star_tonight_entry { const char *name; float altitude_degrees; float azimuth_degrees; const char
+      *direction; } and a fixed-capacity struct star_tonight_list with a count and a reason string
+    - >-
+      Capacity is bounded at 16 entries (1 Moon + 5 planets + 10 stars); the 10 brightest stars are the first 10 rows of
+      the committed starfield_star_names table (already ordered by vmag then hr), so no magnitude is read at runtime
+    - A sky stamp (minute-resolution key of the applied UTC instant) held in rom/main.c drives the recompute decision
+  api_contracts:
+    - >-
+      New src/sky/sky.h declarations: struct sky_local_time; float sky_us_eastern_offset_hours(const struct
+      sky_local_time *local) returning -4.0f or -5.0f; double skytime_jd_from_local(const struct sky_local_time *local,
+      float base_offset_hours)
+    - >-
+      DST rule: DST applies from the second Sunday of March 02:00 local to the first Sunday of November 02:00 local, and
+      only for years 2026-2030; every other date, in or outside the library range, uses the base offset with no DST
+    - >-
+      New src/render/starfield.h declarations: void starfield_tonight_build(const struct sky_time *time, const struct
+      sky_observer *observer, struct star_tonight_list *out); const char *starfield_compass_direction(float
+      azimuth_degrees); void starfield_view_aim(float altitude_degrees, float azimuth_degrees, struct star_view *out)
+    - >-
+      Tonight gating: include a body only when altitude_degrees > 10.0f; cap star entries at 10; sort strictly by
+      descending altitude; Decision: ties break by table order then name
+    - >-
+      Decision: compass naming is 8-point with each entry in the nearest 45-degree bucket, measured from north through
+      east to match the azimuth convention sky_altaz_from_equatorial documents (confirm against sky.h RANGE comments
+      while implementing)
+    - >-
+      starfield_view_aim clamps altitude into the range starfield_apply_view already clamps to, so the aimed view stays
+      inside the documented view limits
+    - >-
+      The fallback path keeps the existing SKY_* defines and one sky_time_build(2026, 11, 29, 3, 0, 0,
+      &SKY_OBSERVER_BEACON, &g_time) call, preserving N64P-3's reference instant exactly
+  security_constraints:
+    - 'No writes to hardware state: no settimeofday, no rtc_set_source, no RTC write path (interview Q02b)'
+  performance_constraints:
+    - >-
+      Console math stays single precision (float, sinf, cosf); doubles only in the time/JD layer with the existing
+      reason-comment rule
+    - >-
+      A time-change recompute costs about the existing startup precompute chain (sky, constellations, bodies, labels,
+      draw tables) and must stay within the rebuilt-frame cost N64P-9 measured; the idle frame keeps zero trig and zero
+      recompute
+    - >-
+      Decision: recompute is bounded to at most once per RTC-minute plus once per set-time or offset edit; the stage
+      debugf line reports the recompute and the applied instant so a make rom run can be checked
+    - >-
+      Tonight-list building reads g_time read-only and is independent of the sky precompute chain: it runs once per Z
+      press or sky recompute, never per frame, and does not feed or modify any precompute table
+  reliability_constraints:
+    - >-
+      rtc_init() false, RTC_SOURCE_NONE, or a reading outside the library calendar range 1900-2050 selects the fixed
+      fallback instant, and the screen says so
+    - >-
+      RTC errors (RTC_ENOCLOCK, RTC_EBADCLOCK, RTC_EBADTIME) are reported through rtc_error_str in the stage log and
+      mirrored by the on-screen source label
+    - >-
+      A 'nothing up' list is a normal, deterministic state with a reason string (for example 'Sun is up' or 'nothing
+      above 10 deg'), never a blank panel
+    - >-
+      Decision: any lit-pixel or non-black-fraction shift in build/smoke.png caused by the new on-screen text is
+      measured and recorded in README.md as a Decision, following N64P-6's rule, rather than absorbed by loosening
+      tools/check_screenshot.py thresholds
+  error_handling_rules:
+    - 'Bad RTC data never halts the ROM: it falls back to the fixed instant and labels the source'
+    - >-
+      Set-time edits outside 2000-2040 wrap inside 2000-2040, and month and day fields wrap to valid calendar values for
+      that year
+    - >-
+      A body whose altaz entry point asserts (out-of-range name or instant) is unreachable from the list because the
+      list names only the five committed planet names and the committed star table
+  tooling_assumptions:
+    - >-
+      Decision: source_interview.content_sha256 is left empty because this drafting agent has no hashing tool; LoopTroop
+      fills it (N64P-13 precedent)
+    - >-
+      Gates are the existing ones: make test (lint, vectors-check, pytest -q tests, make test-c), make rom, make smoke;
+      no new target is added
+    - >-
+      Decision: the new host C harness tests/c/utc_main.c is compiled and run by a new tests/test_sky_utc_c.py in the
+      tests/test_sky_twilight_c.py shape (pytest-side compile with HOST_CFLAGS), while src/sky/localtime.c is added to
+      SKY_SRCS so make test-c and make cross also compile it and its entry points are added to build/mips_stub.c
+    - >-
+      Decision: reference rows (DST transition instants for 2026-2030, local/UTC pairs, tonight-list ordering rows) are
+      emitted by tools/generate_vectors.py into tests/vectors/ so make vectors-check holds them
+    - >-
+      libdragon at $(N64_INST) provides rtc.h, joypad.h and the newlib time hooks; ares, Xvfb and ImageMagick provide
+      make smoke
+epics:
+  - id: EPIC-1
+    title: Real clock source and US-Eastern time conversion
+    objective: >-
+      Boot the sky from the cartridge RTC when one exists, from the fixed instant otherwise, and convert local wall time
+      to UTC with documented offset and DST rules.
+    implementation_steps:
+      - >-
+        Call rtc_init early in main(), record rtc_get_source() and rtc_init()'s bool, and label the source on screen
+        plus in a stage debugf line
+      - >-
+        Read the clock as wall-calendar fields, build struct sky_local_time, and convert to JD through the new
+        src/sky/localtime.c
+      - >-
+        Implement the DST rule as pure calendar arithmetic (second Sunday of March, first Sunday of November, 2026-2030)
+        reusing time.c's civil-day machinery
+      - >-
+        Add the Python reference in src/skymodel/ and committed vectors for the same instants, and keep the fallback
+        path on skytime_jd_from_utc unchanged
+    user_stories:
+      - id: US-1
+        title: ROM picks and displays a time source at boot
+        acceptance_criteria:
+          - >-
+            With rtc_init() true, the sky is computed from the RTC-derived instant and the readout names the hardware
+            source (joybus, dd or bb)
+          - >-
+            With rtc_init() false, or an RTC reading outside 1900-2050, the sky is computed from 2026-11-29T03:00:00Z
+            and the readout says the instant is fixed
+          - The applied local date, time, offset and DST state are readable on screen in one short line
+          - >-
+            A stage debugf line reports the source and applied instant without breaking make smoke's screenshot
+            thresholds
+        implementation_steps:
+          - >-
+            Include rtc.h and time.h in rom/main.c; call rtc_init(), then time(NULL) and gmtime to fill struct
+            sky_local_time
+          - Validate the reading against the library range; on failure set a fixed-source flag and use the SKY_* defines
+          - Draw the source label with the existing rdpq text stage and print the same facts with debugf
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - rom
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+      - id: US-2
+        title: Portable local-to-UTC conversion with US DST rules for 2026-2030
+        acceptance_criteria:
+          - >-
+            src/sky/localtime.c converts struct sky_local_time plus a base offset to a UTC JD with no libc time
+            functions and no allocation
+          - >-
+            Offsets are -5 outside the DST window and -4 inside it, transitioning at 02:00 local on the second Sunday of
+            March and the first Sunday of November, only for 2026-2030
+          - >-
+            Outside 2026-2030 but inside 1900-2050 the base offset applies with no DST and the real date is shown
+            (interview Q01b)
+          - >-
+            Host C harness results match the Python reference within a stated tolerance, and the harness prints
+            worst-delta lines like tests/c/time_main.c
+        implementation_steps:
+          - >-
+            Declare struct sky_local_time, sky_us_eastern_offset_hours and skytime_jd_from_local in src/sky/sky.h with
+            RANGE comments and double reason comments
+          - >-
+            Implement nth-weekday-of-month arithmetic in localtime.c, including the documented rule for the ambiguous
+            01:00-02:00 fold
+          - >-
+            Add the Python reference in src/skymodel/ from the same rule and generate committed rows for every 2026-2030
+            transition plus sample instants via tools/generate_vectors.py
+          - >-
+            Write tests/test_sky_utc_c.py plus tests/c/utc_main.c in the twilight/time harness shape, with tolerance
+            bands named next to each comparison
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - vectors-check
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+  - id: EPIC-2
+    title: Set-time screen
+    objective: >-
+      Let Start open a screen that edits date, hour, minute and the session UTC offset within 2000-2040, recomputing the
+      sky on exit.
+    implementation_steps:
+      - Add a mode state (sky, set_time, tonight) driven by pressed-edge Start and Z branches in the existing frame loop
+      - >-
+        Field cursor with D-pad left and right to choose a field and up and down to change it, wrapping inside 2000-2040
+        and valid calendar bounds
+      - >-
+        Show the current local fields, the applied offset (build default or session override) and the DST state while
+        editing
+      - On Start again, apply the edited instant to the sky stamp, mark the sky dirty and return to the sky view
+    user_stories:
+      - id: US-3
+        title: Start edits the time for this session without touching the cart clock
+        acceptance_criteria:
+          - Start opens and closes the set-time screen; the sky is unchanged while it is open
+          - D-pad edits day, month and year (2000-2040), hour 0-23, minute 0-59 and a whole-hour UTC-offset field
+          - Leaving the screen recomputes the sky exactly once for the edited instant and the readout shows the new time
+          - No RTC write API is called anywhere in rom/main.c; an edited instant is lost on reset
+        implementation_steps:
+          - Add pressed-edge Start handling beside the existing C-down and C-up branches in main()'s frame loop
+          - >-
+            Keep the edited struct sky_local_time and offset in static variables; never pass them to settimeofday or
+            rtc_set_source
+          - On close, build the JD through skytime_jd_from_local and bump the sky stamp so EPIC-4 recomputes
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests
+  - id: EPIC-3
+    title: Tonight list and aim-to-body selection
+    objective: >-
+      Z lists what is up (Moon, five planets, 10 brightest stars above 10 degrees, sorted by altitude with compass
+      direction) and A turns the view to the selected entry.
+    implementation_steps:
+      - >-
+        Add struct star_tonight_entry and star_tonight_list, starfield_tonight_build, starfield_compass_direction and
+        starfield_view_aim to src/render/starfield.h and starfield.c
+      - >-
+        Gather the Moon via sky_moon_altaz, the five committed planets via sky_planet_altaz, and stars from the first 10
+        starfield_star_names rows via sky_altaz_from_equatorial
+      - >-
+        Apply the uniform altitude above 10 gate, insert into a fixed 16-slot list in descending altitude order, then
+        render a panel with direction and altitude per row
+      - >-
+        Page the list with D-pad up and down and apply the highlighted entry through starfield_view_aim into g_view,
+        invalidating the view cache
+    user_stories:
+      - id: US-4
+        title: Portable tonight-list builder with host-tested ordering
+        acceptance_criteria:
+          - Only bodies with altitude above 10 degrees are listed, uniformly for Moon, planets and stars (Q03a)
+          - At most 10 star entries and at most one entry per body; no solar-elongation or daytime filter (Q03b)
+          - >-
+            Entries are sorted by descending altitude with the documented tie rule, each carrying an 8-point compass
+            direction
+          - >-
+            An empty build reports a deterministic reason string ('Sun is up' when sky_sun_altitude is above the
+            horizon, otherwise 'nothing above 10 deg')
+        implementation_steps:
+          - >-
+            Implement gathering, capping, insertion sort and compass bucketing in starfield.c with float32 math and no
+            allocation
+          - >-
+            Extend tests/c/render_main.c with tonight rows for committed instants (the fixed instant and a DST-window
+            instant) asserting gate, order and reason strings
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test-c
+      - id: US-5
+        title: Z opens the list and A aims the view at the selection
+        acceptance_criteria:
+          - Z toggles the tonight panel without disturbing the drawn star field behind it
+          - Each row shows name, compass direction and integer degrees of altitude, with a cursor marking the selection
+          - A sets g_view to the selected entry's altitude and azimuth and the star field redraws centred on it
+          - With no qualifying body the panel shows the 'nothing up' message and its reason instead of an empty list
+          - The panel is rebuilt when the sky recomputes while it is open
+        implementation_steps:
+          - Add pressed-edge Z and A branches in the frame loop beside Start, keeping one action per press
+          - >-
+            Call starfield_tonight_build from the precompute stage, not the per-frame stage, and store the list in a
+            static buffer
+          - >-
+            Draw the panel with the existing rdpq text stage inside a reserved rectangle that does not cover the
+            frame-time readout
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - rom
+  - id: EPIC-4
+    title: Recompute-on-time-change and gate upkeep
+    objective: >-
+      Recompute the sky only when the applied time changes, and extend the source, end-to-end, README and spec-record
+      gates to the new structure.
+    implementation_steps:
+      - >-
+        Hold a sky stamp (applied minute key) plus a dirty flag; poll the RTC once per second and set the flag only on a
+        minute change or a user edit
+      - >-
+        Run the existing precompute chain (sky, constellations, bodies, labels, draw tables) once when dirty, then
+        invalidate the view cache (g_view_stamp and g_view_cache_valid)
+      - >-
+        Extend tests/test_rom_source.py's frame-loop token-order and pressed-edge gates to name the Start, Z and A
+        branches and the new stages
+      - >-
+        Add tests/test_n64p7_end_to_end.py walking the RTC and fallback defines through the new library entry points to
+        the render harness rows
+      - >-
+        Tonight-list building uses g_time read-only, runs once per Z-press or sky recompute, and is independent of the
+        precompute chain: it never modifies any precompute table or triggers a recompute
+    user_stories:
+      - id: US-6
+        title: The sky recomputes only when the time changes
+        acceptance_criteria:
+          - An idle frame calls neither sky_time_build nor any body position entry point
+          - One minute change, one set-time exit or one offset edit triggers exactly one recompute of the whole chain
+          - >-
+            Constellation lines, body markers, labels and the tonight list all reflect the new instant after that
+            recompute
+          - The stage log reports the recompute count so a run can confirm it is at most one per minute
+          - >-
+            View-only actions (stick pan, A-select from the tonight list) refresh the view cache only and never set the
+            time-dirty flag or trigger the precompute chain
+        implementation_steps:
+          - Gate the precompute calls behind the dirty flag at the top of the frame loop, then call view_cache_refresh
+          - Keep the clock poll on a 60-frame counter so no RTC or conversion call runs every frame
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_rom_source.py
+      - id: US-7
+        title: Documentation and spec records match the new behaviour
+        acceptance_criteria:
+          - >-
+            README.md documents the time source behaviour, the new UTC-offset build knob on rom/Makefile and the Start,
+            Z and A controls
+          - README.md records the measured make smoke picture shift as a Decision, and test_readme.py passes
+          - >-
+            docs/specs/README.md carries the N64P-7 row and tests/test_spec_records.py's RECORDED_TICKETS,
+            EXPECTED_SUMMARY and EXPECTED_TITLE include it
+          - make test, make rom and make smoke all pass from a clean checkout
+        implementation_steps:
+          - >-
+            Add a rom/Makefile UTC_OFFSET knob with its own stamp file, mirroring LINES and SIMULATED_PAN_FRAMES,
+            feeding -DSKY_UTC_OFFSET_DEFAULT
+          - >-
+            Update README.md's Commands and status sections and add the N64P-7 spec index row beside the copies
+            LoopTroop records
+          - Restate tests/test_n64p6_end_to_end.py's fixed-instant assertion only as far as the new RTC path requires
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+risks:
+  - >-
+    Unresolved source contradiction: the ticket says 'treat the RTC as local time with a UTC offset', while
+    /opt/libdragon-src/include/rtc.h documents Joybus and 64DD clocks as wall clocks integrated with newlib time
+    (UTC-based time_t). Both readings are kept as written; on real hardware this can apply the offset twice. Recorded,
+    not reconciled.
+  - >-
+    The US DST rule for 2026-2030 is a rule-based reference, not a Skyfield oracle (Skyfield provides no timezone data);
+    correctness rests on the committed transition vectors and the Python reference.
+  - >-
+    tests/test_n64p6_end_to_end.py pins the fixed SKY_* instant and the single sky_time_build call; the RTC path may
+    force a deliberate restatement of that N64P-6 gate.
+  - >-
+    New on-screen text (source label, tonight panel) changes build/smoke.png and can push tools/check_screenshot.py
+    thresholds; the shift must be measured and recorded before thresholds are touched.
+  - >-
+    A full recompute per minute is heavier than an idle frame and could exceed the N64P-9 frame budget while the list
+    panel is open; measure it in the stage log.
+  - >-
+    The 02:00 fold ambiguity and the software-clock fallback (RTC_SOURCE_NONE also covers ares, so make smoke always
+    takes the fixed path) are untested on real hardware.
+  - >-
+    rtc.h includes preview.h and is marked @preview in libdragon; API changes between libdragon versions could break the
+    build or alter rtc_init's contract. Confirm symbols against /opt/libdragon-src/include/rtc.h at implementation time.
+approval:
+  approved_by: user
+  approved_at: '2026-12-05T11:43:38.287Z'

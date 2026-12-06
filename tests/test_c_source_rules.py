@@ -29,6 +29,7 @@ SKY_DIR = ROOT / "src" / "sky"
 SOURCE_FILES = (
     "sky.h",
     "time.c",
+    "localtime.c",
     "coords.c",
     "sun.c",
     "moon.c",
