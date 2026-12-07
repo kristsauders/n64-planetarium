@@ -1,0 +1,670 @@
+schema_version: 1
+ticket_id: N64P-11
+artifact: prd
+status: approved
+source_interview:
+  content_sha256: cbf646ce2b6562ba11e19d068b5a3bea939961136554dbe2ada63a9b251d2aa2
+product:
+  problem_statement: >-
+    The star field ROM pans the sky but never tells the player which way they are looking: there is no horizon, no
+    compass points, and the only status text is the 8x8 debug-font frame-time readout at (8, 12) and the applied instant
+    at (8, 24), which on real hardware is a tiny blurry patch hidden in the overscan. Add a flat altitude-0 horizon with
+    a dark ground fill, the eight compass labels at their projected horizon positions, and a hidden-by-default info
+    panel (D-down) showing frame time and the current view direction and altitude in a larger readable font, with all
+    on-screen text inside the TV title-safe area.
+  target_users:
+    - N64 owner panning the sky on real hardware or in ares and needing to know which way they are looking
+    - Maintainer running make test, make rom and make smoke from a clean checkout
+    - Later tickets (ridgeline silhouette, optimisation) building on the horizon geometry and the readable font asset
+scope:
+  in_scope:
+    - Flat altitude-0 horizon line drawn across the view when it is on screen, with a dark ground fill below it
+    - Eight compass labels (N, NE, E, SE, S, SW, W, NW) at their projected horizon positions, hidden when off screen
+    - Info panel in the normal sky view, hidden by default, toggled with D-down on pressed-edge semantics
+    - 'Panel content: frame time plus the current view direction and altitude, for example ''S 180 / 30'''
+    - >-
+      Date/time readout stays always visible and is moved inside the title-safe area (about 32 px in horizontally, 24 px
+      vertically)
+    - >-
+      Readable font about 2x the 8 px debug height, built with mkfont from DejaVu Sans Mono committed with its licence,
+      glyph-limited, staged into rom/filesystem/
+    - Host tests for horizon and compass-label placement maths (which labels are visible for a given view, and where)
+    - Measured frame time reported in README.md in the style of the N64P-8 per-rung table
+  out_of_scope:
+    - Mount Beacon ridgeline silhouette, terrain-profile data and ridgeline fill (deferred ticket)
+    - Any control mapping other than D-down in UI_MODE_SKY; no change to the set-time or tonight D-pad behaviour
+    - Folding the always-on date/time readout into the toggled panel
+    - Build-time font download, or any other new network reach
+    - Redefining or hardening the pre-existing red frame-cost gates in tests/test_n64p9_frame_cost.py
+    - Loosening tools/check_screenshot.py thresholds
+    - Partial horizon clipping of constellation segments (N64P-5 whole-segment skipping stays)
+technical_requirements:
+  architecture_constraints:
+    - >-
+      Inherited from docs/specs/N64P-9-prd.yaml: per-frame math is single precision float, the frame loop allocates
+      nothing, projection runs through the view cache (rom/main.c:2964 view_cache_refresh) and re-projects only when
+      g_view changes.
+    - >-
+      Inherited from docs/specs/N64P-5-prd.yaml: horizontal/thin line stages are quads built with rdpq_set_mode_standard
+      plus RDPQ_COMBINER_FLAT and rdpq_set_prim_color, then rdpq_set_mode_fill is restored before draw_stars; no new
+      make targets; assets staged by the existing rom and smoke recipes.
+    - >-
+      Frame-loop token order pinned by tests/test_rom_source.py must stay green: rdpq_attach_clear,
+      rdpq_set_mode_standard, draw_constellations(), rdpq_set_mode_fill, draw_stars(), draw_bodies(), draw_labels(),
+      rdpq_text_printf, rdpq_detach_show. New horizon and compass stages are inserted in the same standard-mode band.
+    - >-
+      New placement maths lives in src/render/starfield.c/h with its include allow-list (stddef.h, stdint.h, math.h,
+      assert.h, string.h, src/sky/sky.h, src/render/starfield.h) and no libdragon includes
+      (tests/test_render_starfield_c.py:244).
+    - >-
+      libdragon APIs used only as declared in /opt/libdragon-src/include: rdpq_font_load (rdpq_font.h),
+      rdpq_text_register_font and rdpq_text_printf (rdpq_text.h, (x, y) is the text baseline), rdpq_fill_rectangle,
+      joypad_get_buttons_pressed (joypad.h:563, joypad_buttons_t d_down at :172-178).
+    - >-
+      Decision (interview Q02): D-down is the info-panel toggle and is accepted only in UI_MODE_SKY;
+      rom/main.c:3894-3909 (set-time fields) and 3920-3928 (tonight cursor) keep their existing d_down handling
+      untouched, which is what makes D-down free.
+    - >-
+      Decision (interview Q03, ticket point 3): DejaVu Sans Mono is committed as the source TTF; a second font slot
+      (STARS_PANEL_FONT_ID 2) carries it, and STARS_FONT_ID 1 (FONT_BUILTIN_DEBUG_MONO, rom/main.c:3656) stays as it is
+      for the set-time and tonight screens so their pinned layouts are unchanged.
+  data_model:
+    - >-
+      struct star_horizon { float x0; float y0; float x1; float y1; int visible; } declared in src/render/starfield.h:
+      the gnomonic image of the altitude-0 great circle is a straight line, derived from the view basis and clipped to
+      the 320x240 frame; visible 0 with x/y 0 when the horizon is behind the view or wholly outside the field of view.
+    - >-
+      struct star_screen g_compass_screen[8] static table in rom/main.c, one entry per azimuth
+      0/45/90/135/180/225/270/315 at altitude 0, rebuilt in view_cache_refresh only when the view stamp changes (same
+      rule as g_star_screen, g_body_screen and the segment table).
+    - >-
+      static int g_panel_on = 0 in rom/main.c beside g_ui_mode (rom/main.c:619-623): 0 means the panel is hidden, which
+      is the boot state.
+    - >-
+      Decision: STARFIELD_TITLE_SAFE_MARGIN_X (32.0f) and STARFIELD_TITLE_SAFE_MARGIN_Y (24.0f) declared in
+      src/render/starfield.h; all text this ticket adds or moves is checked against the resulting 32..288 x 24..216
+      rectangle in baseline terms, accounting for the loaded font's glyph height.
+    - >-
+      Decision: reserved readout rectangle is recomputed from the new font metrics. STARFIELD_LABEL_RESERVED_MAX_X /
+      STARFIELD_LABEL_RESERVED_MAX_Y (currently 120.0f / 42.0f) move with the readout to its new title-safe position,
+      because label_rectangle_over_readout (rom/main.c:3537) culls labels against it.
+    - >-
+      Committed font data: data/fonts/DejaVuSansMono.ttf, its licence text, and a charset file naming the glyphs the ROM
+      prints (compass letters, digits, space, colon, slash, period, hyphen, plus/minus, percent, degree); the generated
+      .font64 is a staged build output, not committed.
+  api_contracts:
+    - >-
+      src/render/starfield.h gains a horizon entry point taking a struct star_basis and returning struct star_horizon,
+      and a compass entry point taking an azimuth plus the basis and returning struct star_screen, reusing
+      starfield_project_vector and starfield_label_place's cull and reserved-rectangle rules, plus a text-rectangle
+      inside-title-safe-bounds check for compass labels; never NaN or inf, visible 0 implies x/y 0.
+    - >-
+      src/render/starfield.h gains a pure-C view readout formatter (compass name from starfield_compass_direction,
+      azimuth 000-359, altitude -90..90) so the panel's string is host-testable instead of formatted only in printf.
+    - >-
+      Both new entry points are reachable from tests/c/render_main.c so the host gates exercise the code the ROM runs
+      (N64P-9 api_contracts); the harness's declared check count stays in step with tests/test_render_harness_c.py.
+    - >-
+      Decision: panel format is two printf lines: "%.1f ms" for frame time and "%s %03d / %02d" for direction (compass
+      name, three-digit azimuth, integer altitude), matching the ticket's 'S 180 / 30' example.
+    - >-
+      Font loading contract: rdpq_text_register_font(STARS_PANEL_FONT_ID, rdpq_font_load("rom:/DejaVuSansMono.font64"));
+      a missing staged font fails rom/Makefile with a named message, as the constellations.bin prerequisite does
+      (rom/Makefile:169-191).
+  security_constraints:
+    - >-
+      No target reaches the network: the TTF is copied from the local
+      /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf (verified present) and its licence text is committed, per the
+      Makefile network-token gate.
+    - >-
+      The font's licence text and provenance are recorded in data/README.md's File/What/Source/Licence table in the
+      existing style.
+  performance_constraints:
+    - >-
+      Horizon and compass placement are dot-product and division work through the cached basis: no per-frame trig, no
+      allocation, and the tables are rebuilt only on a view change.
+    - >-
+      The compass pass is eight projections per rebuilt cache, not per frame, and is skipped entirely when the horizon
+      is not visible.
+    - >-
+      Decision: N64P-11 reports its own added ticks against the existing 156,250-tick added-work budget used in
+      README.md's N64P-8 table, and must not increase the pre-existing at-rest overrun (worst added_ticks 788,443
+      against the 781,250 budget recorded at README.md:830).
+    - >-
+      Keep the .font64 small by limiting the glyph set with mkfont --charset; a whole-font build would grow text cost
+      and texture memory.
+    - >-
+      Decision: the loaded font's texture size in bytes and the chosen mkfont point size are recorded in README.md
+      alongside the frame-time table.
+  reliability_constraints:
+    - >-
+      Panel hidden at boot: the default picture is the sky plus horizon, compass labels and the title-safe readouts;
+      nothing else changes the opening view.
+    - >-
+      Ground fill luminance stays below tools/check_screenshot.py BLACK_LUMINANCE_MAX (32) so the filled area counts as
+      black and MAX_NONBLACK_FRACTION is unaffected; the horizon line reuses the dim constellation-line colour band so
+      its lit pixels are of the kind the checker already counts.
+    - >-
+      One D-down press is one toggle: joypad_get_buttons_pressed reports the transition frame only, so a held button
+      does not flicker.
+    - >-
+      make test, make rom and make smoke stay green except for the two pre-existing red at-rest gates, which stay
+      untouched and are named in the report.
+    - >-
+      Any lit-pixel or calibration shift caused by the horizon, the ground fill or the moved readouts is recorded as a
+      Decision, not absorbed by changing checker constants.
+  error_handling_rules:
+    - >-
+      A horizon whose line endpoints fall outside the guard band (STARFIELD_GUARD_BAND_MIN_X through
+      STARFIELD_GUARD_BAND_MAX_X and the Y pair) is reported visible 0 and nothing is queued, so near-vertical views
+      cannot overflow rdpq fixed point.
+    - >-
+      A compass point behind the view, off screen, inside the reserved readout rectangle, or whose text rectangle
+      extends past the title-safe bounds is visible 0 and its label is not printed.
+    - >-
+      A missing or stale .font64 in rom/filesystem/ fails the ROM build with a named message rather than drawing with a
+      fallback font.
+    - >-
+      If rdpq_font_load returns NULL at boot, rom/main.c calls the existing fail() style used by the stars.bin loader
+      and stops; no silent fallback to the debug font.
+    - ares logging Vulkan init failed is an environment gap (exit 2), not a ROM fault.
+  tooling_assumptions:
+    - >-
+      Root Makefile defines lint, vectors-check, test, test-c, cross, rom, smoke and clean (target names frozen);
+      rom/Makefile includes $(N64_INST)/include/n64.mk with N64_MKDFS_ROOT filesystem.
+    - >-
+      mkfont is available as $(N64_MKFONT) from n64.mk:73; its flags are taken from
+      /opt/libdragon-src/src/rdpq/mkfontbuiltin.sh (-s point size, --range or --charset, -o output dir, --outline,
+      -c/--compress).
+    - >-
+      Host gates are gcc -std=c99 -Wall -Wextra -Werror -O2 harnesses plus python3 -m pytest -q, per the existing tests/
+      gates and tests/test_label_harness_c.py architecture.
+    - >-
+      Frame-time numbers come from the ROM's TICKS_READ stage windows logged as 'stage: frame timing:' lines in
+      build/ares_stdout.log, never from ares wall-clock (N64P-9 Decision).
+epics:
+  - id: EPIC-1
+    title: Horizon line and dark ground fill
+    objective: >-
+      Put a flat altitude-0 horizon in the view with a dark ground below it, computed in the host-testable render layer
+      and drawn in the frame loop's line band.
+    implementation_steps:
+      - >-
+        Declare struct star_horizon and the horizon entry point in src/render/starfield.h; implement it in starfield.c
+        from the view basis (the altitude-0 great circle projects to a straight line), clipped to the frame and guarded
+        against far endpoints.
+      - >-
+        Cache the horizon per view in rom/main.c beside the existing cached tables, rebuilt only when the view stamp
+        changes in view_cache_refresh.
+      - >-
+        Add draw_horizon() in the standard-mode band with draw_constellations: ground fill as axis-aligned quads below
+        the line, then the thin line quad, then rdpq_set_mode_fill before draw_stars.
+      - >-
+        Extend tests/c/render_main.c with horizon rows and add the Python oracle gate, plus tests/test_rom_source.py
+        token-order pins for the new stage.
+    user_stories:
+      - id: US-1
+        title: Horizon geometry is computed in the render layer and host-tested
+        acceptance_criteria:
+          - >-
+            starfield.h declares a horizon entry point taking the view basis and returning the line endpoints plus
+            visible, with visible 0 and x/y 0 when the horizon is behind the view or wholly off screen
+          - >-
+            Harness rows for views at altitude -20, 0, 30 and 70 report endpoints that a Python oracle recomputes from
+            the gnomonic projection within 1e-3 px (tolerance stated next to the test)
+          - The harness's declared check count is registered in tests/test_render_harness_c.py
+          - >-
+            The new code stays float32, allocation-free and within the include allow-list enforced by
+            tests/test_render_starfield_c.py
+          - make test-c passes
+        implementation_steps:
+          - >-
+            Implement the line from the basis by expressing the site-up direction in basis coordinates and taking the
+            projected set of directions with zero up component; validate with a two-anchor projection fallback in the
+            oracle
+          - Clip endpoints to 0..320 x 0..240 and report visible 0 when both ends fall outside the guard band
+          - Print data rows in tests/c/render_main.c in the existing 'label case=... x=... y=... visible=...' style
+          - >-
+            Model the oracle on tests/test_label_harness_c.py: same translation units, constants read out of starfield.h
+            rather than restated; perturbation checks include disabling the forward cull, widening the guard band, and
+            swapping an anchor azimuth — each must break the oracle
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test-c
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_horizon_harness_c.py
+      - id: US-2
+        title: The horizon draws with a dark ground fill below it
+        acceptance_criteria:
+          - >-
+            Nothing is queued when the horizon reports visible 0 (straight-up or straight-down views draw no line and no
+            fill)
+          - >-
+            Ground fill colour has Rec.601 luminance below tools/check_screenshot.py BLACK_LUMINANCE_MAX (32), so the
+            filled area still counts as black and MAX_NONBLACK_FRACTION is unchanged
+          - >-
+            tests/test_rom_source.py's pinned frame-loop token order stays green with the new stage inserted in the line
+            band
+          - make smoke passes on the default (panel hidden) picture
+        implementation_steps:
+          - >-
+            Decision: fill below the horizon with rdpq_fill_rectangle scanline quads at RGBA32(8, 10, 16, 255)
+            (luminance about 10), so the checker sees black
+          - >-
+            Decision: draw the horizon itself with N64P-5's two-triangle thin quad at the existing STARS_LINE_R/G/B band
+            (luminance about 67, dimmer than the faintest star) at 1 px width
+          - >-
+            Insert draw_horizon() between draw_constellations() and rdpq_set_mode_fill and extend
+            tests/test_rom_source.py's order assertions accordingly
+          - >-
+            Measure and record any lit-pixel shift from the added line in the measurement record rather than touching
+            checker constants
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_rom_source.py
+  - id: EPIC-2
+    title: Compass labels at the horizon
+    objective: >-
+      Label N, NE, E, SE, S, SW, W and NW at their projected horizon positions with the existing text drawing, hiding
+      the ones off screen.
+    implementation_steps:
+      - >-
+        Add a compass placement entry point in src/render/starfield.c projecting each of the eight azimuths at altitude
+        0 through the cached basis, reusing starfield_project_vector and starfield_label_place's reserved-rectangle
+        cull.
+      - >-
+        Anchor each label just above the horizon line at its own x, using the glyph metrics already declared in
+        starfield.h (STARFIELD_GLYPH_ADVANCE_PX, STARFIELD_GLYPH_HEIGHT_PX).
+      - >-
+        Draw the labels in a pass beside draw_labels (rom/main.c:3576) through rdpq_text_printf, skipped wholly when the
+        horizon is not visible.
+      - Add harness rows and a Python oracle for visibility and positions at several views, with perturbation checks.
+    user_stories:
+      - id: US-3
+        title: Compass label visibility and positions are host-tested maths
+        acceptance_criteria:
+          - >-
+            A new starfield entry point returns a struct star_screen per compass azimuth at altitude 0 for a given
+            basis, using the existing >90-degree cull and reserved-rectangle rules
+          - >-
+            Harness rows for at least four views (az 180 alt 30, az 90 alt 0, az 0 alt 60, az 270 alt -15) match a
+            Python oracle's visible flags and x/y within 1e-3 px (tolerance stated next to the test)
+          - Names come from starfield_compass_direction's existing 45-degree buckets, not a new table
+          - >-
+            A compass label whose text rectangle (n * STARFIELD_GLYPH_ADVANCE_PX wide, STARFIELD_GLYPH_HEIGHT_PX tall
+            above baseline) extends past the title-safe bounds (32..288 x 24..216) is reported visible 0
+          - make test-c and the new pytest oracle gate pass
+        implementation_steps:
+          - >-
+            Add a static struct star_screen compass table in rom/main.c rebuilt in view_cache_refresh under the existing
+            g_view_stamp check
+          - >-
+            Offset the anchor upward by the label glyph height so the label sits above the horizon rather than on the
+            line
+          - Print 'compass case=... az=... alt=... x=... y=... visible=...' rows from tests/c/render_main.c
+          - >-
+            Extend tests/test_label_harness_c.py (or a sibling following its architecture) with the oracle recomputing
+            visibility from the projection
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test-c
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_label_harness_c.py
+      - id: US-4
+        title: Visible compass labels render on the console
+        acceptance_criteria:
+          - >-
+            Labels print through rdpq_text_printf with the font STARS_FONT_ID in a pass between draw_bodies and the
+            readout printfs, asserted by tests/test_rom_source.py
+          - A label whose placement is off screen or inside the reserved readout rectangle is not printed
+          - The whole compass pass is skipped when the horizon is not visible
+          - make smoke passes and the labels read as compass points in the smoke picture
+        implementation_steps:
+          - >-
+            Decision: compass labels keep STARS_FONT_ID (the 8x8 debug mono) because the ticket says to use the existing
+            text drawing and this leaves N64P-6/N64P-13's pinned label placements and clearance maths untouched; the
+            larger font is reserved for the readout and panel
+          - Gate the pass on the cached horizon's visible flag
+          - Reuse label_rectangle_over_readout (rom/main.c:3537) for the readout clearance test
+          - Extend tests/test_rom_source.py with the new draw pass position and the visibility gate
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_rom_source.py
+  - id: EPIC-3
+    title: Readable font built from a committed DejaVu Sans Mono
+    objective: >-
+      Ship a permissively licensed TTF in the repo and a small glyph-limited .font64 staged into DragonFS, registered in
+      a second font slot, and move all status text inside the title-safe area.
+    implementation_steps:
+      - >-
+        Commit data/fonts/DejaVuSansMono.ttf plus its licence text and a charset file listing the glyphs the ROM prints;
+        add the provenance rows to data/README.md.
+      - >-
+        Build the .font64 with mkfont in the existing rom and smoke staging recipes into rom/filesystem/, and make
+        rom.dfs depend on it with a named failure rule; clean removes it.
+      - >-
+        Register STARS_PANEL_FONT_ID with rdpq_font_load in main() beside the existing builtin registration
+        (rom/main.c:3656).
+      - >-
+        Move the frame-time line (rom/main.c:4152) and the applied-instant line (4146) into the title-safe box and
+        recompute the reserved readout rectangle from the new font's metrics.
+    user_stories:
+      - id: US-5
+        title: The font asset is committed with its licence and stages into the ROM filesystem
+        acceptance_criteria:
+          - >-
+            data/fonts/DejaVuSansMono.ttf and its licence text exist and data/README.md names the source and licence in
+            the existing table style
+          - >-
+            The generated .font64 contains only the glyphs the ROM prints and is produced by mkfont with no build-time
+            download
+          - >-
+            rom/Makefile makes rom.dfs depend on the staged font with a named failure message, clean removes it,
+            tests/test_rom_dfs_assets.py covers it, and if rdpq_font_load returns NULL at boot the ROM stops with a
+            named message rather than falling back to the debug font
+          - make rom passes from a clean checkout
+        implementation_steps:
+          - >-
+            Copy the TTF from /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf (verified present locally) into
+            data/fonts/
+          - >-
+            Decision: build with $(N64_MKFONT) using --charset data/fonts/panel-charset.txt -s 16 --outline 1 --compress
+            0, mirroring /opt/libdragon-src/src/rdpq/mkfontbuiltin.sh's flag set, so the texture stays small and the
+            height is about 2x the 8 px debug font
+          - >-
+            Stage the output into rom/filesystem/ from the existing rom and smoke recipes with no new make targets
+            (N64P-5 Decision) and add the rom.dfs prerequisite in rom/Makefile's named-failure style
+          - >-
+            Register the font in main() with rdpq_text_register_font(STARS_PANEL_FONT_ID,
+            rdpq_font_load("rom:/DejaVuSansMono.font64")); record the loaded glyph metrics and texture size in README
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - rom
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_rom_dfs_assets.py
+      - id: US-6
+        title: Status text is readable and inside the title-safe area
+        acceptance_criteria:
+          - >-
+            The frame-time and applied-instant lines print with STARS_PANEL_FONT_ID at positions whose whole text
+            rectangle lies in x 32..288 and y 24..216
+          - The date/time line stays printed every frame outside the panel (interview Q02)
+          - >-
+            STARFIELD_LABEL_RESERVED_MAX_X / STARFIELD_LABEL_RESERVED_MAX_Y name the new readout rectangle and the label
+            clearance gates stay green
+          - make smoke passes with the new readout position
+        implementation_steps:
+          - >-
+            Read the loaded font's glyph advance and height once at startup and derive the readout box and title-safe
+            bounds from them instead of hard-coding the 6 x 8 constants
+          - >-
+            Move the two printfs from (8, 12) and (8, 24) to the new title-safe coordinates and update the pinned
+            readout assertions in tests/test_rom_source.py
+          - >-
+            Update the reserved rectangle constants in starfield.h and the expectations in tests/test_label_harness_c.py
+            in the same commit
+          - Update the README smoke-picture description for the moved readout
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_rom_source.py
+                - tests/test_label_harness_c.py
+  - id: EPIC-4
+    title: Info panel toggled with D-down
+    objective: >-
+      Give the player a hidden-by-default panel showing frame time and where they are looking, without disturbing any
+      existing or planned button.
+    implementation_steps:
+      - Add static int g_panel_on = 0 in rom/main.c beside g_ui_mode, hidden at boot.
+      - >-
+        Add a mode-gated D-down branch to the existing joypad_get_buttons_pressed chain after the L/R time-rung branch
+        (around rom/main.c:3885).
+      - >-
+        Gate the panel's printf on g_panel_on and print it with STARS_PANEL_FONT_ID inside the title-safe box below the
+        readout lines.
+      - Extend tests/test_rom_source.py with the mode gate, the hidden default and the panel printf.
+    user_stories:
+      - id: US-7
+        title: D-down in the normal sky view toggles the panel
+        acceptance_criteria:
+          - The panel is hidden at boot and shows no extra text in the default picture
+          - >-
+            pressed.d_down in the frame loop toggles it only when g_ui_mode is UI_MODE_SKY; the set-time field step
+            (rom/main.c:3906) and the tonight cursor step (3925) are unchanged
+          - >-
+            One press is one toggle and a held D-down does not flicker, because joypad_get_buttons_pressed reports the
+            transition frame only
+          - tests/test_rom_source.py asserts the mode gate and the hidden-by-default initialiser
+        implementation_steps:
+          - >-
+            Insert if (pressed.d_down) { if (g_ui_mode == UI_MODE_SKY) { g_panel_on = !g_panel_on; } } in the existing
+            pressed chain
+          - >-
+            Document the mapping in README.md's controls section: D-down is the info panel in the sky view; D-pad still
+            edits fields in set-time and walks the tonight list
+          - Keep the C-down, C-up, Start, Z, A and L/R branches untouched, which is why D-down is the clash-free choice
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_rom_source.py
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+      - id: US-8
+        title: The panel shows frame time and the view direction and altitude
+        acceptance_criteria:
+          - >-
+            When shown, the panel prints the current view as compass name, azimuth and altitude in the ticket's 'S 180 /
+            30' form, and the frame-time milliseconds value
+          - >-
+            Values come from g_view and the existing stage tick windows (g_ticks_cpu/proj/rdpq/text/total); no new
+            timing API is introduced
+          - >-
+            The panel's text rectangles lie inside the title-safe box and do not overlap the compass labels or the
+            reserved readout rectangle
+          - A host test asserts the readout formatter's output for named views
+        implementation_steps:
+          - >-
+            Decision: implement the formatter in src/render/starfield.c (compass name plus 3-digit azimuth plus integer
+            altitude) so the string is host-testable rather than only formatted on console
+          - >-
+            Print the direction line and the ms line with rdpq_text_printf on panel rows just below the readout lines,
+            gated on g_panel_on
+          - >-
+            Add harness rows feeding known views through the formatter and check them against a Python oracle at
+            exact-string equality
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test-c
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+  - id: EPIC-5
+    title: Frame-time report and documentation
+    objective: >-
+      Measure what the horizon, compass labels and panel cost and publish it the way earlier tickets published their
+      numbers.
+    implementation_steps:
+      - >-
+        Run make smoke and read the ROM's stage timing lines from build/ares_stdout.log for the default view and for a
+        simulated pan (SIMULATED_PAN_FRAMES=120).
+      - >-
+        Report total_ticks and added_ticks with the panel hidden and shown, and the layer's cost against the README's
+        recorded N64P-10 at-rest baseline.
+      - >-
+        Add the table, the D-down control mapping and the font provenance to README.md, and mirror the run record in the
+        docs/specs measurement convention.
+      - >-
+        Extend tests/test_readme.py to pin the new rows and section, and re-run make test, make rom and make smoke at
+        the final commit.
+    user_stories:
+      - id: US-9
+        title: Measured frame time is reported in README.md
+        acceptance_criteria:
+          - >-
+            README.md gains a frame-time section in the N64P-8 table style with total_ticks, total_ms and added_ticks
+            for panel hidden and panel shown at the opening view and during a simulated pan, taken from the ROM's tick
+            stages
+          - >-
+            The report states the delta against the existing 156,250-tick added-work budget and does not change any
+            constant in tests/test_n64p9_frame_cost.py or tools/check_screenshot.py
+          - The two pre-existing red at-rest gates are named as pre-existing and untouched, not re-derived or fixed
+          - >-
+            tests/test_readme.py passes with the new rows pinned, and make test, make rom and make smoke pass apart from
+            those pre-existing gates
+        implementation_steps:
+          - >-
+            Decision: measure with the D-down panel toggle (hidden versus shown) and compare the layer cost with
+            README.md's recorded N64P-10 baseline, so no new build knob or runtime control is added
+          - >-
+            Copy the stage numbers out of build/ares_stdout.log rather than restating estimates, keeping the
+            tick-versus-wall-clock caveat from docs/MEASUREMENTS.md
+          - >-
+            Write the README rows and the controls and font documentation in the existing section formats, then re-run
+            the three gates and record the results
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - rom
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+risks:
+  - >-
+    Unresolved contradiction kept open: the ticket's Done-when requires make test green from a clean checkout, while
+    README.md:830 and docs/reviews/N64P-8-final-review.md record two pre-existing red gates in
+    tests/test_n64p9_frame_cost.py (worst added_ticks 788,443 over the 781,250 budget) that N64P-8 handed to a later
+    optimisation ticket. This PRD requires N64P-11 not to worsen or re-derive them; LoopTroop must reconcile the
+    Done-when wording.
+  - >-
+    Open ambiguity: the ticket says 'keep all on-screen text inside the title-safe area', but body, star and
+    constellation labels already draw near the frame edges under N64P-6's pinned placements. Decision applies the rule
+    to the text this ticket adds or moves; applying it to every label would change pinned tests.
+  - >-
+    The DejaVu licence text was not found beside the local TTF (/usr/share/fonts/truetype/dejavu holds no licence file
+    and there is no /usr/share/doc/dejavu-fonts). The committed licence must come from a local copy or be transcribed
+    from the DejaVu Font License (Bitstream Vera derived); LoopTroop should confirm its source.
+  - >-
+    Moving the readouts out of the (8, 12) and (8, 24) corners changes the text box tools/check_screenshot.py excludes
+    from lit-pixel counting, and changes the reserved readout rectangle that label culling depends on; both must move
+    together or labels start colliding with the panel.
+  - >-
+    A larger font raises text cost and font texture size; if the measured panel text overruns the added-work budget,
+    shrink the glyph set via mkfont --charset before touching any screenshot or cost threshold.
+  - >-
+    The straight-line horizon degenerates near views at or beyond the zenith: endpoint magnitude blows up. The host
+    oracle must assert the guard-band rejection rather than trust the endpoints.
+  - >-
+    Ground fill covering much of the picture is only safe while its luminance stays under BLACK_LUMINANCE_MAX (32); any
+    brighter fill pushes the non-black fraction and fails the smoke sky rule.
+approval:
+  approved_by: user
+  approved_at: '2026-12-06T22:07:33.516Z'

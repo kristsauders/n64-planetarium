@@ -3,8 +3,9 @@
 #
 # Build it with `make rom` from the repository root (the root target stages the
 # packed catalog and the packed constellation lines into
-# $(N64_MKDFS_ROOT)/stars.bin and $(N64_MKDFS_ROOT)/constellations.bin first), or
-# directly here with `make -C rom` once those files are staged.  This is the only
+# $(N64_MKDFS_ROOT)/stars.bin and $(N64_MKDFS_ROOT)/constellations.bin, builds the
+# panel font into $(N64_MKDFS_ROOT)/DejaVuSansMono.font64, and only then runs this
+# file), or directly here with `make -C rom` once those files are staged.  This is the only
 # Makefile in the repository that includes n64.mk, so the ROM link inputs (-ldragon,
 # -ldragonsys, -Tn64.ld) and n64.mk's console flags (-ffast-math, -std=gnu17,
 # -include ktls.h) stay out of the host gates in the root Makefile; they apply
@@ -18,10 +19,11 @@
 BUILD_DIR := build
 
 # n64.mk's DragonFS root directory (its own default, spelled out here because
-# the DFS path a ROM opens is this directory's contents: stars.bin and
-# constellations.bin both end up at the DFS root, so dfs_open("stars.bin") finds
-# the catalog and a later part of this ticket can dfs_open("constellations.bin")
-# for the stick figures).
+# the DFS path a ROM opens is this directory's contents: stars.bin,
+# constellations.bin and DejaVuSansMono.font64 all end up at the DFS root, so
+# dfs_open("stars.bin") finds the catalog, dfs_open("constellations.bin") finds
+# the stick figures and rdpq_font_load("rom:/DejaVuSansMono.font64") finds the
+# panel font).
 N64_MKDFS_ROOT := filesystem
 
 include $(N64_INST)/include/n64.mk
@@ -164,10 +166,12 @@ $(BUILD_DIR)/%.o: %.c
 
 $(BUILD_DIR)/rom.elf: $(obj)
 
-# The catalog and the stick figures are inputs of this build, never something it can
-# produce: say so plainly rather than letting mkdfs pack an empty filesystem/.
+# The catalog, the stick figures and the panel font are inputs of this build, never
+# something it can produce: say so plainly rather than letting mkdfs pack an empty or
+# half-empty filesystem/.
 $(BUILD_DIR)/rom.dfs: $(N64_MKDFS_ROOT)/stars.bin
 $(BUILD_DIR)/rom.dfs: $(N64_MKDFS_ROOT)/constellations.bin
+$(BUILD_DIR)/rom.dfs: $(N64_MKDFS_ROOT)/DejaVuSansMono.font64
 $(BUILD_DIR)/rom.dfs: check-constellations
 
 # A staged constellations.bin that is present but no longer the bytes the committed
@@ -188,6 +192,11 @@ $(N64_MKDFS_ROOT)/stars.bin:
 $(N64_MKDFS_ROOT)/constellations.bin:
 	@echo "rom: $(CURDIR)/$(N64_MKDFS_ROOT)/constellations.bin does not exist, so the DragonFS image would be packed without the constellation lines." >&2
 	@echo "rom: build it and stage it first: run 'make rom' from the repository root (that target runs tools/pack_constellations.py into $(N64_MKDFS_ROOT)/constellations.bin, then this file)." >&2
+	@exit 2
+
+$(N64_MKDFS_ROOT)/DejaVuSansMono.font64:
+	@echo "rom: $(CURDIR)/$(N64_MKDFS_ROOT)/DejaVuSansMono.font64 does not exist, so the DragonFS image would be packed without the panel font." >&2
+	@echo "rom: build it and stage it first: run 'make rom' from the repository root (that target runs mkfont with --charset data/fonts/panel-charset.txt -s 16 --outline 1 --compress 0 into $(N64_MKDFS_ROOT)/DejaVuSansMono.font64, then this file)." >&2
 	@exit 2
 
 rom.z64: N64_ROM_TITLE="Star Field"

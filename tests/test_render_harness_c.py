@@ -74,6 +74,7 @@ BUILD_DIR = ROOT / "build" / "c"
 HARNESS = BUILD_DIR / "render_harness"
 
 STARFIELD_C = ROOT / "src" / "render" / "starfield.c"
+STARFIELD_H = ROOT / "src" / "render" / "starfield.h"
 MAIN_C = ROOT / "tests" / "c" / "render_main.c"
 # The src/sky/ units the render link reaches, the same list the Makefile's
 # RENDER_HARNESS_SOURCES names: the trig wrappers, the angle normalization, the
@@ -189,6 +190,59 @@ TINT_ROW_RE = re.compile(
 # against its Skyfield reference.
 BODY_ROW_RE = re.compile(
     r"^body name=(?P<name>[a-z]+) alt=(?P<alt>-?[0-9.]+) az=(?P<az>-?[0-9.]+)$",
+    re.MULTILINE,
+)
+
+# A title-safe placement the harness measured, printed as a data row next to
+# the check rows: `titlesafe case=... x=... y=... chars=... advance=...
+# height=... inside=...`, the verdict the title-safe oracle below recomputes
+# from the row's own rectangle against the header's margins.
+TITLE_SAFE_ROW_RE = re.compile(
+    r"^titlesafe case=(?P<case>\d+) x=(?P<x>-?[0-9.]+) y=(?P<y>-?[0-9.]+) "
+    r"chars=(?P<chars>\d+) advance=(?P<advance>-?[0-9.]+) "
+    r"height=(?P<height>-?[0-9.]+) inside=(?P<inside>[01])$",
+    re.MULTILINE,
+)
+
+# An altitude-0 horizon line the harness computed, printed as a data row next
+# to the check rows: `horizon case=... alt=... az=... x0=... y0=... x1=...
+# y1=... visible=...`.  The row regex only matches finite decimal numbers, so
+# a NaN or an infinity in an endpoint fails the row-count check below rather
+# than parsing; the clip contract itself is held by test_horizon_rows_follow_the_clip_contract.
+HORIZON_ROW_RE = re.compile(
+    r"^horizon case=(?P<case>\d+) alt=(?P<alt>-?[0-9.]+) az=(?P<az>-?[0-9.]+) "
+    r"x0=(?P<x0>-?[0-9.]+) y0=(?P<y0>-?[0-9.]+) x1=(?P<x1>-?[0-9.]+) "
+    r"y1=(?P<y1>-?[0-9.]+) visible=(?P<visible>[01])$",
+    re.MULTILINE,
+)
+
+# A compass-point placement the harness computed, printed as a data row next
+# to the check rows: `compass case=... az=... alt=... x=... y=...
+# visible=...`.  The row's az and alt name the VIEW (the same sense the
+# horizon rows use); the compass point is the case's bucket -- cases 0..31
+# are the four view groups of eight, case 8*g + b is view g's bucket b (the
+# azimuth 45*b, in the bucket order starfield_compass_direction names), and
+# cases 32..36 are the witness placements tests/c/render_main.c's case table
+# documents.  The Python oracle that recomputes the rows' visible flags and
+# x/y from the gnomonic projection, with the perturbation builds that prove
+# each cull load-bearing, is the companion gate docs/specs/N64P-11-prd.yaml
+# EPIC-2 names beside these check rows.
+COMPASS_ROW_RE = re.compile(
+    r"^compass case=(?P<case>\d+) az=(?P<az>-?[0-9.]+) alt=(?P<alt>-?[0-9.]+) "
+    r"x=(?P<x>-?[0-9.]+) y=(?P<y>-?[0-9.]+) visible=(?P<visible>[01])$",
+    re.MULTILINE,
+)
+
+# A panel direction line the harness formatted, printed as a data row next to
+# the check rows: `readout case=... az=... alt=... text=...`.  The row's az
+# and alt are the view the formatter was fed -- as fed, so a wrap or a clamp
+# case carries its out-of-range input -- and text is the line starfield_view_readout
+# wrote into the caller's buffer.  The oracle that recomputes the lines at
+# exact string equality is tests/test_label_harness_c.py, the companion gate
+# docs/specs/N64P-11-prd.yaml EPIC-4 / US-8 names.
+READOUT_ROW_RE = re.compile(
+    r"^readout case=(?P<case>\d+) az=(?P<az>-?[0-9.]+) alt=(?P<alt>-?[0-9.]+) "
+    r"text=(?P<text>.*)$",
     re.MULTILINE,
 )
 
@@ -419,6 +473,130 @@ MOON_CHECKS = (
     "moon phase: the lit area at the three committed instants matches pi r^2 f",
     "moon phase: the disc stays on the 320x240 screen at the marker placement",
 )
+# The 320x240 screen the render layer projects onto, restated here so the
+# title-safe oracle can derive the safe rectangle's far bounds from the
+# header's margins the way src/render/starfield.c does.
+SCREEN_WIDTH_PX = 320.0
+SCREEN_HEIGHT_PX = 240.0
+
+# The PRD's Decision margins and the debug font's glyph metrics, restated so
+# the gate holds src/render/starfield.h to the numbers the ticket fixed rather
+# than to whatever the header happens to say.
+TITLE_SAFE_MARGIN_X_PX = 32.0
+TITLE_SAFE_MARGIN_Y_PX = 24.0
+GLYPH_ADVANCE_PX = 6.0
+GLYPH_HEIGHT_PX = 8.0
+
+# The number of `titlesafe` data rows the harness prints: two inside, two
+# flush against the bounds and four one pixel past a bound, the eight cases
+# the checks below name one apiece.
+TITLE_SAFE_ROW_COUNT = 8
+
+# The title-safe text bounds of docs/specs/N64P-11-prd.yaml EPIC-2 US-3 and
+# EPIC-3 US-6: the 32..288 x 24..216 rectangle the header's two margins name,
+# held by starfield_text_inside_bounds at inside, boundary and one-pixel-past
+# cases for single-char and multi-char labels at the debug font's own glyph
+# metrics.  The `titlesafe` data rows below are compared against the same
+# rectangle restated in double from the header's margins.
+TITLE_SAFE_CHECKS = (
+    "title-safe: a single-char label inside the rectangle is inside",
+    "title-safe: a multi-char label inside the rectangle is inside",
+    "title-safe: a single-char label flush against the left and bottom bounds "
+    "is inside",
+    "title-safe: a multi-char label flush against the right and top bounds is "
+    "inside",
+    "title-safe: a single-char label one pixel past the left bound is outside",
+    "title-safe: a multi-char label one pixel past the right bound is outside",
+    "title-safe: a single-char label one pixel past the bottom bound is "
+    "outside",
+    "title-safe: a multi-char label one pixel past the top bound is outside",
+)
+
+# The number of `horizon` data rows the harness prints: the seven fixed views
+# the horizon checks below witness one group apiece -- three crossing views
+# (alt -20, 0 and 30), the alt 70 view whose horizon falls wholly below the
+# screen, the near-zenith alt 85 view whose line passes the guard band, and
+# the two degenerate views straight up and straight down.
+HORIZON_ROW_COUNT = 7
+
+# The altitude-0 horizon rows of docs/specs/N64P-11-prd.yaml EPIC-1 / US-1:
+# the gnomonic image of the altitude-0 great circle through starfield_horizon_line
+# must be a straight line clipped to the 320x240 frame, with visible 0 and
+# zeroed coordinates for a straight-up or straight-down view, a horizon wholly
+# off the screen, or endpoints past the guard band, and never a NaN or an
+# infinity.  The crossing rows are held in the harness to the row the nearest
+# horizon point projects to through the same basis; the clip contract on the
+# printed numbers is held here by test_horizon_rows_follow_the_clip_contract.
+HORIZON_CHECKS = (
+    "horizon: a below-horizon view (alt -20) shows the level line above the "
+    "centre, inside the frame",
+    "horizon: a level view (alt 0) puts the line at the centre row",
+    "horizon: a 30 degree view at az 90 shows the line below the centre, "
+    "inside the frame",
+    "horizon: a 70 degree view leaves the horizon wholly below the screen "
+    "(visible 0, zeroed)",
+    "horizon: a near-zenith view whose line passes the guard band reports "
+    "visible 0 with zeroed coordinates",
+    "horizon: straight up and straight down report visible 0 with zeroed "
+    "coordinates",
+    "horizon: every visible line is level and its endpoints lie inside "
+    "0..320 x 0..240",
+    "horizon: no printed endpoint is a NaN or an infinity",
+)
+
+# The number of `compass` data rows the harness prints: the four named views
+# of docs/specs/N64P-11-prd.yaml EPIC-2 / US-3 -- az 180 alt 30, az 90 alt 0,
+# az 0 alt 60 and az 270 alt -15 -- each with all eight 45-degree compass
+# points at altitude 0 (32 rows), plus the five witness placements the cull
+# rules need that the four views do not reach: one in the reserved readout
+# rectangle and one past each of the four title-safe bounds.
+COMPASS_ROW_COUNT = 37
+
+# The compass-point placement rows of docs/specs/N64P-11-prd.yaml EPIC-2 /
+# US-3: the eight compass points at altitude 0 through the four named views
+# carry the visible verdicts the view geometry gives -- S at the az 180 alt 30
+# view, E at the level az 90 alt 0 view, nothing at the az 0 alt 60 view whose
+# horizon falls below the screen, and W at the az 270 alt -15 view -- with the
+# visible placements held to their horizon point's column and one glyph height
+# above its row (the anchor offset), the four title-safe-bound witnesses and
+# the reserved-rectangle witness held to visible 0 with x and y at 0 while
+# their horizon points are on screen and clear of the other rules, and no
+# record ever carrying a NaN or an infinity or a not-visible record carrying
+# a coordinate.  The row-level oracle over the printed `compass` data rows is
+# the companion gate EPIC-2 names.
+COMPASS_CHECKS = (
+    "compass: view az 180 alt 30 shows S one glyph height above the horizon",
+    "compass: view az 90 alt 0 shows E one glyph height above the horizon",
+    "compass: view az 0 alt 60 culls all eight compass points",
+    "compass: view az 270 alt -15 shows W one glyph height above the horizon",
+    "compass: a label rectangle crossing a title-safe bound reports visible 0",
+    "compass: a label in the reserved readout rectangle reports visible 0",
+    "compass: visible 0 implies x and y at 0",
+    "compass: no printed compass placement is a NaN or an infinity",
+)
+
+# The panel direction-line rows of docs/specs/N64P-11-prd.yaml EPIC-4 / US-8:
+# the formatter starfield_view_readout prints the ticket's 'S 180 / 30' form
+# for the ten named views of the committed case table -- the panel's own
+# example, the two axis views, the high east, the compass gate's west view,
+# the two azimuth-wrap witnesses, the S/SW bucket boundary and the two
+# altitude-clamp rows -- held here to the case table's own expectation, with
+# the wrap held independently (the three-digit field of an out-of-range
+# azimuth is the wrapped azimuth's own) and the buffer guard held at both
+# sides of the maximum: a buffer one byte short is left untouched, and a
+# buffer of exactly STARFIELD_READOUT_MAX_BYTES receives the full line.  The
+# per-row exact-string oracle over the printed `readout` data rows is
+# tests/test_label_harness_c.py's companion gate.
+READOUT_CHECKS = (
+    "readout: the named views print the panel's direction line",
+    "readout: an azimuth outside [0, 360) wraps into the three-digit field",
+    "readout: a buffer too small for the direction line is left untouched",
+    "readout: a buffer of exactly the maximum size receives the full line",
+)
+
+# The number of `readout` data rows the harness prints: one per named view of
+# the committed case table of tests/c/render_main.c.
+READOUT_ROW_COUNT = 10
 CHECK_GROUPS = (
     ("centre", CENTRE_CHECKS),
     ("fov", FOV_CHECKS),
@@ -436,6 +614,10 @@ CHECK_GROUPS = (
     ("twilight", TWILIGHT_CHECKS),
     ("fade", FADE_CHECKS),
     ("moon phase", MOON_CHECKS),
+    ("title-safe", TITLE_SAFE_CHECKS),
+    ("horizon", HORIZON_CHECKS),
+    ("compass", COMPASS_CHECKS),
+    ("readout", READOUT_CHECKS),
 )
 ALL_CHECKS = tuple(name for _group, names in CHECK_GROUPS for name in names)
 
@@ -590,6 +772,14 @@ def _compiled_tint_define(name: str) -> float:
     return float(match[1])
 
 
+def _header_define(name: str) -> float:
+    """One `#define NAME <value>f` of src/render/starfield.h, read back as a float."""
+    text = STARFIELD_H.read_text(encoding="utf-8")
+    match = re.search(rf"^#define {name} \(?(-?[0-9.eE+-]+)f\)?$", text, re.MULTILINE)
+    assert match is not None, f"{name} is not a plain float #define of src/render/starfield.h"
+    return float(match[1])
+
+
 def _tint_luma(rgb: tuple[int, int, int],
                weights: tuple[float, float, float] = TINT_REC601) -> float:
     return weights[0] * rgb[0] + weights[1] * rgb[1] + weights[2] * rgb[2]
@@ -704,7 +894,8 @@ def test_render_harness_is_self_contained_portable_c() -> None:
     for entry_point in ("starfield_project(", "starfield_apply_view(",
                         "starfield_magnitude_scale(", "starfield_bv_to_rgb(",
                         "starfield_luma_order_pass(", "starfield_tonight_build(",
-                        "starfield_twilight_rgb(", "starfield_star_fade("):
+                        "starfield_twilight_rgb(", "starfield_star_fade(",
+                        "starfield_view_readout("):
         assert entry_point in text, f"the harness never calls {entry_point[:-1]}"
 
 
@@ -1277,4 +1468,219 @@ def test_body_placement_rows_match_skyfield(oracle, beacon, harness_output: str)
         assert _azimuth_gap_degrees(azimuth, want_azimuth) <= tolerance, (
             f"{name}: harness azimuth {azimuth:.6f} deg is more than {tolerance} deg "
             f"from the Skyfield reference {want_azimuth:.6f} deg at {BODY_INSTANT}"
+        )
+
+
+def test_title_safe_rows_are_the_double_rectangle(harness_output: str) -> None:
+    """Every printed title-safe verdict, against the same rectangle restated in
+    double from the header's margins -- and the header, the glyph metrics and the
+    row set held to the numbers the PRD and the harness's own case table fix."""
+    margin_x = _header_define("STARFIELD_TITLE_SAFE_MARGIN_X")
+    margin_y = _header_define("STARFIELD_TITLE_SAFE_MARGIN_Y")
+    assert margin_x == TITLE_SAFE_MARGIN_X_PX, (
+        f"STARFIELD_TITLE_SAFE_MARGIN_X is {margin_x}, the PRD's Decision says "
+        f"{TITLE_SAFE_MARGIN_X_PX}"
+    )
+    assert margin_y == TITLE_SAFE_MARGIN_Y_PX, (
+        f"STARFIELD_TITLE_SAFE_MARGIN_Y is {margin_y}, the PRD's Decision says "
+        f"{TITLE_SAFE_MARGIN_Y_PX}"
+    )
+    advance = _header_define("STARFIELD_GLYPH_ADVANCE_PX")
+    height = _header_define("STARFIELD_GLYPH_HEIGHT_PX")
+    assert (advance, height) == (GLYPH_ADVANCE_PX, GLYPH_HEIGHT_PX), (
+        f"the glyph metrics are {(advance, height)}, the debug font's are "
+        f"{(GLYPH_ADVANCE_PX, GLYPH_HEIGHT_PX)}"
+    )
+
+    rows = [match.groupdict() for match in TITLE_SAFE_ROW_RE.finditer(harness_output)]
+    assert len(rows) == TITLE_SAFE_ROW_COUNT, (
+        f"{len(rows)} titlesafe rows, {TITLE_SAFE_ROW_COUNT} expected"
+    )
+    assert [int(row["case"]) for row in rows] == list(range(TITLE_SAFE_ROW_COUNT)), rows
+    assert {row["inside"] for row in rows} == {"0", "1"}, (
+        "the title-safe cases are all inside="
+        f"{rows[0]['inside'] if rows else 'none'}: the set must witness both the safe "
+        "side and the past-a-bound side of the rectangle"
+    )
+    for row in rows:
+        x = float(row["x"])
+        y = float(row["y"])
+        chars = int(row["chars"])
+        row_advance = float(row["advance"])
+        row_height = float(row["height"])
+        assert (row_advance, row_height) == (advance, height), (
+            f"case {row['case']} was measured at advance={row_advance} "
+            f"height={row_height}, not the header's glyph metrics "
+            f"{(advance, height)}"
+        )
+        want = int(
+            x >= margin_x
+            and x + chars * row_advance <= SCREEN_WIDTH_PX - margin_x
+            and y - row_height >= margin_y
+            and y <= SCREEN_HEIGHT_PX - margin_y
+        )
+        assert int(row["inside"]) == want, (
+            f"case {row['case']} x={x} y={y} chars={chars} printed "
+            f"inside={row['inside']}, the rectangle against the {margin_x} px / "
+            f"{margin_y} px margins says {want}"
+        )
+
+
+def test_horizon_rows_follow_the_clip_contract(harness_output: str) -> None:
+    """Every printed horizon row against the clip contract
+    docs/specs/N64P-11-prd.yaml EPIC-1 states: the seven fixed views in order,
+    both verdicts witnessed, every coordinate finite, a visible row's two
+    endpoints inside the 0..320 x 0..240 frame and level with each other, and
+    a not-visible row's four coordinates zeroed.  The frame bounds are the
+    screen the row regex and the title-safe rectangle above already use; a
+    NaN or an infinity endpoint fails the row count above first, because the
+    regex only matches finite decimals, and this test holds the contract on
+    every number that does parse."""
+    rows = [match.groupdict() for match in HORIZON_ROW_RE.finditer(harness_output)]
+    assert len(rows) == HORIZON_ROW_COUNT, (
+        f"{len(rows)} horizon rows, {HORIZON_ROW_COUNT} expected"
+    )
+    assert [int(row["case"]) for row in rows] == list(range(HORIZON_ROW_COUNT)), rows
+    assert {row["visible"] for row in rows} == {"0", "1"}, (
+        "the horizon cases are all visible="
+        f"{rows[0]['visible'] if rows else 'none'}: the set must witness both "
+        "the crossing views and the rejected ones"
+    )
+    for row in rows:
+        coords = {name: float(row[name]) for name in ("x0", "y0", "x1", "y1")}
+        assert all(math.isfinite(value) for value in coords.values()), (
+            f"case {row['case']} printed a non-finite endpoint: {coords}"
+        )
+        if row["visible"] == "1":
+            assert (
+                0.0 <= coords["x0"] <= SCREEN_WIDTH_PX
+                and 0.0 <= coords["y0"] <= SCREEN_HEIGHT_PX
+                and 0.0 <= coords["x1"] <= SCREEN_WIDTH_PX
+                and 0.0 <= coords["y1"] <= SCREEN_HEIGHT_PX
+            ), f"case {row['case']} visible endpoint outside the frame: {coords}"
+            assert abs(coords["y0"] - coords["y1"]) <= 1e-3, (
+                f"case {row['case']} visible line is not level: {coords}"
+            )
+        else:
+            assert all(value == 0.0 for value in coords.values()), (
+                f"case {row['case']} not visible but carries coordinates: {coords}"
+            )
+
+
+def test_compass_rows_cover_the_four_views_and_the_witnesses(
+    harness_output: str,
+) -> None:
+    """Every printed compass row: the 37 fixed placements in order -- the
+    four named views of eight azimuths each plus the five witness placements
+    tests/c/render_main.c's case table documents -- both verdicts witnessed,
+    no non-finite coordinate (the regex only matches finite decimals, so one
+    fails the row count first), a visible row's baseline inside the 320x240
+    screen, and a not-visible row's x and y at 0, the zeroed record the
+    placement contract leaves.  The row-level oracle that recomputes the
+    visible flags and x/y from the gnomonic projection is the companion gate
+    EPIC-2 names; this test holds the row set and the contract that needs no
+    projection to restate."""
+    rows = [match.groupdict() for match in COMPASS_ROW_RE.finditer(harness_output)]
+    assert len(rows) == COMPASS_ROW_COUNT, (
+        f"{len(rows)} compass rows, {COMPASS_ROW_COUNT} expected"
+    )
+    assert [int(row["case"]) for row in rows] == list(range(COMPASS_ROW_COUNT)), rows
+    assert {row["visible"] for row in rows} == {"0", "1"}, (
+        "the compass cases are all visible="
+        f"{rows[0]['visible'] if rows else 'none'}: the set must witness both "
+        "the placed points and the culled ones"
+    )
+    for row in rows:
+        x = float(row["x"])
+        y = float(row["y"])
+        assert math.isfinite(x) and math.isfinite(y), (
+            f"case {row['case']} printed a non-finite placement: x={x} y={y}"
+        )
+        if row["visible"] == "1":
+            assert (
+                0.0 <= x <= SCREEN_WIDTH_PX - 1.0
+                and 0.0 <= y <= SCREEN_HEIGHT_PX - 1.0
+            ), f"case {row['case']} visible baseline outside the screen: x={x} y={y}"
+        else:
+            assert x == 0.0 and y == 0.0, (
+                f"case {row['case']} not visible but carries coordinates: "
+                f"x={x} y={y}"
+            )
+
+
+def test_the_general_horizon_path_computes_the_same_line(
+    harness_output: str, tmp_path: Path
+) -> None:
+    """The general four-edge path of starfield_horizon_line, exercised by
+    zeroing its near-zero band.  The band's su_r test is the level shortcut's
+    entry condition, and the basis' right vector is horizontal by
+    construction, so every view starfield_build_basis produces takes the
+    shortcut: su_r is the float32 rounding of zero for the az 0 cases and of
+    a nonzero product for the az 90 case.  Replacing STARFIELD_HORIZON_EPSILON
+    with 0.0f removes the shortcut for the az 90 case -- its su_r is above
+    zero -- so that case runs the general path, collecting the line from all
+    four frame borders instead of the two x edges, and the run must hold:
+    every check still passes and all seven horizon rows are byte for byte
+    what the committed build prints.  The general path is the same line the
+    shortcut solves, computed the long way, which is what makes the shortcut
+    an optimisation and not a second model.  (The corner double-count the
+    kept-list deduplication also guards -- a line meeting two edges at one
+    frame corner -- needs a tilted line, which no basis starfield_build_basis
+    produces, so it is unreachable from a documented-contract input and no
+    printed row can witness it; the deduplication is held by the source, not
+    by a row.)"""
+    run = _run_scratch(
+        tmp_path,
+        starfield_edits=(
+            ("#define STARFIELD_HORIZON_EPSILON 1e-6f",
+             "#define STARFIELD_HORIZON_EPSILON 0.0f"),
+        ),
+    )
+    assert run.returncode == 0, f"the perturbed render harness failed:\n{run.stdout}\n{run.stderr}"
+    assert not run.stderr.strip(), f"the perturbed render harness writes stderr:\n{run.stderr}"
+    checks, failures, result = _counters(run.stdout)
+    assert (checks, failures, result) == (len(ALL_CHECKS), 0, "PASS"), run.stdout
+    committed_rows = [match.group(0) for match in HORIZON_ROW_RE.finditer(harness_output)]
+    perturbed_rows = [match.group(0) for match in HORIZON_ROW_RE.finditer(run.stdout)]
+    assert perturbed_rows == committed_rows, (
+        "the general horizon path printed different rows from the level "
+        f"shortcut:\ncommitted: {committed_rows}\nperturbed: {perturbed_rows}"
+    )
+
+
+def test_readout_rows_cover_the_named_views(harness_output: str) -> None:
+    """The harness prints one `readout` row per named view, in table order.
+
+    The row regex only matches finite decimal numbers, so a row whose az or
+    alt cannot be read back fails the count check below.  The exact-string
+    oracle over the text column is tests/test_label_harness_c.py's companion
+    gate; this test holds the row set's shape: READOUT_ROW_COUNT rows, cases
+    numbered 0..READOUT_ROW_COUNT - 1 in order, every view
+    docs/specs/N64P-11-prd.yaml EPIC-4 / US-8 names expressly present -- the
+    panel's example az 180 alt 30, the two axis views, the high east and the
+    compass gate's west view -- and no row's text empty, which a formatter
+    that wrote nothing at all would print.
+    """
+    rows = {
+        int(match["case"]): match
+        for match in READOUT_ROW_RE.finditer(harness_output)
+    }
+    assert len(rows) == READOUT_ROW_COUNT, (
+        f"the harness printed {len(rows)} readout rows, {READOUT_ROW_COUNT} "
+        f"expected:\n{harness_output}"
+    )
+    assert sorted(rows) == list(range(READOUT_ROW_COUNT)), (
+        f"the readout rows are misordered or carry gaps: {sorted(rows)}"
+    )
+    views = {(float(row["az"]), float(row["alt"])) for row in rows.values()}
+    for view in ((180.0, 30.0), (0.0, 0.0), (359.0, -1.0), (100.0, 89.0),
+                 (270.0, -15.0)):
+        assert view in views, (
+            f"the readout rows do not carry the named view az={view[0]} "
+            f"alt={view[1]}"
+        )
+    for row in rows.values():
+        assert row["text"], (
+            f"case {row['case']} (az={row['az']} alt={row['alt']}) printed an "
+            "empty direction line, as a formatter that wrote nothing would"
         )

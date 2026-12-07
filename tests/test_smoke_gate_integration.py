@@ -230,16 +230,34 @@ def test_checker_exit_codes_survive_the_real_scaling_chain() -> None:
 
 
 def test_text_region_excludes_rom_text_but_keeps_star_sky() -> None:
-    """US-5: the frame-time text sits in the excluded box, yet the box leaves star sky.
-    The set-time screen's modal text is the one exception: it is drawn only while
-    the screen is open -- never in the frame the smoke capture takes -- and below
-    the reserved readout rectangle, so the box does not cover it."""
+    """US-5: the always-on text sits in or beside the excluded box, yet the box
+    leaves star sky.  docs/specs/N64P-11-prd.yaml US-6 moved the two readout
+    lines to the panel font at their derived title-safe baselines, so the frame-
+    time line's baseline (52 at the committed margins) sits below the box's
+    bottom (48) and the box no longer covers every origin: the reserved readout
+    rectangle src/render/starfield.h declares -- which moved with the readouts
+    -- covers it instead, and the lit-pixel shift the move causes is recorded in
+    the README as a Decision rather than by widening the box.  The set-time
+    screen's modal text is the other exception: it is drawn only while the
+    screen is open -- never in the frame the smoke capture takes -- and below
+    the reserved readout rectangle, so neither region covers it."""
     box_x0, box_y0, box_x1, box_y1 = checker.TEXT_REGION_EXCLUDE
+    header = _read("src/render/starfield.h")
+    reserved_x = re.search(r"#define\s+STARFIELD_LABEL_RESERVED_MAX_X\s+([0-9.]+)f", header)
+    reserved_y = re.search(r"#define\s+STARFIELD_LABEL_RESERVED_MAX_Y\s+([0-9.]+)f", header)
+    assert reserved_x is not None and reserved_y is not None, (
+        "src/render/starfield.h declares no reserved readout rectangle"
+    )
     origins = _text_origins(_without_set_time_screen(_read("rom/main.c")))
     assert origins, "no rdpq_text_printf call found in rom/main.c"
     assert (8, 12) in origins and (8, 28) in origins
     for x, y in origins:
-        assert box_x0 <= x < box_x1
-        assert box_y0 <= y < box_y1
+        in_box = box_x0 <= x < box_x1 and box_y0 <= y < box_y1
+        in_reserved = x < float(reserved_x.group(1)) and y < float(reserved_y.group(1))
+        assert in_box or in_reserved, (
+            f"the text origin ({x}, {y}) is neither inside the excluded box "
+            f"{checker.TEXT_REGION_EXCLUDE} nor inside the reserved readout "
+            f"rectangle, so the smoke picture counts it as star sky"
+        )
     assert box_x0 >= 0 and box_y0 >= 0
     assert box_x1 < checker.PICTURE_WIDTH and box_y1 < checker.PICTURE_HEIGHT

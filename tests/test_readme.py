@@ -1549,3 +1549,246 @@ def test_readme_records_the_n64p8_smoke_pixel_shift_decisions(readme):
     assert N64P8_MOON_SMOKE_SUBSECTION in frame, (
         "the frame-time section does not point at the moon Decision"
     )
+
+
+N64P11_FRAME_SUBSECTION = "### Frame time with the panel hidden and shown (N64P-11)"
+N64P11_TICKS_TABLE_HEADER = (
+    "| frame kind | lines measured | total_ticks min .. max | total median | "
+    "added_ticks min .. max | added median | worst added vs 156,250 |"
+)
+N64P11_ADDED_BUDGET = 156250
+N64P11_FONT_POINT_SIZE = 16
+N64P11_FONT_BYTES = 7888
+N64P11_PREEXISTING_RED_GATES = (
+    "test_emulator_log_steady_frames_meet_the_60fps_tick_budget",
+    "test_emulator_log_pan_sequence_moves_the_view_within_the_30fps_fallback",
+)
+# The six rows the README table must carry, pinned as the numbers the four fresh
+# measurement runs at HEAD 3db6531 logged in their `stage: frame timing:` lines (lines
+# measured, total_ticks min / median_low / max, added_ticks min / median_low / max):
+# two runs against the shipping tree with the panel hidden (`make smoke` and
+# `make smoke SIMULATED_PAN_FRAMES=120`) and the same two against a measurement-only
+# copy of the tree with the panel state `g_panel_on` initialised to 1, the D-down
+# toggle's own variable, because this headless container gives ares no input path that
+# actuates it.  Pinned here rather than re-read from build/ares_stdout.log for the same
+# reason N64P8_MEASURED_ROWS is: that log is overwritten by later runs and gates.
+N64P11_MEASURED_ROWS = (
+    {"kind": "opening view at rest, panel hidden", "lines": 14,
+     "total": (749279, 757417, 762997), "added": (90909, 95003, 102251)},
+    {"kind": "opening view at rest, panel shown", "lines": 16,
+     "total": (768132, 769347, 791562), "added": (85678, 101250, 115933)},
+    {"kind": "view moving (projection rebuilt), panel hidden", "lines": 5,
+     "total": (1919509, 1928845, 1966972), "added": (84509, 98428, 107405)},
+    {"kind": "view moving (projection rebuilt), panel shown", "lines": 5,
+     "total": (1929338, 1947761, 1978190), "added": (86927, 102171, 114301)},
+    {"kind": "at rest after the simulated pan, panel hidden", "lines": 16,
+     "total": (773230, 791783, 797145), "added": (98216, 101321, 105567)},
+    {"kind": "at rest after the simulated pan, panel shown", "lines": 19,
+     "total": (790998, 799300, 805435), "added": (88869, 103520, 116035)},
+)
+
+
+def _n64p11_tick_rows(readme: str) -> list[dict[str, object]]:
+    """Each panel hidden/shown frame-time row as its frame kind, line count, total and
+    added tick min/median/max with the medians' milliseconds, and the budget verdict."""
+    rows: list[dict[str, object]] = []
+    for table in _star_tables(_anchored_subsection(readme, N64P11_FRAME_SUBSECTION),
+                              N64P11_TICKS_TABLE_HEADER):
+        for row in table:
+            assert len(row) == 7, f"a panel frame-time row is not 7 cells: {row}"
+            total_median = re.search(r"([\d,]+) \((\d+) ms\)", row[3])
+            added_median = re.search(r"([\d,]+) \((\d+) ms\)", row[5])
+            assert total_median, f"a total median is not 'ticks (n ms)': {row[3]}"
+            assert added_median, f"an added median is not 'ticks (n ms)': {row[5]}"
+            total_low, total_high = row[2].split("..")
+            added_low, added_high = row[4].split("..")
+            rows.append({
+                "kind": row[0],
+                "lines": _int(row[1]),
+                "total_min": _int(total_low),
+                "total_max": _int(total_high),
+                "total_median": _int(total_median.group(1)),
+                "total_median_ms": int(total_median.group(2)),
+                "added_min": _int(added_low),
+                "added_max": _int(added_high),
+                "added_median": _int(added_median.group(1)),
+                "added_median_ms": int(added_median.group(2)),
+                "verdict": row[6],
+            })
+    assert rows, "README carries no panel frame-time row"
+    return rows
+
+
+def test_readme_n64p11_frame_rows_are_the_measured_ones(readme):
+    """The bead's table: one row per frame kind in measured order, each with its line
+    count, total_ticks and added_ticks min .. max and medians, the medians' milliseconds
+    re-derived through TICKS_TO_MS, and every row's worst added line inside the
+    156,250-tick budget the row is judged against."""
+    rows = _n64p11_tick_rows(readme)
+    assert len(rows) == len(N64P11_MEASURED_ROWS), (
+        f"README reports {len(rows)} panel frame-time rows, the measurement pass logged "
+        f"{len(N64P11_MEASURED_ROWS)}"
+    )
+    for row, measured in zip(rows, N64P11_MEASURED_ROWS, strict=True):
+        kind = measured["kind"]
+        assert row["kind"] == kind, f"a row is not the {kind} row: {row['kind']}"
+        assert int(row["lines"]) == measured["lines"], (
+            f"the {kind} row measures {row['lines']} lines, the run logged "
+            f"{measured['lines']}"
+        )
+        stated_total = (int(row["total_min"]), int(row["total_median"]), int(row["total_max"]))
+        assert stated_total == measured["total"], (
+            f"the {kind} row's total {stated_total} is not the run's {measured['total']}"
+        )
+        stated_added = (int(row["added_min"]), int(row["added_median"]), int(row["added_max"]))
+        assert stated_added == measured["added"], (
+            f"the {kind} row's added {stated_added} is not the run's {measured['added']}"
+        )
+        assert row["total_min"] <= row["total_median"] <= row["total_max"], (
+            f"the {kind} row's total ticks do not order: {row}"
+        )
+        assert row["added_min"] <= row["added_median"] <= row["added_max"], (
+            f"the {kind} row's added ticks do not order: {row}"
+        )
+        assert row["total_median_ms"] == measured["total"][1] // TICKS_PER_MS, (
+            f"the {kind} row's total median ms is not its ticks through TICKS_TO_MS"
+        )
+        assert row["added_median_ms"] == measured["added"][1] // TICKS_PER_MS, (
+            f"the {kind} row's added median ms is not its ticks through TICKS_TO_MS"
+        )
+        assert row["verdict"] == "under", f"a row's worst added line is over: {row}"
+        assert int(row["added_max"]) <= N64P11_ADDED_BUDGET, (
+            f"the {kind} row's worst added line passes the 156250-tick budget: {row}"
+        )
+
+
+def test_readme_n64p11_panel_shown_costs_more_than_hidden(readme):
+    """The comparison the bead exists to make, measured rather than assumed: for each of
+    the three frame kinds the panel-shown median total_ticks sits above the panel-hidden
+    one, by the stated whole-frame delta the section carries."""
+    section = " ".join(_anchored_subsection(readme, N64P11_FRAME_SUBSECTION).split())
+    rows = {str(row["kind"]): row for row in _n64p11_tick_rows(readme)}
+    kinds = ("opening view at rest", "view moving (projection rebuilt)",
+             "at rest after the simulated pan")
+    for kind in kinds:
+        hidden = rows[f"{kind}, panel hidden"]
+        shown = rows[f"{kind}, panel shown"]
+        assert int(shown["total_median"]) > int(hidden["total_median"]), (
+            f"the panel-shown {kind} frame is not dearer than the hidden one"
+        )
+        delta = str(int(shown["total_median"]) - int(hidden["total_median"]))
+        assert delta in section.replace(",", ""), (
+            f"the section never states the {delta}-tick whole-frame delta for {kind}"
+        )
+
+
+def test_readme_n64p11_section_names_the_budget_gates_and_conditions(readme):
+    """The section carries the budget result, the two pre-existing red at-rest gates by
+    name with the untouched claim, and the conditions of the measurement: the tick source
+    and split, the measurement-only build for the shown runs, the D-down control it
+    stands in for, and the wall-clock caveat."""
+    section = _anchored_subsection(readme, N64P11_FRAME_SUBSECTION)
+    flat = section.replace(",", "")
+    for phrase in ("156,250", "781,250", "1,562,500", "stage: frame timing:",
+                   "added_ticks", "TICKS_TO_MS", "46,875", "median_low",
+                   "measurement-only", "g_panel_on", "D-down", "delta_ms",
+                   "docs/MEASUREMENTS.md"):
+        assert phrase in section, f"the panel frame-time section does not name {phrase!r}"
+    assert str(N64P11_ADDED_BUDGET) in flat, "the section states no 156250 budget"
+    for gate in N64P11_PREEXISTING_RED_GATES:
+        assert gate in section, f"the section does not name the pre-existing gate {gate}"
+    assert "pre-existing" in section and "untouched" in section, (
+        "the section does not state the two gates are pre-existing and untouched"
+    )
+    assert "no build knob" in section and "no runtime control" in section, (
+        "the section does not state the measurement added no knob or control"
+    )
+    for phrase in ("make smoke", "SIMULATED_PAN_FRAMES=120"):
+        assert phrase in section, f"the section does not name the run command {phrase!r}"
+
+
+def test_readme_n64p11_font_provenance_is_the_builds(readme):
+    """The provenance the bead asks for: the mkfont point size and the loaded .font64
+    size in bytes, both cross-checked against the staging recipe and the staged file
+    when the build has run."""
+    section = _anchored_subsection(readme, N64P11_FRAME_SUBSECTION)
+    makefile = _source(MAKEFILE_PATH)
+    assert f"-s {N64P11_FONT_POINT_SIZE} --outline 1 --compress 0" in makefile, (
+        "the staging recipe does not build the panel font at the stated point size"
+    )
+    assert "--charset data/fonts/panel-charset.txt" in makefile, (
+        "the staging recipe does not gate the font on the panel charset"
+    )
+    assert f"**{N64P11_FONT_POINT_SIZE}**" in section, (
+        "the section does not state the mkfont point size"
+    )
+    assert f"**{N64P11_FONT_BYTES:,} bytes**" in section, (
+        "the section does not state the loaded .font64 size in bytes"
+    )
+    staged = ROOT / "rom" / "filesystem" / "DejaVuSansMono.font64"
+    if staged.is_file():
+        assert staged.stat().st_size == N64P11_FONT_BYTES, (
+            f"the staged font is {staged.stat().st_size} bytes, not {N64P11_FONT_BYTES}"
+        )
+
+
+def test_readme_n64p11_run_record_is_mirrored_in_the_measurements_file(readme):
+    """The run record the bead asks docs/MEASUREMENTS.md to mirror: the same six rows
+    under the same header, the tick-versus-wall-clock caveat, and the two Decisions —
+    the measurement-only build for the shown column and the panel-ink shift over the
+    checker's non-black ceiling."""
+    measurements = (ROOT / "docs" / "MEASUREMENTS.md").read_text(encoding="utf-8")
+    mirrored = _star_tables(measurements, N64P11_TICKS_TABLE_HEADER)
+    assert len(mirrored) == 1, (
+        f"docs/MEASUREMENTS.md carries {len(mirrored)} panel frame-time tables, expected one"
+    )
+    mirrored_rows = [[cell.strip() for cell in row] for row in mirrored[0]]
+    readme_rows = _n64p11_tick_rows(readme)
+    assert len(mirrored_rows) == len(readme_rows), (
+        f"the mirror carries {len(mirrored_rows)} rows, the README {len(readme_rows)}"
+    )
+    for mirror_row, row in zip(mirrored_rows, readme_rows, strict=True):
+        assert int(mirror_row[1]) == int(row["lines"]), (
+            f"the mirrored {mirror_row[0]} row measures {mirror_row[1]} lines, the "
+            f"README {row['lines']}"
+        )
+        assert int(mirror_row[2].split("..")[0].replace(",", "")) == int(row["total_min"]), (
+            f"the mirrored {mirror_row[0]} row's total low is not the README's"
+        )
+        assert int(mirror_row[3].split(" ")[0].replace(",", "")) == int(row["total_median"]), (
+            f"the mirrored {mirror_row[0]} row's total median is not the README's"
+        )
+        assert int(mirror_row[4].split("..")[0].replace(",", "")) == int(row["added_min"]), (
+            f"the mirrored {mirror_row[0]} row's added low is not the README's"
+        )
+        assert int(mirror_row[5].split(" ")[0].replace(",", "")) == int(row["added_median"]), (
+            f"the mirrored {mirror_row[0]} row's added median is not the README's"
+        )
+    section = _subsection(measurements, "The panel hidden and shown, as measured at N64P-11")
+    assert "wall-clock" in section and "delta_ms" in section, (
+        "the mirror does not carry the tick-versus-wall-clock caveat"
+    )
+    assert section.count("Decision:") >= 2, (
+        "the mirror records fewer than the two Decisions the bead asks for"
+    )
+    assert "measurement-only" in section, (
+        "the mirror does not record the measurement-only build Decision"
+    )
+    assert "MAX_NONBLACK_FRACTION" in section, (
+        "the mirror does not record the panel-ink shift over the checker's ceiling"
+    )
+
+
+def test_readme_d_down_control_points_at_the_panel_frame_time(readme):
+    """The controls bullet the bead asks to carry: D-down is the shipping toggle, the
+    panel state is `g_panel_on`, and the panel's own text is US-8's, measured by the
+    N64P-11 frame-time section — the stale 'until that lands' sentence is gone."""
+    section = " ".join(_anchored_subsection(readme, N64P7_SUBSECTION).split())
+    assert "g_panel_on" in section, "the controls bullet names no panel state variable"
+    assert "US-8" in section, "the controls bullet does not name US-8 as the panel text's"
+    assert N64P11_FRAME_SUBSECTION in section, (
+        "the controls bullet does not point at the panel frame-time section"
+    )
+    assert "until that lands" not in section, (
+        "the controls bullet still says the panel text has not landed"
+    )

@@ -550,8 +550,9 @@ panned by the port 1 analog stick (`starfield_apply_view`, altitude clamped to
 2 px or a stack of row strips above that. `## Star colour and star shapes (N64P-10)`
 documents the mapping, its sources, the saturation boost and the per-size shapes;
 `### Measured ticks and hue counts (N64P-10)` records what `make smoke` measures on it. The
-frame time is printed in the top-left corner, and the time-source readout — the source
-name beside the applied date, time, offset and DST state — in the line below it.
+frame time is printed in the top-left corner, and the applied instant's date, time and
+offset in the panel-font line below it, inside the title-safe area
+(docs/specs/N64P-11-prd.yaml US-6).
 
 If the catalog is not in the image, or its header is not what the format says, the ROM
 does not draw a broken sky: `catalog_load` in `rom/main.c` checks the magic, the version,
@@ -621,11 +622,19 @@ error=Clock not available applied=2026-11-29 03:00:00 offset=+0.0h dst=0` on eve
 `make smoke` run, and the picture `tools/check_screenshot.py` judges is the fixed
 night's whatever the host wall clock says.
 
-The applied state is on screen in one short line, printed at (8, 24) below the
-frame-time readout and inside the reserved readout rectangle `src/render/starfield.h`
-declares, so the label stage's collision rule keeps label text off it too: the source
-name (`joybus`, `dd`, `bb` or `fixed`) beside the applied local date and time, the
-offset in hours that was applied and the DST state it comes from (`STD` or `DST`). The
+The applied state is on screen in one short line — the applied local date and time
+beside the offset in hours that was applied — printed with the panel font at the
+title-safe baselines `main()` derives from the title-safe margins and the loaded glyph
+height (docs/specs/N64P-11-prd.yaml US-6), the frame-time line one glyph height below
+it, and inside the reserved readout rectangle `src/render/starfield.h` declares, so the
+label stage's collision rule keeps label text off both lines too. The source name
+(`joybus`, `dd`, `bb` or `fixed`), the DST state, the speed tag and the units (the
+offset's hour mark, the frame line's `ms`) the line carried before the move do not fit
+the title-safe area's 256 px width — 33 characters and more at the loaded font's 10 px
+advance — and the units are not in the uppercase-only panel charset, so they stay on
+the boot's `stage: time source` log line, the set-time screen's fields and this
+README's frame-time section (the N64P-11-10 Decision,
+`### Smoke picture with the title-safe readout (N64P-11)`). The
 fixed night is built from UTC with no offset at all — `sky_time_build` converts its
 fields with `skytime_jd_from_utc` — so the readout names a zero offset there, and the
 session offset never touches it.
@@ -639,7 +648,7 @@ knob). The set-time screen overrides the session offset in RAM only, never the d
 and an edited instant is lost on reset. Inside the 2026-2030 DST window the library's
 -4 overrides whatever base offset the build names (`src/sky/localtime.c`'s contract).
 
-Three new controls join the stick pan and the C-down / C-up toggles, all on the same
+Four controls join the stick pan and the C-down / C-up toggles, all on the same
 `joypad_get_buttons_pressed` pressed-edge reading — one press is one action, and a
 button held through several frames does it once (docs/specs/N64P-5-prd.yaml's
 Decision):
@@ -670,6 +679,19 @@ Decision):
   stick pan: it never writes the sky stamp or the dirty flag and never triggers a
   recompute, and it acts only while the panel is open, on a list that holds a row to
   aim at.
+- **D-down** shows or hides the info panel in the sky view
+  (docs/specs/N64P-11-prd.yaml EPIC-4 / US-7): the panel state is `g_panel_on` in
+  `rom/main.c`, a file-scope static that opens hidden at 0, so the default picture
+  shows no panel text. The panel's own text — the frame time and the view direction,
+  printed with the panel font on the two lines below the readouts — is the same spec's
+  US-8, and `### Frame time with the panel hidden and shown (N64P-11)` measures what
+  those two lines cost. One press is one toggle, because
+  `joypad_get_buttons_pressed` reports the transition frame only and a held button
+  does not flicker the panel. The toggle acts only in `UI_MODE_SKY` — the D-pad
+  still edits fields in the set-time screen and walks the tonight list, exactly as
+  the Start and Z bullets above describe — which is what makes D-down clash-free:
+  C-down, C-up, Start, Z, A and L/R are already assigned, so the panel took the one
+  direction left rather than stealing a control that had a job.
 
 The two screens are exclusive — Start does nothing in the tonight mode and Z does
 nothing in the set-time mode — and the clock poll keeps running while the tonight panel
@@ -747,9 +769,12 @@ never rewritten and drawn places can be up to 64 frames stale — sub-pixel at 1
 visible steps at 3600x. Sun, Moon, planets, the twilight altitude and the moon phase
 recompute at most every 15 frames (4 Hz) through the existing dirty-flag chain, and the
 RTC poll is suspended while the instant is scrubbed so it never fights the ladder. The
-(8, 24) readout line gains the speed tag beside the applied local date and time: the
+readout line gains the speed tag beside the applied local date and time: the
 rung's own speed printed out of `skytime_speed_steps` itself — 1x, 60x, 600x, 3600x —
-with the civil reading `sky_local_time_from_jd` fills from the running JD.
+with the civil reading `sky_local_time_from_jd` fills from the running JD. (docs/specs/
+N64P-11-prd.yaml US-6 later moved that line into the title-safe area, whose 256 px width
+cannot carry the tag: the N64P-11-10 Decision leaves it off the screen, and the rung
+stays observable in the clock's advance rate.)
 
 The measurement knob is `TIME_SPEED` in `rom/Makefile` (its own default `0`): the rung
 index 0..3 the session opens at, carried by `-DSKY_TIME_SPEED_DEFAULT=$(TIME_SPEED)` in
@@ -907,6 +932,134 @@ The disc's own geometry — the lit area against `pi r^2 f` and the bright-limb 
 the fixed instant and the two committed quarter instants — is held by the render
 harness's `moonphase` and `moonspan` rows (`make test-c`), not by the smoke picture,
 which cannot see a culled Moon.
+
+### Smoke picture with the title-safe readout (N64P-11)
+
+docs/specs/N64P-11-prd.yaml US-6 moved the two always-on readout lines into the
+title-safe area with the panel font: the applied-instant line at the derived baseline
+(32, 38) and the frame-time line at (32, 52), both verified at boot through
+`starfield_text_inside_bounds`.  The reserved readout rectangle `src/render/starfield.h`
+declares moved with them to x < 122, y < 53 (the PRD's data_model Decision), and the
+set-time screen and the tonight panel moved down below the new band.  Two `make smoke`
+runs on this machine in one session, both passing (exit 0): the pre-change base build
+(`5957cf7`, readouts on the debug font at (8, 12) and (8, 24)) and the post-change build
+from this tree:
+
+| build | lit pixels outside the text box | lit inside the box | blue-white | orange-red | non-black fraction | max luma |
+| --- | --- | --- | --- | --- | --- | --- |
+| `5957cf7` (base: readouts on the debug font) | 3,141 | 725 | 204 | 406 | 0.0934 | 248 |
+| N64P-11 (readouts on the panel font, title-safe) | 3,359 | 952 | 204 | 402 | 0.0966 | 248 |
+
+Decision: the checker's `TEXT_REGION_EXCLUDE` box (0, 0, 160, 48) no longer covers every
+text origin — the frame-time line's baseline 52 sits below the box's bottom edge 48 and
+the date line's tail runs past column 160 — so the moved ink is counted: lit pixels
+outside the box +218 and the non-black fraction +0.0032 (0.0934 to 0.0966, still 3.4%
+under the 0.10 ceiling), lit inside the box +227 as the first line and the frame line's
+upper rows move under the box.  The white text adds neither hue (the blue-white count is
+unchanged); the orange-red count sits 4 pixels lower because the moved lines' ink lands
+on 4 orange-tinted star pixels the old, narrower debug-font lines did not reach.  No
+threshold in `tools/check_screenshot.py` was recalibrated for the move: the picture
+passes with margin, so the shift is recorded here rather than the box widened.  The
+units left with the move: the offset's hour mark and the frame line's `ms` do not print
+on the panel-font lines, because the panel charset (`data/fonts/panel-charset.txt`) is
+uppercase-only by the font bead's Decision and `rdpq_text_printf` skips a glyph the font
+does not carry, so a format naming them would print a number with a hole where the unit
+was.  They stay on the set-time screen's OFFSET field, the boot's `stage: time source`
+log line and this README's frame-time section.  Extending the charset with `h`, `m` and
+`s` instead was measured and rejected: the unit ink, about 150 counted pixels, does not
+fit the headroom the simulated-pan smoke gate leaves — that gate's view measures 0.0987
+against the same 0.10 ceiling without the units and 0.1009 with them — and a checker
+threshold is not recalibrated to make room.  The
+applied-instant line keeps date, time and offset; the source name, the DST state and the
+speed tag the pre-move line carried stay on the boot's `stage: time source` log line and
+the set-time screen's fields, because the title-safe area's 256 px width — 25 characters
+at the loaded font's 10 px advance — cannot hold the 33-character line
+docs/specs/N64P-7-prd.yaml US-1 and docs/specs/N64P-8-prd.yaml EPIC-1 named.
+
+### Frame time with the panel hidden and shown (N64P-11)
+
+Four `make smoke` runs on this worktree at HEAD `3db6531`: `make smoke` and
+`make smoke SIMULATED_PAN_FRAMES=120` with the panel hidden (the shipping default —
+the panel opens hidden and no button is ever pressed), and the same two commands with
+the panel shown. How the shown runs were obtained is part of the record: the D-down
+toggle described in `### Time source, controls and the UTC offset knob (N64P-7)` is the
+shipping control, but this headless container gives ares no input path that can actuate
+it — the udev input driver finds no device (the container has no `/dev/input`), the
+Xlib driver's keyboard reaches ares' mapping-capture UI but never the runtime gamepad
+(a `Down` binding saved in ares' own settings format, held under `xdotool` with the
+window focused, leaves the captured picture pixel-for-pixel unchanged), and ares' GDB
+debug server accepts `$M` memory writes and returns `$OK` without ever applying them.
+The shown runs therefore booted a measurement-only copy of this tree with the panel
+state `g_panel_on` initialised to 1 — the same variable the D-down toggle flips, and
+the only difference between the two builds. The copy was discarded after the runs and
+nothing about it is committed: no build knob and no runtime control was added, and the
+panel draw stage the ticks measure is the shipping stage, gated on `g_panel_on` alone.
+
+Ticks are the raw COP0 `COUNT` distances the ROM's `stage: frame timing:` lines log, and
+milliseconds are those ticks through `TICKS_TO_MS` (46,875 ticks/ms); medians are
+`median_low` of the run's lines; the
+moving/at-rest split is the `proj` window against the 46,875-tick (1 ms) idle-cache
+bound `tests/test_n64p9_frame_cost.py` judges on. The ares wall-clock readout
+(`delta_ms`) is reported only and gates nothing (docs/MEASUREMENTS.md).
+
+| frame kind | lines measured | total_ticks min .. max | total median | added_ticks min .. max | added median | worst added vs 156,250 |
+| --- | --- | --- | --- | --- | --- | --- |
+| opening view at rest, panel hidden | 14 | 749,279 .. 762,997 | 757,417 (16 ms) | 90,909 .. 102,251 | 95,003 (2 ms) | under |
+| opening view at rest, panel shown | 16 | 768,132 .. 791,562 | 769,347 (16 ms) | 85,678 .. 115,933 | 101,250 (2 ms) | under |
+| view moving (projection rebuilt), panel hidden | 5 | 1,919,509 .. 1,966,972 | 1,928,845 (41 ms) | 84,509 .. 107,405 | 98,428 (2 ms) | under |
+| view moving (projection rebuilt), panel shown | 5 | 1,929,338 .. 1,978,190 | 1,947,761 (41 ms) | 86,927 .. 114,301 | 102,171 (2 ms) | under |
+| at rest after the simulated pan, panel hidden | 16 | 773,230 .. 797,145 | 791,783 (16 ms) | 98,216 .. 105,567 | 101,321 (2 ms) | under |
+| at rest after the simulated pan, panel shown | 19 | 790,998 .. 805,435 | 799,300 (17 ms) | 88,869 .. 116,035 | 103,520 (2 ms) | under |
+
+**The 156,250-tick added-work budget holds at every row, with the panel shown or not.**
+The worst `added_ticks` of each run is 102,251 / 115,933 / 107,405 / 114,301 / 105,567 /
+116,035 — headroom of 53,999 / 40,317 / 48,845 / 41,949 / 50,683 / 40,215 ticks against
+the 156,250-tick per-frame budget. The panel's own added-work delta (shown minus hidden,
+medians) is +6,247 ticks at the opening view, +3,743 on a moving frame and +2,199 at
+rest after the pan.
+
+The panel's whole-frame cost (shown minus hidden, medians) is +11,930 ticks (0.25 ms)
+at the opening view, +18,916 (0.40 ms) on a moving frame and +7,517 (0.16 ms) at rest
+after the pan, and the text stage carries it: `text_ticks` is 92,683 .. 94,993 with the
+panel hidden against 107,039 .. 117,305 shown at the opening view — the panel's two
+lines printing with the panel font inside the same text window the readouts and the
+labels print in.
+
+The totals against the older budgets are history, not this bead's gate: the hidden
+opening view sits 23,833 ticks under the 781,250-tick 60 fps budget at its median
+(757,417) and the shown opening view 11,903 under (769,347), but the at-rest frames
+after the pan sit over it in both builds (hidden median 791,783, worst 797,145; shown
+median 799,300, worst 805,435) — the pre-existing at-rest overrun — and the moving
+frames (medians 1,928,845 and 1,947,761, 41 ms) are over both 781,250 and the
+1,562,500-tick 30 fps fallback, the projection rebuild that has carried every moving
+frame since N64P-9, reported rather than fixed.
+
+**The two pre-existing red at-rest gates in `tests/test_n64p9_frame_cost.py` are
+pre-existing, untouched and named here:**
+`test_emulator_log_steady_frames_meet_the_60fps_tick_budget` (at-rest lines over the
+781,250-tick budget — the overrun `docs/reviews/N64P-8-final-review.md` records, its
+worst line 788,443 against 781,250) and
+`test_emulator_log_pan_sequence_moves_the_view_within_the_30fps_fallback` (the pan run
+over the 1,562,500-tick fallback). This bead changes no constant in that file or in
+`tools/check_screenshot.py`, and re-derives neither gate.
+
+Font provenance: the panel and the two always-on readouts print with the font the
+staging recipe builds — `$(N64_MKFONT) --charset data/fonts/panel-charset.txt -s 16
+--outline 1 --compress 0` (the Commands table above), so the chosen mkfont point size
+is **16** — and the loaded `rom:/DejaVuSansMono.font64` is **7,888 bytes**, the
+glyph-limited build `tests/test_rom_dfs_assets.py` gates against a same-TTF wide-glyph
+build. The metrics the readout and panel baselines derive from are the loaded font's
+own: a 10 px advance and the glyph bbox height, the same metrics
+`### Smoke picture with the title-safe readout (N64P-11)` records.
+
+The panel-shown captured picture is a Decision, not a silent shift: its frame measures
+non-black fraction 0.1087 (opening view) and 0.1107 (pan run) against the hidden
+build's 0.0972 and 0.0987 — the panel's two lines of white ink over black sky — and
+both shown frames sit over `tools/check_screenshot.py`'s `MAX_NONBLACK_FRACTION` (0.10)
+on this machine, so those two measurement runs' captures fail the checker's sky rule
+while the ticks the table reports are complete. docs/MEASUREMENTS.md records the shift
+and the ceiling; no threshold was recalibrated to make room, and the shipping default —
+the panel hidden — passes at 0.0972.
 
 ## Star colour and star shapes (N64P-10)
 
@@ -1232,7 +1385,7 @@ and fails on any byte of drift against the file already there.
 | `tools/check_screenshot.py` | the checker `make smoke` runs on `build/smoke.png`: a stdlib PNG reader plus the three named-threshold rules (the 320x240 size, `MIN_LIT_PIXELS` lit pixels outside `TEXT_REGION_EXCLUDE`, and a black sky within `MAX_NONBLACK_FRACTION`); exits 0 on a pass, 1 on a threshold violation, 2 on an unusable input |
 | `tests/` | the pytest suite; `tests/oracle.py` is the Skyfield + DE421 oracle handle that every oracle test goes through |
 | `tests/vectors/` | the committed float32 vector contract (`instants.json`, `model_outputs.json`, `site_crosscheck.json` for the 78 N / 78 S cross-check) plus the generated C header `sky_vectors.h` the C port diffs against |
-| `tests/c/` | the host C harnesses: `main.c` (the whole `src/sky/` path at once) and `render_main.c` (the projection, look control and magnitude map of `src/render/starfield.c`), both of which `make test-c` builds and runs, plus the harnesses the pytest gates compile and run — per-unit `time_main.c`, `coords_main.c`, `sun_main.c`, `twilight_main.c`, `moon_main.c`, `planets_main.c`, `utc_main.c` (the local-to-UTC conversion of `src/sky/localtime.c` against the committed local-time family), `starfield_main.c`, the end-to-end `pipeline_main.c` (the packed `stars.bin` through the fixed-instant sky core into the opening-view projection), the constellation clip `constellation_clip_main.c` (the packed `constellations.bin` through the same fixed-instant sky core into the whole-segment clip of `src/render/starfield.c`), and the N64P-9 cost gate `n64p9_cost_main.c` (the cached unit-vector/basis path against `starfield_project` at the opening view and the views a pan walks it through), and the N64P-10 colour gate `star_colour_main.c` (the whole packed `stars.bin` through the ROM's size, grey, tint, luma order and disc split), and the N64P-7 final acceptance sweep `final_acceptance_main.c` (the data emitter `tests/test_n64p7_final_acceptance.py` feeds deterministic workloads to: the local-to-UTC conversion over every hour of every 2026-2030 DST transition day plus a fixed-seed sample of the 1900-2050 range, the set-time editor's field and offset steps, and the tonight list at nine fixed instants, every row judged against the Python reference and the committed bands), and the N64P-8 final acceptance sweep `n64p8_final_main.c` (the data emitter `tests/test_n64p8_final_acceptance.py` feeds deterministic workloads to: the speed ladder and the clamped JD advance between the DE421 bounds, the JD-to-local readout over every hour of every 2026-2030 DST transition day plus a fixed-seed sample of the 1900-2050 range, the running-clock flow through a real simulated sunrise and a walk stuck at the 2050 bound, the sidereal rotation against a double Rodrigues oracle and its parity against the direct horizon conversion, and the Moon phase state and lit rows at the three committed instants, every row judged against the Python reference and the committed bands) |
+| `tests/c/` | the host C harnesses: `main.c` (the whole `src/sky/` path at once) and `render_main.c` (the projection, look control and magnitude map of `src/render/starfield.c`), both of which `make test-c` builds and runs, plus the harnesses the pytest gates compile and run — per-unit `time_main.c`, `coords_main.c`, `sun_main.c`, `twilight_main.c`, `moon_main.c`, `planets_main.c`, `utc_main.c` (the local-to-UTC conversion of `src/sky/localtime.c` against the committed local-time family), `starfield_main.c`, the end-to-end `pipeline_main.c` (the packed `stars.bin` through the fixed-instant sky core into the opening-view projection), the constellation clip `constellation_clip_main.c` (the packed `constellations.bin` through the same fixed-instant sky core into the whole-segment clip of `src/render/starfield.c`), and the N64P-9 cost gate `n64p9_cost_main.c` (the cached unit-vector/basis path against `starfield_project` at the opening view and the views a pan walks it through), and the N64P-10 colour gate `star_colour_main.c` (the whole packed `stars.bin` through the ROM's size, grey, tint, luma order and disc split), and the N64P-7 final acceptance sweep `final_acceptance_main.c` (the data emitter `tests/test_n64p7_final_acceptance.py` feeds deterministic workloads to: the local-to-UTC conversion over every hour of every 2026-2030 DST transition day plus a fixed-seed sample of the 1900-2050 range, the set-time editor's field and offset steps, and the tonight list at nine fixed instants, every row judged against the Python reference and the committed bands), and the N64P-8 final acceptance sweep `n64p8_final_main.c` (the data emitter `tests/test_n64p8_final_acceptance.py` feeds deterministic workloads to: the speed ladder and the clamped JD advance between the DE421 bounds, the JD-to-local readout over every hour of every 2026-2030 DST transition day plus a fixed-seed sample of the 1900-2050 range, the running-clock flow through a real simulated sunrise and a walk stuck at the 2050 bound, the sidereal rotation against a double Rodrigues oracle and its parity against the direct horizon conversion, and the Moon phase state and lit rows at the three committed instants, every row judged against the Python reference and the committed bands), and the N64P-11 final acceptance sweep `n64p11_final_main.c` (the data emitter `tests/test_n64p11_final_acceptance.py` feeds a 93-view workload to: the altitude-0 horizon line, the eight compass-point placements over their projected anchors and the panel's direction line for every view, every row judged against an independently written double oracle and the cross-stage invariants the ticket's stages share -- the level frame-spanning line, the labels sitting one glyph height above it, the not-visible horizon leaving no label visible, the title-safe and reserved-rectangle culls, and the readout buffer guard) |
 | `tests/test_screenshot_checker.py` | the gate over `tools/check_screenshot.py`: `classify_pixels` on in-memory RGB arrays and `check_image`/`main` on PNGs written into `build/screenshot_fixtures/` by its own stdlib writer — the drawn field it must accept and the four refusals (all black, too few lit, mostly white, text only inside `TEXT_REGION_EXCLUDE`), each with its exit code, plus the calibration pin of `MIN_LIT_PIXELS` to the pipeline harness's drawn-star count; no PNG fixture is committed |
 | `data/` | `de421.bsp` (JPL DE421, 1900–2050), `bsc5.dat.gz` and its format description `bsc5-readme.txt`; see `data/README.md` |
 | `docs/` | `docs/PLAN.md` (plan, features, build order) and `docs/ACCURACY.md` (budgets and measured worst errors) |

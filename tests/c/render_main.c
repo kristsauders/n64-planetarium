@@ -197,12 +197,69 @@
  *      percent and to the waxing-right / waning-left sides.  The phase state
  *      at those instants is the phase oracle in tests/test_render_starfield_c.py
  *      to pin against skymodel.moon, within the committed vector bands.
- *
- * Everything but the body, labelstar, tonight, siderealpar and moonphase
+ *  19. the title-safe text bounds (starfield_text_inside_bounds,
+ *      docs/specs/N64P-11-prd.yaml EPIC-2 US-3 / EPIC-3 US-6): eight fixed
+ *      placements -- inside, flush against the bounds and one pixel past
+ *      each bound, for single-char and multi-char labels alike -- are held
+ *      against the 32..288 x 24..216 rectangle the header's two margins
+ *      name, at the debug font's own STARFIELD_GLYPH_ADVANCE_PX and
+ *      STARFIELD_GLYPH_HEIGHT_PX, and printed as `titlesafe case=... x=...
+ *      y=... chars=... advance=... height=... inside=...` data rows the
+ *      render gate recomputes from the header's margins.
+ *  20. the altitude-0 horizon line (starfield_horizon_line,
+ *      docs/specs/N64P-11-prd.yaml EPIC-1 / US-1): seven fixed views -- the
+ *      below-horizon -20, the level 0 and the opening altitude 30 (at az 90,
+ *      witnessing the line's levelness against azimuth), the 70 that leaves
+ *      the horizon wholly below the screen, the near-zenith 85 whose line
+ *      row passes the guard band, and the degenerate 90 and -90 -- are each
+ *      held to the verdict its geometry gives and printed as a
+ *      `horizon case=... alt=... az=... x0=... y0=... x1=... y1=...
+ *      visible=...` data row; every visible line is held level with its
+ *      endpoints inside the 0..320 x 0..240 frame, the not-visible records
+ *      zeroed, no endpoint a NaN or an infinity, and the three crossing rows
+ *      held to the row the nearest horizon point projects to through the
+  *      same basis within 0.01 px.
+  *  21. the compass-point placements (starfield_compass_place,
+  *      docs/specs/N64P-11-prd.yaml EPIC-2 / US-3): the eight 45-degree
+  *      compass points at altitude 0 through the four named views -- az 180
+  *      alt 30, az 90 alt 0, az 0 alt 60 and az 270 alt -15 -- plus four
+  *      witness placements (one in the reserved readout rectangle and one
+  *      past each of the four title-safe bounds), each held to its expected
+  *      visible verdict and printed as a
+  *      `compass case=... az=... alt=... x=... y=... visible=...` data row.
+  *      The row's az and alt name the VIEW (the same sense the horizon rows
+  *      use); the compass point is the case's bucket: cases 0..31 are the
+  *      four view groups of eight, case 8*g + b is view g's bucket b (azimuth
+  *      45*b, the bucket order starfield_compass_direction names: 0 is N, 2
+  *      is E, 4 is S and 6 is W), and cases 32..36 are the witnesses the case
+  *      table below documents.  A visible placement is held to land at its
+  *      horizon point's column and one glyph height above its row, the
+  *      title-safe and reserved-rectangle witnesses are held to be culled
+  *      with x and y at 0 while their horizon points are on screen and clear
+  *      of the other rules, and no record carries a NaN or an infinity.
+  *  22. the panel's direction line (starfield_view_readout,
+  *      docs/specs/N64P-11-prd.yaml EPIC-4 / US-8): the ten named views of
+  *      the committed case table -- the panel's own example az 180 alt 30,
+  *      the two axis views az 0 alt 0 and az 359 alt -1, the high east
+  *      az 100 alt 89, the compass gate's west view az 270 alt -15, the two
+  *      azimuth-wrap witnesses (az -22 and az 382.5), the S/SW bucket
+  *      boundary az 202.5 and the two altitude-clamp rows (alt 95 and
+  *      alt -95) -- are each fed through the formatter into a buffer of
+  *      exactly STARFIELD_READOUT_MAX_BYTES and held to the direction line
+  *      the case table names, printed as a
+  *      `readout case=... az=... alt=... text=...` data row the label
+  *      oracle recomputes at exact string equality; the wrap is also held
+  *      here -- the three-digit field of an out-of-range azimuth is the
+  *      wrapped azimuth's own -- and the buffer guard is held with a
+  *      buffer one byte short of the maximum (left untouched) and the
+  *      maximum-sized buffer (receives the full line).
+  *
+  * Everything but the body, labelstar, tonight, siderealpar and moonphase
  * rows is pure geometry; the body, labelstar, tonight, siderealpar and
  * moonphase rows are the places that call sky_time_build (and sky_precess
  * for the body and labelstar places), and they build committed instants
- * rather than advancing a clock.
+ * rather than advancing a clock. The readout rows are pure string
+ * formatting: no place is computed for them.
  */
 
 #include <math.h>
@@ -2832,6 +2889,693 @@ static void test_moon_phase(void)
           "placement", screen_ok == 1, detail);
 }
 
+/* ---- the title-safe text bounds (starfield_text_inside_bounds) ------------- */
+
+/* The eight fixed placements the title-safe rows are printed at, in the order
+ * the checks below read them: two well inside (one single-char, one
+ * multi-char), two flush against the bounds (the single-char label on the
+ * left and bottom bounds at the same time, the multi-char one on the right
+ * and top), and four one pixel past a single bound each -- left, right,
+ * bottom and top -- so every side of the rectangle is witnessed on both the
+ * safe and the unsafe side of its edge.  The expected verdict is the entry's
+ * last field; the advance and the height are the debug font's own glyph
+ * metrics the header declares, the arguments the compass labels and the
+ * readout are placed with. */
+#define TITLE_SAFE_CASE_COUNT 8
+
+struct title_safe_case {
+    float x;      /* baseline column of the label */
+    float y;      /* baseline row of the label */
+    int chars;    /* character count of the label */
+    int inside;   /* the expected verdict: 1 inside, 0 outside */
+};
+
+static void test_title_safe(void)
+{
+    static const struct title_safe_case cases[TITLE_SAFE_CASE_COUNT] = {
+        { 160.0f, 120.0f, 1, 1 }, /* single char, well inside */
+        { 100.0f, 200.0f, 2, 1 }, /* multi char, well inside */
+        {  32.0f,  32.0f, 1, 1 }, /* single char, flush left and bottom */
+        { 276.0f, 216.0f, 2, 1 }, /* multi char, flush right and top */
+        {  31.0f, 120.0f, 1, 0 }, /* single char, one px past the left bound */
+        { 277.0f, 120.0f, 2, 0 }, /* multi char, one px past the right bound */
+        { 160.0f,  31.0f, 1, 0 }, /* single char, one px past the bottom bound */
+        { 160.0f, 217.0f, 2, 0 }, /* multi char, one px past the top bound */
+    };
+    int inside[TITLE_SAFE_CASE_COUNT];
+    char detail[192];
+    int i;
+
+    for (i = 0; i < TITLE_SAFE_CASE_COUNT; i++) {
+        inside[i] = starfield_text_inside_bounds(cases[i].x, cases[i].y,
+                                                 cases[i].chars,
+                                                 STARFIELD_GLYPH_ADVANCE_PX,
+                                                 STARFIELD_GLYPH_HEIGHT_PX);
+        printf("titlesafe case=%d x=%.1f y=%.1f chars=%d advance=%.1f height=%.1f inside=%d\n",
+               i, (double)cases[i].x, (double)cases[i].y, cases[i].chars,
+               (double)STARFIELD_GLYPH_ADVANCE_PX,
+               (double)STARFIELD_GLYPH_HEIGHT_PX, inside[i]);
+    }
+
+    /* Each check reads its expected verdict from the case table's own field,
+     * so the table stays the one place a case and its verdict are written. */
+    snprintf(detail, sizeof(detail), "case 0 got inside=%d want %d",
+             inside[0], cases[0].inside);
+    check("title-safe: a single-char label inside the rectangle is inside",
+          inside[0] == cases[0].inside, detail);
+    snprintf(detail, sizeof(detail), "case 1 got inside=%d want %d",
+             inside[1], cases[1].inside);
+    check("title-safe: a multi-char label inside the rectangle is inside",
+          inside[1] == cases[1].inside, detail);
+    snprintf(detail, sizeof(detail), "case 2 got inside=%d want %d",
+             inside[2], cases[2].inside);
+    check("title-safe: a single-char label flush against the left and bottom "
+          "bounds is inside", inside[2] == cases[2].inside, detail);
+    snprintf(detail, sizeof(detail), "case 3 got inside=%d want %d",
+             inside[3], cases[3].inside);
+    check("title-safe: a multi-char label flush against the right and top "
+          "bounds is inside", inside[3] == cases[3].inside, detail);
+    snprintf(detail, sizeof(detail), "case 4 got inside=%d want %d",
+             inside[4], cases[4].inside);
+    check("title-safe: a single-char label one pixel past the left bound is "
+          "outside", inside[4] == cases[4].inside, detail);
+    snprintf(detail, sizeof(detail), "case 5 got inside=%d want %d",
+             inside[5], cases[5].inside);
+    check("title-safe: a multi-char label one pixel past the right bound is "
+          "outside", inside[5] == cases[5].inside, detail);
+    snprintf(detail, sizeof(detail), "case 6 got inside=%d want %d",
+             inside[6], cases[6].inside);
+    check("title-safe: a single-char label one pixel past the bottom bound is "
+          "outside", inside[6] == cases[6].inside, detail);
+    snprintf(detail, sizeof(detail), "case 7 got inside=%d want %d",
+             inside[7], cases[7].inside);
+    check("title-safe: a multi-char label one pixel past the top bound is "
+          "outside", inside[7] == cases[7].inside, detail);
+}
+
+/* ---- the altitude-0 horizon line (starfield_horizon_line) ------------------ */
+
+/* The seven fixed views the horizon rows are computed at, in the order the
+ * checks below read them: three views that leave the horizon crossing the
+ * screen (one looking below it, one level, and one at the opening view's
+ * altitude but facing east, which also witnesses the line's levelness being
+ * independent of the look azimuth), one looking high enough that the horizon
+ * falls wholly below the bottom of the screen while its line row stays inside
+ * the guard band, one near-zenith view whose line row passes the guard band,
+ * and the two degenerate views straight up and straight down.  The expected
+ * verdict is the entry's last field. */
+#define HORIZON_CASE_COUNT 7
+
+struct horizon_case {
+    float alt;         /* the view's look altitude, degrees */
+    float az;          /* the view's look azimuth, degrees */
+    int want_visible;  /* the expected verdict: 1 crossing the frame, 0 not */
+};
+
+/* 1 when every coordinate of the horizon record is exactly 0: the zeroed
+ * record a not-visible horizon leaves, so no caller can draw at a coordinate
+ * the line never reached. */
+static int horizon_zeroed(const struct star_horizon *horizon)
+{
+    return horizon->x0 == 0.0f && horizon->y0 == 0.0f
+           && horizon->x1 == 0.0f && horizon->y1 == 0.0f;
+}
+
+/* 1 when both endpoints of a visible horizon lie inside the 0..320 x 0..240
+ * frame the entry point clips to. */
+static int horizon_inside_frame(const struct star_horizon *horizon)
+{
+    return float_band(horizon->x0, 0.0f, 320.0f)
+           && float_band(horizon->y0, 0.0f, 240.0f)
+           && float_band(horizon->x1, 0.0f, 320.0f)
+           && float_band(horizon->y1, 0.0f, 240.0f);
+}
+
+static void test_horizon(void)
+{
+    static const struct horizon_case cases[HORIZON_CASE_COUNT] = {
+        { -20.0f,   0.0f, 1 }, /* below-horizon view: the line above centre */
+        {   0.0f,   0.0f, 1 }, /* level view: the line at the centre row */
+        {  30.0f,  90.0f, 1 }, /* the opening altitude, facing east */
+        {  70.0f,   0.0f, 0 }, /* the horizon wholly below the screen */
+        {  85.0f,   0.0f, 0 }, /* the line row past the guard band */
+        {  90.0f,   0.0f, 0 }, /* straight up */
+        { -90.0f,   0.0f, 0 }, /* straight down */
+    };
+    struct star_horizon horizons[HORIZON_CASE_COUNT];
+    struct star_screen places[HORIZON_CASE_COUNT];
+    char detail[192];
+    int i;
+    int finite_ok = 1;
+    int frame_ok = 1;
+    int level_ok = 1;
+
+    for (i = 0; i < HORIZON_CASE_COUNT; i++) {
+        struct star_view view;
+        struct star_basis basis;
+        struct star_unit_vector horizon_place;
+
+        view.azimuth_degrees = cases[i].az;
+        view.altitude_degrees = cases[i].alt;
+        starfield_build_basis(&view, &basis);
+        starfield_horizon_line(&basis, &horizons[i]);
+
+        /* The nearest horizon point to the view -- altitude 0 at the view's
+         * own azimuth -- projected through the same basis: its row is a row
+         * the horizon line passes, so the line and the star projection are
+         * two computations of one geometry and must land on the same row. */
+        starfield_unit_vector(0.0f, cases[i].az, &horizon_place);
+        starfield_project_vector(&horizon_place, &basis, &places[i]);
+
+        printf("horizon case=%d alt=%.6f az=%.6f x0=%.6f y0=%.6f x1=%.6f y1=%.6f"
+               " visible=%d\n",
+               i, (double)cases[i].alt, (double)cases[i].az,
+               (double)horizons[i].x0, (double)horizons[i].y0,
+               (double)horizons[i].x1, (double)horizons[i].y1,
+               horizons[i].visible);
+    }
+
+    /* The per-case verdicts, each read from the case table's own field, so
+     * the table stays the one place a case and its verdict are written. */
+    snprintf(detail, sizeof(detail),
+             "case 0 got visible=%d y0=%.6f place_y=%.6f",
+             horizons[0].visible, (double)horizons[0].y0,
+             (double)places[0].y);
+    check("horizon: a below-horizon view (alt -20) shows the level line above "
+          "the centre, inside the frame",
+          horizons[0].visible == cases[0].want_visible
+          && horizon_inside_frame(&horizons[0])
+          && horizons[0].y0 < 120.0f
+          && float_close(horizons[0].y0, places[0].y, 0.01f),
+          detail);
+
+    snprintf(detail, sizeof(detail),
+             "case 1 got visible=%d y0=%.6f",
+             horizons[1].visible, (double)horizons[1].y0);
+    check("horizon: a level view (alt 0) puts the line at the centre row",
+          horizons[1].visible == cases[1].want_visible
+          && horizon_inside_frame(&horizons[1])
+          && float_close(horizons[1].y0, 120.0f, 0.01f)
+          && float_close(horizons[1].y0, places[1].y, 0.01f),
+          detail);
+
+    snprintf(detail, sizeof(detail),
+             "case 2 got visible=%d y0=%.6f place_y=%.6f",
+             horizons[2].visible, (double)horizons[2].y0,
+             (double)places[2].y);
+    check("horizon: a 30 degree view at az 90 shows the line below the centre, "
+          "inside the frame",
+          horizons[2].visible == cases[2].want_visible
+          && horizon_inside_frame(&horizons[2])
+          && horizons[2].y0 > 120.0f
+          && float_close(horizons[2].y0, places[2].y, 0.01f),
+          detail);
+
+    /* The alt 70 view leaves the horizon wholly below the bottom of the
+     * screen: the nearest horizon point projects to a row past 240 but still
+     * inside the guard band, so this case witnesses the off-screen rule and
+     * not the guard-band rule -- the two rejections stay told apart. */
+    snprintf(detail, sizeof(detail),
+             "case 3 got visible=%d zeroed=%d place_y=%.6f",
+             horizons[3].visible, horizon_zeroed(&horizons[3]),
+             (double)places[3].y);
+    check("horizon: a 70 degree view leaves the horizon wholly below the "
+          "screen (visible 0, zeroed)",
+          horizons[3].visible == cases[3].want_visible
+          && horizon_zeroed(&horizons[3])
+          && places[3].y > 240.0f
+          && places[3].y <= STARFIELD_GUARD_BAND_MAX_Y,
+          detail);
+
+    /* The near-zenith view is the guard-band case: the line's row is past
+     * STARFIELD_GUARD_BAND_MAX_Y, so the record must come back not visible
+     * and zeroed rather than carrying a coordinate the rasteriser's fixed
+     * point cannot hold. */
+    snprintf(detail, sizeof(detail),
+             "case 4 got visible=%d zeroed=%d place_y=%.6f band_max=%.1f",
+             horizons[4].visible, horizon_zeroed(&horizons[4]),
+             (double)places[4].y, (double)STARFIELD_GUARD_BAND_MAX_Y);
+    check("horizon: a near-zenith view whose line passes the guard band "
+          "reports visible 0 with zeroed coordinates",
+          horizons[4].visible == cases[4].want_visible
+          && horizon_zeroed(&horizons[4])
+          && places[4].y > STARFIELD_GUARD_BAND_MAX_Y,
+          detail);
+
+    snprintf(detail, sizeof(detail),
+             "cases 5/6 got visible=%d/%d zeroed=%d/%d",
+             horizons[5].visible, horizons[6].visible,
+             horizon_zeroed(&horizons[5]), horizon_zeroed(&horizons[6]));
+    check("horizon: straight up and straight down report visible 0 with "
+          "zeroed coordinates",
+          horizons[5].visible == cases[5].want_visible
+          && horizons[6].visible == cases[6].want_visible
+          && horizon_zeroed(&horizons[5])
+          && horizon_zeroed(&horizons[6]),
+          detail);
+
+    /* The two whole-set rows: every visible line is level (the basis' right
+     * vector is horizontal, so the horizon never tilts) with both endpoints
+     * inside the frame, and no record -- visible or not -- ever carries a
+     * NaN or an infinity. */
+    for (i = 0; i < HORIZON_CASE_COUNT; i++) {
+        const struct star_horizon *horizon = &horizons[i];
+        float row_gap;
+
+        if (!isfinite(horizon->x0) || !isfinite(horizon->y0)
+            || !isfinite(horizon->x1) || !isfinite(horizon->y1)) {
+            finite_ok = 0;
+        }
+        if (horizon->visible == 1) {
+            if (!horizon_inside_frame(horizon)) {
+                frame_ok = 0;
+            }
+            row_gap = horizon->y0 - horizon->y1;
+            if (row_gap < -0.001f || row_gap > 0.001f) {
+                level_ok = 0;
+            }
+        }
+    }
+    snprintf(detail, sizeof(detail), "frame_ok=%d level_ok=%d over %d cases",
+             frame_ok, level_ok, HORIZON_CASE_COUNT);
+    check("horizon: every visible line is level and its endpoints lie inside "
+          "0..320 x 0..240", frame_ok == 1 && level_ok == 1, detail);
+    snprintf(detail, sizeof(detail), "finite_ok=%d over %d cases", finite_ok,
+             HORIZON_CASE_COUNT);
+    check("horizon: no printed endpoint is a NaN or an infinity",
+          finite_ok == 1, detail);
+}
+
+/* ---- the compass-point placements (starfield_compass_place) ---------------- */
+
+/* The 37 fixed placements the compass rows are printed at, in row order: the
+ * four named views of docs/specs/N64P-11-prd.yaml EPIC-2 / US-3 -- az 180 alt
+ * 30, az 90 alt 0, az 0 alt 60 and az 270 alt -15 -- each with all eight
+ * 45-degree compass points at altitude 0 (cases 0..31, case 8*g + b the bth
+ * bucket of view g, the bucket order starfield_compass_direction names: 0 is
+ * N, 1 NE, 2 E, 3 SE, 4 S, 5 SW, 6 W and 7 NW), and then the five witness
+ * placements the cull rules need that the four views do not reach:
+ *
+ *   case 32, the reserved readout rectangle: the view az 345 alt -21 puts the
+ *     NW point's horizon at about (61, 51), inside the reserved rectangle the
+ *     header names, so the placement is culled there -- on screen, in front of
+ *     the view and title-safe inside, so the reserved rectangle is the only
+ *     rule that can cull it;
+ *   case 33, the title-safe right bound: the view az 277 alt 0 puts the NW
+ *     point's horizon at about (285, 120), on screen and clear of the
+ *     reserved rectangle, but its two-character text rectangle reaches past
+ *     column 288, so the title-safe check culls it;
+ *   case 34, the title-safe top bound: the view az 0 alt -25 puts the N
+ *     point's horizon at about (160, 36), on screen and clear of the
+ *     reserved rectangle in x, but the baseline one glyph height up leaves a
+ *     text rectangle whose top reaches above row 24;
+ *   case 35, the title-safe bottom bound: the view az 180 alt 31 puts the S
+ *     point's horizon at about (160, 228), on screen and clear of the
+ *     reserved rectangle, but the baseline one glyph height up leaves a text
+ *     rectangle whose bottom reaches below row 216;
+ *   case 36, the title-safe left bound: the view az 85 alt 0 puts the NE
+ *     point's horizon at about (26, 120), on screen and clear of the reserved
+ *     rectangle, but its two-character text rectangle reaches left past
+ *     column 32.  The witness sits at its own view rather than on case 9 --
+ *     the NE point of the az 90 alt 0 view lands on column 0 itself, where
+ *     the float32 rounding of the dot products decides the side -- so the
+ *     anchor is unambiguously on screen and the title-safe check is the rule
+ *     that culls it.
+ *
+ * The expected verdict is the entry's last field; the character count is the
+ * bucket name's length, the count the draw stage passes for the point's name. */
+#define COMPASS_CASE_COUNT 37
+
+struct compass_case {
+    float view_az;    /* the view's look azimuth, degrees */
+    float view_alt;   /* the view's look altitude, degrees */
+    int bucket;       /* the compass point's 45-degree bucket, 0 is N */
+    int chars;        /* the label's character count, the name's length */
+    int want_visible; /* the expected verdict: 1 drawn, 0 culled */
+};
+
+static void test_compass(void)
+{
+    static const struct compass_case cases[COMPASS_CASE_COUNT] = {
+        /* view az 180 alt 30: the horizon sits about 104 px below the centre
+         * row, so only the S point at the view's own azimuth is on screen. */
+        { 180.0f, 30.0f, 0, 1, 0 }, /* N: behind the view */
+        { 180.0f, 30.0f, 1, 2, 0 }, /* NE: behind the view */
+        { 180.0f, 30.0f, 2, 1, 0 }, /* E: on the 90 degree asymptote */
+        { 180.0f, 30.0f, 3, 2, 0 }, /* SE: off the left screen edge */
+        { 180.0f, 30.0f, 4, 1, 1 }, /* S: at the view's azimuth */
+        { 180.0f, 30.0f, 5, 2, 0 }, /* SW: off the right screen edge */
+        { 180.0f, 30.0f, 6, 1, 0 }, /* W: on the 90 degree asymptote */
+        { 180.0f, 30.0f, 7, 2, 0 }, /* NW: behind the view */
+        /* view az 90 alt 0: the level view, the horizon at the centre row;
+         * E at the centre, NE on the left screen edge itself (which side of
+         * column 0 the float32 rounding lands it on decides its cull; the
+         * title-safe left bound is witnessed by case 36), SE one column past
+         * the right edge. */
+        {  90.0f,  0.0f, 0, 1, 0 }, /* N: on the 90 degree asymptote */
+        {  90.0f,  0.0f, 1, 2, 0 }, /* NE: at column 0, the left screen edge */
+        {  90.0f,  0.0f, 2, 1, 1 }, /* E: at the view's azimuth */
+        {  90.0f,  0.0f, 3, 2, 0 }, /* SE: off the right screen edge */
+        {  90.0f,  0.0f, 4, 1, 0 }, /* S: on the 90 degree asymptote */
+        {  90.0f,  0.0f, 5, 2, 0 }, /* SW: behind the view */
+        {  90.0f,  0.0f, 6, 1, 0 }, /* W: behind the view */
+        {  90.0f,  0.0f, 7, 2, 0 }, /* NW: behind the view */
+        /* view az 0 alt 60: the horizon falls wholly below the screen, so
+         * every point is culled -- the near ones off the bottom edge, the
+         * far ones behind the view. */
+        {   0.0f, 60.0f, 0, 1, 0 }, /* N: off the bottom edge */
+        {   0.0f, 60.0f, 1, 2, 0 }, /* NE: off the bottom edge */
+        {   0.0f, 60.0f, 2, 1, 0 }, /* E: on the 90 degree asymptote */
+        {   0.0f, 60.0f, 3, 2, 0 }, /* SE: behind the view */
+        {   0.0f, 60.0f, 4, 1, 0 }, /* S: behind the view */
+        {   0.0f, 60.0f, 5, 2, 0 }, /* SW: behind the view */
+        {   0.0f, 60.0f, 6, 1, 0 }, /* W: on the 90 degree asymptote */
+        {   0.0f, 60.0f, 7, 2, 0 }, /* NW: off the bottom edge */
+        /* view az 270 alt -15: the horizon sits about 48 px above the centre
+         * row; only the W point at the view's own azimuth is on screen. */
+        { 270.0f, -15.0f, 0, 1, 0 }, /* N: on the 90 degree asymptote */
+        { 270.0f, -15.0f, 1, 2, 0 }, /* NE: behind the view */
+        { 270.0f, -15.0f, 2, 1, 0 }, /* E: behind the view */
+        { 270.0f, -15.0f, 3, 2, 0 }, /* SE: behind the view */
+        { 270.0f, -15.0f, 4, 1, 0 }, /* S: on the 90 degree asymptote */
+        { 270.0f, -15.0f, 5, 2, 0 }, /* SW: off the left screen edge */
+        { 270.0f, -15.0f, 6, 1, 1 }, /* W: at the view's azimuth */
+        { 270.0f, -15.0f, 7, 2, 0 }, /* NW: off the right screen edge */
+        /* the four witness placements the case table's comment documents. */
+        { 345.0f, -21.0f, 7, 2, 0 }, /* case 32: reserved readout rectangle */
+        { 277.0f,   0.0f, 7, 2, 0 }, /* case 33: title-safe right bound */
+        {   0.0f, -25.0f, 0, 1, 0 }, /* case 34: title-safe top bound */
+        { 180.0f,  31.0f, 4, 1, 0 }, /* case 35: title-safe bottom bound */
+        {  85.0f,   0.0f, 1, 2, 0 }, /* case 36: title-safe left bound */
+    };
+    struct star_screen places[COMPASS_CASE_COUNT];
+    struct star_screen anchors[COMPASS_CASE_COUNT];
+    char detail[192];
+    int i;
+    int flags_ok;
+    int offset_ok;
+    int finite_ok = 1;
+    int zero_ok = 1;
+
+    for (i = 0; i < COMPASS_CASE_COUNT; i++) {
+        struct star_view view;
+        struct star_basis basis;
+        struct star_unit_vector direction;
+        float azimuth = (float)(45 * cases[i].bucket);
+
+        view.azimuth_degrees = cases[i].view_az;
+        view.altitude_degrees = cases[i].view_alt;
+        starfield_build_basis(&view, &basis);
+        starfield_unit_vector(0.0f, azimuth, &direction);
+        /* The horizon point under the label, projected through the same
+         * basis: the row the placement's y is held against. */
+        starfield_project_vector(&direction, &basis, &anchors[i]);
+        starfield_compass_place(azimuth, cases[i].chars, &basis, &places[i]);
+
+        printf("compass case=%d az=%.6f alt=%.6f x=%.6f y=%.6f visible=%d\n",
+               i, (double)cases[i].view_az, (double)cases[i].view_alt,
+               (double)places[i].x, (double)places[i].y, places[i].visible);
+    }
+
+    /* The four per-view checks: every visible flag of the group matches the
+     * table, and every visible placement sits at its horizon point's column
+     * and one glyph height above its row -- the anchor offset, so a placement
+     * that forgot it (or doubled it) fails here and not only in the oracle. */
+    flags_ok = 1;
+    offset_ok = 1;
+    for (i = 0; i < 8; i++) {
+        const struct star_screen *place = &places[i];
+        const struct star_screen *anchor = &anchors[i];
+        if (place->visible != cases[i].want_visible) {
+            flags_ok = 0;
+        } else if (place->visible == 1
+                   && !(float_close(place->x, anchor->x, 0.01f)
+                        && float_close(place->y,
+                                       anchor->y - STARFIELD_GLYPH_HEIGHT_PX,
+                                       0.01f))) {
+            offset_ok = 0;
+        }
+    }
+    snprintf(detail, sizeof(detail),
+             "flags_ok=%d offset_ok=%d S visible=%d y=%.6f",
+             flags_ok, offset_ok, places[4].visible, (double)places[4].y);
+    check("compass: view az 180 alt 30 shows S one glyph height above the "
+          "horizon", flags_ok == 1 && offset_ok == 1, detail);
+
+    flags_ok = 1;
+    offset_ok = 1;
+    for (i = 8; i < 16; i++) {
+        const struct star_screen *place = &places[i];
+        const struct star_screen *anchor = &anchors[i];
+        if (place->visible != cases[i].want_visible) {
+            flags_ok = 0;
+        } else if (place->visible == 1
+                   && !(float_close(place->x, anchor->x, 0.01f)
+                        && float_close(place->y,
+                                       anchor->y - STARFIELD_GLYPH_HEIGHT_PX,
+                                       0.01f))) {
+            offset_ok = 0;
+        }
+    }
+    snprintf(detail, sizeof(detail),
+             "flags_ok=%d offset_ok=%d E visible=%d y=%.6f",
+             flags_ok, offset_ok, places[10].visible, (double)places[10].y);
+    check("compass: view az 90 alt 0 shows E one glyph height above the "
+          "horizon", flags_ok == 1 && offset_ok == 1, detail);
+
+    flags_ok = 1;
+    for (i = 16; i < 24; i++) {
+        if (places[i].visible != 0) {
+            flags_ok = 0;
+        }
+    }
+    snprintf(detail, sizeof(detail), "flags_ok=%d over 8 cases", flags_ok);
+    check("compass: view az 0 alt 60 culls all eight compass points",
+          flags_ok == 1, detail);
+
+    flags_ok = 1;
+    offset_ok = 1;
+    for (i = 24; i < 32; i++) {
+        const struct star_screen *place = &places[i];
+        const struct star_screen *anchor = &anchors[i];
+        if (place->visible != cases[i].want_visible) {
+            flags_ok = 0;
+        } else if (place->visible == 1
+                   && !(float_close(place->x, anchor->x, 0.01f)
+                        && float_close(place->y,
+                                       anchor->y - STARFIELD_GLYPH_HEIGHT_PX,
+                                       0.01f))) {
+            offset_ok = 0;
+        }
+    }
+    snprintf(detail, sizeof(detail),
+             "flags_ok=%d offset_ok=%d W visible=%d y=%.6f",
+             flags_ok, offset_ok, places[30].visible, (double)places[30].y);
+    check("compass: view az 270 alt -15 shows W one glyph height above the "
+          "horizon", flags_ok == 1 && offset_ok == 1, detail);
+
+    /* The title-safe bound witnesses: the four rows past the left, right,
+     * top and bottom bounds (cases 33 to 36).  Each is held to be culled
+     * with x and y at 0 while its horizon point is on screen, in front of
+     * the view and clear of the reserved rectangle -- so the title-safe
+     * check is the only rule left that can cull it, and a build that dropped
+     * the check fails here. */
+    {
+        static const int bound_cases[4] = { 33, 34, 35, 36 };
+        int bounds_ok = 1;
+        int j;
+        for (j = 0; j < 4; j++) {
+            i = bound_cases[j];
+            if (!(places[i].visible == 0 && places[i].x == 0.0f
+                  && places[i].y == 0.0f
+                  && anchors[i].visible == 1
+                  && !(anchors[i].x < STARFIELD_LABEL_RESERVED_MAX_X
+                       && anchors[i].y < STARFIELD_LABEL_RESERVED_MAX_Y))) {
+                bounds_ok = 0;
+            }
+        }
+        snprintf(detail, sizeof(detail), "bounds_ok=%d over cases 33/34/35/36",
+                 bounds_ok);
+        check("compass: a label rectangle crossing a title-safe bound reports "
+              "visible 0", bounds_ok == 1, detail);
+    }
+
+    /* The reserved-rectangle witness: case 32's horizon point is on screen,
+     * in front of the view and inside the reserved rectangle, and its offset
+     * text rectangle is title-safe inside -- so the reserved rule is the only
+     * rule left that can cull it, and the placement must come back not
+     * visible with x and y at 0. */
+    i = 32;
+    snprintf(detail, sizeof(detail),
+             "visible=%d x=%.6f y=%.6f anchor=(%.6f, %.6f)",
+             places[i].visible, (double)places[i].x, (double)places[i].y,
+             (double)anchors[i].x, (double)anchors[i].y);
+    check("compass: a label in the reserved readout rectangle reports "
+          "visible 0",
+          places[i].visible == 0
+          && places[i].x == 0.0f && places[i].y == 0.0f
+          && anchors[i].visible == 1
+          && anchors[i].x < STARFIELD_LABEL_RESERVED_MAX_X
+          && anchors[i].y < STARFIELD_LABEL_RESERVED_MAX_Y
+          && starfield_text_inside_bounds(anchors[i].x,
+                                          anchors[i].y - STARFIELD_GLYPH_HEIGHT_PX,
+                                          cases[i].chars,
+                                          STARFIELD_GLYPH_ADVANCE_PX,
+                                          STARFIELD_GLYPH_HEIGHT_PX) == 1,
+          detail);
+
+    /* The two whole-set rows: visible 0 implies x and y at 0 on every row,
+     * and no record -- visible or not -- ever carries a NaN or an infinity. */
+    for (i = 0; i < COMPASS_CASE_COUNT; i++) {
+        if (!isfinite(places[i].x) || !isfinite(places[i].y)) {
+            finite_ok = 0;
+        }
+        if (places[i].visible == 0
+            && !(places[i].x == 0.0f && places[i].y == 0.0f)) {
+            zero_ok = 0;
+        }
+    }
+    snprintf(detail, sizeof(detail), "zero_ok=%d over %d cases", zero_ok,
+             COMPASS_CASE_COUNT);
+    check("compass: visible 0 implies x and y at 0", zero_ok == 1, detail);
+    snprintf(detail, sizeof(detail), "finite_ok=%d over %d cases", finite_ok,
+             COMPASS_CASE_COUNT);
+    check("compass: no printed compass placement is a NaN or an infinity",
+          finite_ok == 1, detail);
+}
+
+/* ---- the panel's direction line (starfield_view_readout) ------------------ */
+
+/* The ten named views the readout rows are printed at, in row order, and the
+ * direction line each holds: the panel's own example (docs/specs/N64P-11-prd.yaml
+ * "for example 'S 180 / 30'"), the two axis views, the high east, the
+ * compass gate's west view (the same negative-altitude view the compass
+ * rows use), the two azimuth-wrap witnesses -- one below 0, one past 360 --
+ * the S/SW bucket boundary, which takes the point clockwise from it, and the
+ * two rows whose altitude is past the [-90, 90] display band and clamps to
+ * its end.  want_text is the line the harness holds the row against; the
+ * oracle in tests/test_label_harness_c.py recomputes it independently from
+ * the view and never reads this column. */
+#define READOUT_CASE_COUNT 10
+
+struct readout_case {
+    float view_az;    /* the view's look azimuth, degrees, as fed */
+    float view_alt;   /* the view's look altitude, degrees, as fed */
+    const char *want_text; /* the direction line the case holds */
+};
+
+static const struct readout_case readout_cases[READOUT_CASE_COUNT] = {
+    { 180.0f,  30.0f, "S 180 / 30" },   /* 0: the panel's own example */
+    {   0.0f,   0.0f, "N 000 / 00" },   /* 1: north on the horizon */
+    { 359.0f,  -1.0f, "N 359 / -1" },   /* 2: one degree below the horizon */
+    { 100.0f,  89.0f, "E 100 / 89" },   /* 3: high in the east */
+    { 270.0f, -15.0f, "W 270 / -15" },  /* 4: the compass gate's west view */
+    { -22.0f,  10.0f, "N 338 / 10" },   /* 5: azimuth below 0 wraps to 338 */
+    { 382.5f,  60.0f, "NE 022 / 60" },  /* 6: past 360 wraps to the NE
+                                         *   boundary, which takes NE */
+    { 202.5f,  45.0f, "SW 202 / 45" },  /* 7: the S/SW boundary takes SW */
+    {  45.0f,  95.0f, "NE 045 / 90" },  /* 8: altitude past the band clamps */
+    { 135.0f, -95.0f, "SE 135 / -90" }, /* 9: altitude below the band clamps */
+};
+
+static void test_readout(void)
+{
+    char detail[192];
+    char exact[STARFIELD_READOUT_MAX_BYTES];
+    char small[STARFIELD_READOUT_MAX_BYTES - 1];
+    struct star_view view;
+    int i;
+    int lines_ok = 1;
+    int wrap_ok = 1;
+    int guard_ok = 1;
+    int exact_ok = 1;
+    int mismatch_index = -1;
+    char mismatch_text[STARFIELD_READOUT_MAX_BYTES];
+
+    for (i = 0; i < READOUT_CASE_COUNT; i++) {
+        char text[STARFIELD_READOUT_MAX_BYTES];
+
+        view.azimuth_degrees = readout_cases[i].view_az;
+        view.altitude_degrees = readout_cases[i].view_alt;
+        starfield_view_readout(&view, text, sizeof(text));
+
+        printf("readout case=%d az=%.6f alt=%.6f text=%s\n",
+               i, (double)readout_cases[i].view_az,
+               (double)readout_cases[i].view_alt, text);
+
+        if (strcmp(text, readout_cases[i].want_text) != 0) {
+            lines_ok = 0;
+            if (mismatch_index < 0) {
+                mismatch_index = i;
+                memcpy(mismatch_text, text, sizeof(mismatch_text));
+            }
+        }
+    }
+    if (mismatch_index >= 0) {
+        snprintf(detail, sizeof(detail),
+                 "case %d printed \"%s\", wants \"%s\"", mismatch_index,
+                 mismatch_text, readout_cases[mismatch_index].want_text);
+    } else {
+        snprintf(detail, sizeof(detail), "all %d cases", READOUT_CASE_COUNT);
+    }
+    check("readout: the named views print the panel's direction line",
+          lines_ok == 1, detail);
+
+    /* The wrap check: for a view azimuth outside [0, 360), the three-digit
+     * field the line carries is the wrapped azimuth's own, read back out of
+     * the printed text after the compass name and compared with what
+     * skytime_normalize_deg wraps the azimuth to. */
+    for (i = 0; i < READOUT_CASE_COUNT; i++) {
+        char text[STARFIELD_READOUT_MAX_BYTES];
+        const char *direction;
+        int name_length;
+        int got;
+
+        if (readout_cases[i].view_az >= 0.0f
+            && readout_cases[i].view_az < 360.0f) {
+            continue;
+        }
+        view.azimuth_degrees = readout_cases[i].view_az;
+        view.altitude_degrees = readout_cases[i].view_alt;
+        starfield_view_readout(&view, text, sizeof(text));
+        direction = starfield_compass_direction(view.azimuth_degrees);
+        name_length = (int)strlen(direction);
+        got = (text[name_length + 1] - '0') * 100
+            + (text[name_length + 2] - '0') * 10
+            + (text[name_length + 3] - '0');
+        if (got != (int)skytime_normalize_deg(view.azimuth_degrees)) {
+            wrap_ok = 0;
+        }
+    }
+    snprintf(detail, sizeof(detail), "wrap_ok=%d over the out-of-range cases",
+             wrap_ok);
+    check("readout: an azimuth outside [0, 360) wraps into the three-digit "
+          "field", wrap_ok == 1, detail);
+
+    /* The buffer guard: a buffer one byte short of the maximum is left
+     * untouched -- not one byte of it is written -- and a buffer of exactly
+     * the maximum size receives the full line and its terminator, the
+     * longest line the formatter can build. */
+    view.azimuth_degrees = readout_cases[9].view_az;
+    view.altitude_degrees = readout_cases[9].view_alt;
+    memset(small, 'x', sizeof(small));
+    starfield_view_readout(&view, small, sizeof(small));
+    for (i = 0; i < (int)sizeof(small); i++) {
+        if (small[i] != 'x') {
+            guard_ok = 0;
+        }
+    }
+    starfield_view_readout(&view, exact, sizeof(exact));
+    exact_ok = strcmp(exact, readout_cases[9].want_text) == 0
+        && exact[strlen(readout_cases[9].want_text)] == '\0';
+    snprintf(detail, sizeof(detail), "guard_ok=%d exact_ok=%d over the two "
+             "buffers", guard_ok, exact_ok);
+    check("readout: a buffer too small for the direction line is left "
+          "untouched", guard_ok == 1, detail);
+    check("readout: a buffer of exactly the maximum size receives the full "
+          "line", exact_ok == 1, detail);
+}
+
 int main(void)
 {
     test_centre();
@@ -2851,6 +3595,10 @@ int main(void)
     test_twilight_ramp();
     test_star_fade();
     test_moon_phase();
+    test_title_safe();
+    test_horizon();
+    test_compass();
+    test_readout();
 
     printf("render harness checks %d failures %d\n", checks, failures);
     printf("result %s\n", failures == 0 ? "PASS" : "FAIL");

@@ -187,6 +187,51 @@ void starfield_view_aim(float altitude_degrees, float azimuth_degrees,
                         struct star_view *out);
 
 /* ---------------------------------------------------------------------------
+ * The panel's direction line (src/render/starfield.c).
+ *
+ * The view readout docs/specs/N64P-11-prd.yaml EPIC-4 / US-8 prints: the
+ * panel's direction line, the compass point the look azimuth names, the
+ * azimuth as three digits and the altitude as a whole number, in the ticket's
+ * 'S 180 / 30' form.  The formatter lives here, in the portable render layer,
+ * so the panel's string is host-testable instead of formatted only in the
+ * ROM's printf: it writes into a caller-provided buffer with no allocation
+ * and no printf-family call of its own -- the harness prints the result --
+ * and a buffer too small for the line is left untouched rather than
+ * overflowed.
+ * ------------------------------------------------------------------------- */
+
+/* The buffer size the direction line needs at its longest: a two-character
+ * compass point, a space, the three azimuth digits, " / " and the altitude's
+ * sign and two digits -- "SW 359 / -90" is the longest line -- twelve
+ * characters plus the NUL terminator.  A caller's buffer is this many bytes
+ * or more, or the write does not happen at all (starfield_view_readout's
+ * guard below). */
+#define STARFIELD_READOUT_MAX_BYTES 13
+
+/* Writes the panel's direction line of the look direction in view into out:
+ * the compass point starfield_compass_direction names for the azimuth, a
+ * space, the azimuth wrapped into [0, 360) with skytime_normalize_deg and
+ * printed as three digits (000-359), " / " and the altitude as a whole
+ * number -- truncated towards zero the way the tonight panel prints its
+ * altitudes, after being clamped into the [-90, 90] display band, printed
+ * zero-padded to two digits when positive and as sign plus magnitude when
+ * negative, the panel's %02d -- and the NUL terminator.  The line is built
+ * in a local buffer and copied out only when out can hold the longest
+ * possible line: when out is NULL or out_size is under
+ * STARFIELD_READOUT_MAX_BYTES nothing is written and out is left untouched,
+ * so a too-small buffer is never overflowed and never truncated mid-glyph.
+ * out is caller-provided; nothing is allocated.
+ *
+ * The formatter is total in the view's two fields, the exception the RANGE
+ * finite angles rule leaves for it: a finite azimuth outside [0, 360) is
+ * wrapped and a finite altitude outside [-90, 90] is clamped, so the line
+ * always carries a wrapped three-digit azimuth and an in-band altitude.  A
+ * non-finite field is undefined behaviour, as the header's rule states for
+ * every entry point. */
+void starfield_view_readout(const struct star_view *view, char *out,
+                            size_t out_size);
+
+/* ---------------------------------------------------------------------------
  * The tonight list (src/render/starfield.c).
  *
  * The "what's up tonight" gathering of docs/specs/N64P-7-prd.yaml EPIC-3: the
@@ -304,6 +349,52 @@ void starfield_build_basis(const struct star_view *view, struct star_basis *out)
 void starfield_project_vector(const struct star_unit_vector *vec,
                               const struct star_basis *basis,
                               struct star_screen *out);
+
+/* ---------------------------------------------------------------------------
+ * The altitude-0 horizon line (src/render/starfield.c).
+ *
+ * The flat horizon of docs/specs/N64P-11-prd.yaml EPIC-1: the gnomonic image
+ * of the altitude-0 great circle through a view basis.  A great circle
+ * projects to a straight line, and the line is computed from the basis alone
+ * -- the site-up direction's components in basis coordinates -- so the
+ * horizon pass costs one rebuild per view, not per frame, and needs no star
+ * table.  The line is clipped to the 320x240 frame, and a view that leaves
+ * the horizon off the screen (wholly above or below it, straight up or
+ * straight down, or a near-zenith view whose line runs past the guard band
+ * below) is reported not visible with every coordinate at 0, the zeroed
+ * record a culled star or a skipped segment leaves, so no caller can hand a
+ * near-asymptote coordinate to the rasteriser's fixed point.
+ * ------------------------------------------------------------------------- */
+
+/* The altitude-0 horizon line after clipping to the 320x240 frame: the
+ * endpoints (x0, y0) and (x1, y1) in the same screen pixels struct
+ * star_screen holds -- x a column within [0, 320], y a row from the top
+ * within [0, 240] -- and visible, which is 1 when the line crosses the frame
+ * and 0 when it does not (the horizon behind the view or wholly outside the
+ * field of view, a straight-up or straight-down view, or endpoints past the
+ * STARFIELD_GUARD_BAND bounds), in which case all four coordinates are 0. */
+struct star_horizon {
+    float x0; /* screen column of the first endpoint */
+    float y0; /* screen row of the first endpoint */
+    float x1; /* screen column of the second endpoint */
+    float y1; /* screen row of the second endpoint */
+    int visible; /* 1 when the clipped line crosses the frame */
+};
+
+/* Computes the altitude-0 horizon line of the view basis in basis and writes
+ * it into out: the site-up direction is reconstructed with
+ * starfield_unit_vector, taken in basis coordinates, and the directions with
+ * a zero site-up component -- the horizon -- are the set the line collects,
+ * intersected with the frame borders 0..320 x 0..240.  float32 throughout,
+ * allocation-free, and never a NaN or an infinity: a view straight up or
+ * straight down, one that leaves the horizon wholly off the screen, or one
+ * whose endpoints would pass STARFIELD_GUARD_BAND_MIN_X/MAX_X and the Y pair
+ * is reported with visible == 0 and all four coordinates at 0.  out is
+ * caller-provided.
+ * RANGE finite angles: every field of basis must be finite, and basis must be
+ * a basis starfield_build_basis produced. */
+void starfield_horizon_line(const struct star_basis *basis,
+                            struct star_horizon *out);
 
 /* ---------------------------------------------------------------------------
  * Sidereal rotation around an axis (src/render/starfield.c).
@@ -441,16 +532,25 @@ int starfield_segment_in_guard_band(const struct star_segment_screen *segment);
  * at.
  * ------------------------------------------------------------------------- */
 
-/* The reserved readout rectangle: the band of the screen the frame-time
- * readout owns.  A label whose anchor lands at x < STARFIELD_LABEL_RESERVED_MAX_X
+/* The reserved readout rectangle: the band of the screen the always-on
+ * readouts own.  A label whose anchor lands at x < STARFIELD_LABEL_RESERVED_MAX_X
  * and y < STARFIELD_LABEL_RESERVED_MAX_Y is skipped, so no label text is ever
- * drawn over the readout.  The rectangle covers the readout printed at (8, 12)
- * and both fail() lines at (8, 12) and (8, 28) of rom/main.c with the margin
- * their text needs; the two bounds are the PRD's decision
- * (docs/specs/N64P-6-prd.yaml EPIC-3), float32 literals as every other bound
- * here. */
-#define STARFIELD_LABEL_RESERVED_MAX_X 120.0f
-#define STARFIELD_LABEL_RESERVED_MAX_Y 42.0f
+ * drawn over the readout.  docs/specs/N64P-11-prd.yaml US-6 moved the two
+ * readout lines to STARS_PANEL_FONT_ID at x = STARFIELD_TITLE_SAFE_MARGIN_X,
+ * baselines STARFIELD_TITLE_SAFE_MARGIN_Y + one and two glyph heights -- (32, 38)
+ * and (32, 52) at the committed margins and the loaded font's 14 px bbox -- and
+ * the rectangle moves with them (the PRD's data_model Decision: the reserved
+ * readout rectangle and the readout position always move together).  Its bounds
+ * name the readout box the label gate's witnesses leave room for: the frame-time
+ * line's own box, 32 + 9 characters at the loaded 10 px advance = 122 across and
+ * the frame-time baseline 52 plus one pixel down, the smallest pair that culls an
+ * anchor printed on the readout and keeps the placement gate's x- and y-clear
+ * witnesses (columns 122.99, row 59.97) visible; the fail() lines at (8, 12) and
+ * (8, 28) stay inside it.  The date line's tail past column 122 is the same
+ * unlabelled corner the old rectangle left past its own bound, and the two bounds
+ * are float32 literals as every other bound here. */
+#define STARFIELD_LABEL_RESERVED_MAX_X 122.0f
+#define STARFIELD_LABEL_RESERVED_MAX_Y 53.0f
 
 /* The glyph metrics the label-rectangle collision check of the draw stage
  * multiplies a label's character count by: the advance of the built-in debug
@@ -503,6 +603,105 @@ void starfield_label_anchor(float ra_hours, float dec_degrees,
 void starfield_label_place(const struct star_unit_vector *anchor,
                            const struct star_basis *basis,
                            struct star_screen *out);
+
+/* ---------------------------------------------------------------------------
+ * Title-safe text bounds (src/render/starfield.c).
+ *
+ * The TV title-safe area of docs/specs/N64P-11-prd.yaml: the band of the
+ * 320x240 screen a consumer CRT is guaranteed to show, entered as the one
+ * margin each side keeps clear.  The title-safe rectangle is the 320x240
+ * screen minus that margin on every side -- columns
+ * [STARFIELD_TITLE_SAFE_MARGIN_X, 320 - STARFIELD_TITLE_SAFE_MARGIN_X] and
+ * rows [STARFIELD_TITLE_SAFE_MARGIN_Y, 240 - STARFIELD_TITLE_SAFE_MARGIN_Y],
+ * the 32..288 x 24..216 band at the committed margins -- and it is the single
+ * source of truth for the placement of the text this ticket adds or moves:
+ * the compass labels of EPIC-2 and the status readouts of EPIC-3 are both
+ * held inside it by starfield_text_inside_bounds below, so no caller
+ * restates the safe-area coordinates.  The pre-existing body, star and
+ * constellation labels of docs/specs/N64P-6-prd.yaml are not re-gated by
+ * this rule; they stay where their own PRD pinned them.
+ * ------------------------------------------------------------------------- */
+
+/* The width of the title-safe border band one side of the 320x240 screen
+ * keeps clear of text, in pixels: the horizontal inset of
+ * docs/specs/N64P-11-prd.yaml's "about 32 px in horizontally" and the
+ * vertical inset of its "24 px vertically", the two numbers the PRD's
+ * Decision states.  Every title-safe bound is this margin measured off a
+ * screen edge -- never a restated 288 or 216 -- so the rectangle follows the
+ * margins and the margins are the one knob.  float32 literals, as every
+ * other bound here. */
+#define STARFIELD_TITLE_SAFE_MARGIN_X 32.0f
+#define STARFIELD_TITLE_SAFE_MARGIN_Y 24.0f
+
+/* 1 when the text rectangle of a label of chars characters printed with its
+ * baseline at (x, y) lies inside the title-safe rectangle the two margins
+ * above name, 0 when any part of it reaches past a bound.  The rectangle is
+ * [x, x + chars * advance] x [y - height, y], in the baseline sense
+ * STARFIELD_GLYPH_ADVANCE_PX and STARFIELD_GLYPH_HEIGHT_PX document: the
+ * text grows to the right of the baseline column x and above the baseline row
+ * y, one advance per character and one glyph height tall.  A rectangle whose
+ * edge sits exactly on a bound is inside -- the boundary belongs to the safe
+ * side -- so the check is the four inclusive comparisons of the rectangle's
+ * two corners against the margin measured off each screen edge.  A non-finite
+ * coordinate fails every comparison it touches and is reported outside, the
+ * same arrangement starfield_segment_in_guard_band keeps, so an unusable
+ * placement is never drawn.  This is the shared primitive the compass
+ * placement (EPIC-2 US-3) and the moved readout (EPIC-3 US-6) both call;
+ * nothing is allocated.
+ * RANGE finite angles: x, y, advance and height must be finite; chars is the
+ * label's character count and is at least 0. */
+int starfield_text_inside_bounds(float x, float y, int chars,
+                                 float advance, float height);
+
+/* ---------------------------------------------------------------------------
+ * The compass-point placements (src/render/starfield.c).
+ *
+ * The eight horizon labels of docs/specs/N64P-11-prd.yaml EPIC-2 / US-3:
+ * N, NE, E, SE, S, SW, W and NW at their projected horizon positions, hidden
+ * when off screen.  The point an azimuth names stays starfield_compass_direction's
+ * 45-degree bucket -- no second name table exists here or anywhere -- and the
+ * placement below is the maths the label pass needs: one horizon direction per
+ * azimuth, projected through the cached basis the stars use, with the label
+ * rules layered on top.  The pass is eight projections per rebuilt view cache,
+ * not per frame: no trig beyond the one unit vector build, and nothing
+ * allocated.
+ * ------------------------------------------------------------------------- */
+
+/* Places the compass label of one azimuth through a basis built from the same
+ * look direction and writes the placement into out.  The label's place is the
+ * horizon point of the azimuth -- altitude 0 at azimuth_degrees, one of the
+ * eight 45-degree buckets starfield_compass_direction names -- built with
+ * starfield_unit_vector and projected with starfield_project_vector, so the
+ * placement lands bit for bit where a star of the same direction is drawn and
+ * the behind-view and off-screen culls are the star path's own.  On top of
+ * that projection the placement carries, in this order:
+ *
+ *   - the anchor offset: the baseline is lifted STARFIELD_GLYPH_HEIGHT_PX off
+ *     the horizon point (out->y minus one glyph height), so the label sits
+ *     above the horizon line instead of on it;
+ *   - the reserved readout rectangle, the rule starfield_label_place adds,
+ *     applied to the offset placement -- the position the text is drawn at,
+ *     not the horizon point under it;
+ *   - the title-safe rectangle: the text rectangle of a label of chars
+ *     characters -- chars * STARFIELD_GLYPH_ADVANCE_PX wide by
+ *     STARFIELD_GLYPH_HEIGHT_PX tall above the baseline, the rectangle
+ *     STARFIELD_GLYPH_ADVANCE_PX and STARFIELD_GLYPH_HEIGHT_PX document --
+ *     must lie inside the bounds starfield_text_inside_bounds checks, or the
+ *     placement is reported not visible.
+ *
+ * Every not-visible record leaves with x and y at 0, the zeroed record a
+ * culled star or a skipped label leaves, so no caller can hand a culled label
+ * a coordinate to draw at, and no record ever carries a NaN or an infinity: a
+ * non-finite coordinate fails the screen-bound comparisons on its way out and
+ * is zeroed like every other culled placement.  out->size is left at the
+ * point size starfield_project_vector leaves it at.  out is caller-provided;
+ * nothing is allocated.
+ * RANGE finite angles: azimuth_degrees and every field of basis must be
+ * finite, and basis must be a basis starfield_build_basis produced; chars is
+ * the label's character count and is at least 0. */
+void starfield_compass_place(float azimuth_degrees, int chars,
+                             const struct star_basis *basis,
+                             struct star_screen *out);
 
 /* ---------------------------------------------------------------------------
  * Colour: the B-V colour index of a star to the RGB its dot is drawn in

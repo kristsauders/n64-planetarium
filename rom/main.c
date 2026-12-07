@@ -178,8 +178,77 @@ static struct constellation_endpoint g_segment_endpoints[2 * CONSTELLATIONS_MAX_
 
 /* The font slot the built-in debug monospace font is registered in.  Slot 1 is
  * also the value FONT_BUILTIN_DEBUG_MONO names in rdpq_text.h, so the font that
- * is loaded and the font every rdpq_text_printf call asks for are the same one. */
+ * is loaded and the font every rdpq_text_printf call asks for are the same one.
+ * The slot keeps the 8x8 debug mono whatever the panel font does: the set-time
+ * and tonight layouts the earlier tickets pinned are printed with this font and
+ * are unchanged by docs/specs/N64P-11-prd.yaml EPIC-3's second slot. */
 #define STARS_FONT_ID 1
+
+/* The font slot the panel font is registered in (docs/specs/N64P-11-prd.yaml
+ * EPIC-3's font loading contract): the glyph-limited DejaVu Sans Mono that
+ * mkfont stages into the DragonFS image as DejaVuSansMono.font64 -- the file
+ * rom/Makefile's prerequisite names -- loaded with rdpq_font_load off the rom:/
+ * path exactly the way rdpq_text.h documents.  Slot 2 is the panel font's own
+ * slot, beside the debug font's slot 1 above and never in place of it: a load
+ * that returns NULL stops the ROM through fail(), the same named-message stop
+ * the stars.bin loader uses, because the readout box and the title-safe bounds
+ * are derived from this font's own metrics and a silent fallback to the debug
+ * font would draw text at a size those bounds were not derived for. */
+#define STARS_PANEL_FONT_ID 2
+
+/* The loaded panel font's glyph advance and glyph height, read once at boot
+ * from the font itself through rdpq_font_get_glyph_metrics -- rdpq_font.h's
+ * metrics entry point -- and never re-read afterwards: the readout box and the
+ * title-safe bounds docs/specs/N64P-11-prd.yaml EPIC-3 / US-6 derive are
+ * derived from these two numbers rather than from the 6 x 8 debug-font
+ * constants of src/render/starfield.h, so the box is the real font's.  The
+ * height is the reference glyph's bounding-box height -- the span of its rows
+ * relative to the pen position, the metrics structure's own y1 - y0 -- not the
+ * font's line pitch or ascent-plus-descent, so a consumer deriving a line
+ * height from it knows what it holds.  The reference glyph is the digit zero:
+ * the readout is digits first, and every printable glyph of the committed
+ * charset (data/fonts/panel-charset.txt) shares its advance and, with the
+ * capitals, its cap-height bounding box.
+ * File-scope statics written once at boot because they are the startup state
+ * the EPIC-3 readout box and title-safe bounds derivations read, and the frame
+ * loop allocates nothing. */
+static float g_panel_glyph_advance_px;
+static float g_panel_glyph_height_px;
+
+/* The width each of the two always-on readout lines is verified at, in
+ * characters: the applied-instant line's format "%04d-%02d-%02d %02d:%02d
+ * %+.0f" prints at most "2026-11-29 03:00 -12", 20 characters, and the
+ * frame-time line's "%.1f" at most "1000.0", 6.  The two defines carry the
+ * widths the band was verified, reserved and smoke-measured at while the lines
+ * still carried their units ("... -12h" was 21, "%.1f ms" was 9), so the boot
+ * check, the reserved readout rectangle and the render harness's witnesses all
+ * keep one recorded band and re-adding a unit cannot widen it silently.  The
+ * boot check below holds the derived baselines against these counts through
+ * starfield_text_inside_bounds, so the title-safe bounds are verified for every
+ * line either can print and not only for the one a frame happens to hold. */
+#define READOUT_INSTANT_MAX_CHARS 21
+#define READOUT_FRAME_MAX_CHARS 9
+
+/* The width each of the two info-panel lines is verified at, in characters:
+ * the frame-time line's "%.1f" over the widest value an int32_t tick
+ * distance through TICKS_TO_MS prints -- "-45812.0", 8 characters, the
+ * signed range's negative bound, which a frame longer than the counter's
+ * ~45 s wrap ambiguity could report -- and the direction line at the
+ * formatter's longest line less its NUL terminator, "SW 359 / -90", 12
+ * characters, written STARFIELD_READOUT_MAX_BYTES - 1 so the verification
+ * width and the formatter's buffer contract can never drift apart.  The
+ * boot check below holds the derived panel baselines against these counts
+ * through starfield_text_inside_bounds, the same rule the readout pair is
+ * held to, so the title-safe bounds are verified for every line either
+ * panel line can print and not only for the one a frame happens to hold.
+ * The frame-time line carries no unit mark: the panel charset is
+ * uppercase-only (data/fonts/panel-charset.txt) and rdpq_text_printf
+ * skips a glyph the font does not carry, so the "ms" the old debug-font
+ * frame line carried would print as a hole where the unit was -- the
+ * N64P-11-10 Decision keeps the units off every panel-font line, and the
+ * milliseconds the line does carry come from TICKS_TO_MS itself. */
+#define PANEL_MS_MAX_CHARS 8
+#define PANEL_DIR_MAX_CHARS (STARFIELD_READOUT_MAX_BYTES - 1)
 
 /* The screen this program draws to: the resolution display_init is called with
  * below, and the resolution src/render/starfield.h projects onto
@@ -222,6 +291,18 @@ static struct constellation_endpoint g_segment_endpoints[2 * CONSTELLATIONS_MAX_
  * "about 1 px wide" of docs/specs/N64P-5-prd.yaml's US-4 acceptance criteria, and thin
  * enough that the stars drawn over it after this stage still read as points. */
 #define STARS_LINE_HALF_WIDTH 0.5f
+
+/* The ground fill under the horizon, as docs/specs/N64P-11-prd.yaml's US-2 Decision
+ * names it: RGBA32(8, 10, 16, 255), a near-black dark blue whose Rec.601 luma
+ * (0.299R + 0.587G + 0.114B, the luma tools/check_screenshot.py counts with) is about
+ * 10 -- below that checker's BLACK_LUMINANCE_MAX (32), so the filled ground still
+ * counts as black and MAX_NONBLACK_FRACTION is unchanged when the horizon stage lands,
+ * while the horizon line itself is drawn over it at the STARS_LINE band above.  Blue is
+ * the largest component because the night is blue; alpha is opaque because the fill
+ * stage blends nothing -- RDPQ_COMBINER_FLAT writes the primitive colour out. */
+#define HORIZON_GROUND_R 8
+#define HORIZON_GROUND_G 10
+#define HORIZON_GROUND_B 16
 
 /* The rotation cadence the added-work budget forces (docs/specs/N64P-8-prd.yaml
  * EPIC-2 / US-2's 156,250-tick bound, measured with the stage line's added_ticks
@@ -594,11 +675,11 @@ static int g_tonight_page;
  * the margin below it.  The rows run from the header's baseline down at a
  * fixed pitch in the same text stage the set-time screen prints in. */
 #define TONIGHT_PANEL_X0 4.0f
-#define TONIGHT_PANEL_Y0 46.0f
+#define TONIGHT_PANEL_Y0 54.0f
 #define TONIGHT_PANEL_X1 184.0f
-#define TONIGHT_PANEL_Y1 160.0f
-#define TONIGHT_PANEL_HEADER_Y 56.0f
-#define TONIGHT_PANEL_ROW_Y0 68.0f
+#define TONIGHT_PANEL_Y1 168.0f
+#define TONIGHT_PANEL_HEADER_Y 64.0f
+#define TONIGHT_PANEL_ROW_Y0 76.0f
 #define TONIGHT_PANEL_ROW_PITCH 12.0f
 #define TONIGHT_PANEL_VISIBLE_ROWS 8
 
@@ -621,6 +702,22 @@ static int g_tonight_page;
 #define UI_MODE_TONIGHT 2
 
 static int g_ui_mode = UI_MODE_SKY;
+
+/* The info panel's open state (docs/specs/N64P-11-prd.yaml EPIC-4 / US-7): 1
+ * while the panel is shown over the sky view and 0 while it is hidden, the state
+ * the frame loop's D-down toggle flips -- one press is one toggle, on the same
+ * pressed-edge snapshot every other branch reads -- and what the panel's draw
+ * stage -- the ticket's US-8, the step that prints the panel -- gates its printfs
+ * on when it lands: until then the toggle carries the state and no text hangs
+ * off it.  It opens hidden: the initialiser is 0, so the default picture -- the
+ * one `make smoke` judges with no button pressed -- shows no panel text at all.
+ * The toggle acts only in UI_MODE_SKY, which is what keeps it free of the D-pad's
+ * two other jobs: the set-time field step and the tonight cursor walk keep their
+ * own d_down handling in their own mode blocks below, and D-down is clash-free
+ * precisely because it is free in UI_MODE_SKY.  Frame-to-frame state like the
+ * toggles above, so a file-scope static rather than a local of the frame loop,
+ * which would be back to its initialiser every frame. */
+static int g_panel_on = 0;
 
 /* The set-time editor's state, the fields the D-pad edits while the screen is
  * open (docs/specs/N64P-7-prd.yaml EPIC-2 / US-3): the edited local reading,
@@ -795,6 +892,43 @@ static struct star_segment_screen g_segment_screen[CONSTELLATIONS_MAX_RECORDS]
 
 static struct star_view g_view_stamp;
 static int g_view_cache_valid;
+
+/* The altitude-0 horizon line of the view: the one record
+ * docs/specs/N64P-11-prd.yaml EPIC-1 caches beside the tables above -- the
+ * clipped endpoints and the visible flag starfield_horizon_line computes from
+ * the view basis, for the look direction in g_view_stamp, rebuilt by
+ * view_cache_refresh only when that stamp changes.  The horizon is a property
+ * of the look direction alone -- the gnomonic image of the altitude-0 great
+ * circle, the same straight line for every frame that looks the same way --
+ * so it is cached for exactly the same reason the stars, the bodies and the
+ * segments are: one rebuild per view, never per frame, and no second stamp and
+ * no second validity flag here.  File scope like every table above, because
+ * the frame loop allocates nothing, and starfield_horizon_line writes it
+ * through a caller-provided pointer, so the rebuild allocates nothing either.
+ * The visible flag is what the drawing stage gates the ground fill and the
+ * line quad on, the same flag a culled star or a skipped segment leaves at 0. */
+static struct star_horizon g_horizon;
+
+/* The eight compass label placements of docs/specs/N64P-11-prd.yaml EPIC-2:
+ * one struct star_screen per 45-degree azimuth -- 0, 45, 90, 135, 180, 225,
+ * 270 and 315 at altitude 0, the horizon point each label hangs over -- for
+ * the look direction in g_view_stamp.  Rebuilt by view_cache_refresh under
+ * the same stamp guard as every table above, and skipped entirely while the
+ * cached g_horizon reports not visible, because a compass point stands on
+ * the horizon: a view that hides the horizon hides all eight labels with it,
+ * and the slots the skip leaves stale are never drawn, the draw stage gating
+ * on the same flag.  The cost is therefore eight projections per rebuilt
+ * view and zero per frame, the cached-view rule the other tables reuse.
+ *
+ * The point an azimuth names is never stored here: the draw stage reads it
+ * from starfield_compass_direction's existing 45-degree buckets, so no
+ * second name table exists (the PRD's US-3 rule), and the placement itself
+ * is starfield_compass_place's -- the projection cull, the one-glyph-height
+ * anchor offset, the reserved readout rectangle and the title-safe bounds
+ * folded into the record's visible flag, the zeroed record a culled label
+ * leaves with x and y at 0.  File scope and aligned like the tables above,
+ * because the frame loop allocates nothing. */
+static struct star_screen g_compass_screen[8] __attribute__((aligned(8)));
 
 /* ---------------------------------------------------------------------------
  * Stage logging: how far startup got, on the emulator's own stdout.
@@ -1321,8 +1455,9 @@ static int64_t sky_jd_minute_key(double jd)
  * base offset and the 2026-2030 DST rule of src/sky/localtime.c deciding the
  * applied offset, the contract src/sky/sky.h states for the helper -- and
  * writes the whole-second civil fields into g_readout_local, the reading the
- * (8, 24) line prints.  The double JD stays in this call's argument, the
- * time layer's own domain; what lands in the static are the whole-second
+ * applied-instant readout line prints.  The double JD stays in this call's
+ * argument, the time layer's own domain; what lands in the static are the
+ * whole-second
  * ints the console prints.  The refresh runs only where the applied instant
  * changed -- the boot resolution's RTC path, the fixed-source build, the
  * running clock's advance, the clock poll's application and the set-time
@@ -2708,10 +2843,10 @@ static void set_time_close(void)
 static void draw_set_time_screen(void)
 {
     rdpq_set_fill_color(RGBA32(0, 0, 0, 255));
-    rdpq_fill_rectangle(4.0f, 46.0f, 224.0f, 110.0f);
+    rdpq_fill_rectangle(4.0f, 54.0f, 224.0f, 118.0f);
 
-    rdpq_text_printf(NULL, STARS_FONT_ID, 8, 56, "SET TIME - D-PAD EDIT, START APPLY");
-    rdpq_text_printf(NULL, STARS_FONT_ID, 8, 68, "%04d-%02d-%02d %02d:%02d",
+    rdpq_text_printf(NULL, STARS_FONT_ID, 8, 64, "SET TIME - D-PAD EDIT, START APPLY");
+    rdpq_text_printf(NULL, STARS_FONT_ID, 8, 76, "%04d-%02d-%02d %02d:%02d",
                      g_set_time_local.year, g_set_time_local.month,
                      g_set_time_local.day, g_set_time_local.hour,
                      g_set_time_local.minute);
@@ -2720,27 +2855,27 @@ static void draw_set_time_screen(void)
      * field, selected by the cursor, so no label is built or allocated. */
     switch (g_set_time_cursor) {
     case SET_TIME_FIELD_YEAR:
-        rdpq_text_printf(NULL, STARS_FONT_ID, 8, 80, "> YEAR %04d",
+        rdpq_text_printf(NULL, STARS_FONT_ID, 8, 88, "> YEAR %04d",
                          g_set_time_local.year);
         break;
     case SET_TIME_FIELD_MONTH:
-        rdpq_text_printf(NULL, STARS_FONT_ID, 8, 80, "> MONTH %02d",
+        rdpq_text_printf(NULL, STARS_FONT_ID, 8, 88, "> MONTH %02d",
                          g_set_time_local.month);
         break;
     case SET_TIME_FIELD_DAY:
-        rdpq_text_printf(NULL, STARS_FONT_ID, 8, 80, "> DAY %02d",
+        rdpq_text_printf(NULL, STARS_FONT_ID, 8, 88, "> DAY %02d",
                          g_set_time_local.day);
         break;
     case SET_TIME_FIELD_HOUR:
-        rdpq_text_printf(NULL, STARS_FONT_ID, 8, 80, "> HOUR %02d",
+        rdpq_text_printf(NULL, STARS_FONT_ID, 8, 88, "> HOUR %02d",
                          g_set_time_local.hour);
         break;
     case SET_TIME_FIELD_MINUTE:
-        rdpq_text_printf(NULL, STARS_FONT_ID, 8, 80, "> MINUTE %02d",
+        rdpq_text_printf(NULL, STARS_FONT_ID, 8, 88, "> MINUTE %02d",
                          g_set_time_local.minute);
         break;
     case SET_TIME_FIELD_OFFSET:
-        rdpq_text_printf(NULL, STARS_FONT_ID, 8, 80, "> OFFSET %+.0fh",
+        rdpq_text_printf(NULL, STARS_FONT_ID, 8, 88, "> OFFSET %+.0fh",
                          g_set_time_offset_hours);
         break;
     default:
@@ -2752,7 +2887,7 @@ static void draw_set_time_screen(void)
      * has (the PRD's EPIC-1 Decision: the screen overrides the offset in RAM
      * only, never the define). */
     const int override = (g_set_time_offset_hours != SKY_UTC_OFFSET_DEFAULT);
-    rdpq_text_printf(NULL, STARS_FONT_ID, 8, 92, "OFFSET %+.0fh (%s)",
+    rdpq_text_printf(NULL, STARS_FONT_ID, 8, 100, "OFFSET %+.0fh (%s)",
                      g_set_time_offset_hours,
                      override ? "SESSION OVERRIDE" : "BUILD DEFAULT");
 
@@ -2763,7 +2898,7 @@ static void draw_set_time_screen(void)
     float rule_offset = sky_us_eastern_offset_hours(&g_set_time_local);
     const int dst = (rule_offset == SKY_DST_OFFSET_HOURS);
     const float applied = dst ? SKY_DST_OFFSET_HOURS : g_set_time_offset_hours;
-    rdpq_text_printf(NULL, STARS_FONT_ID, 8, 104, "DST %s - APPLIES %+.0fh",
+    rdpq_text_printf(NULL, STARS_FONT_ID, 8, 112, "DST %s - APPLIES %+.0fh",
                      dst ? "ON" : "OFF", applied);
 }
 
@@ -2982,6 +3117,18 @@ static void view_cache_refresh(void)
 
     starfield_build_basis(&g_view, &g_basis);
 
+    /* The horizon line joins the same rebuild: the altitude-0 great circle of
+     * this frame's basis through starfield_horizon_line into g_horizon -- the
+     * clipped endpoints and the visible flag the drawing stage reads -- from
+     * the basis alone, with no star table and no trig of its own here, and
+     * only while the cached view is stale, so an idle frame rebuilds no
+     * horizon either (docs/specs/N64P-11-prd.yaml EPIC-1: "rebuilt only when
+     * the view stamp changes in view_cache_refresh").  The call sits behind
+     * the early exit above for the same reason the tables below it do: a
+     * frame whose look direction did not move keeps the line its last rebuild
+     * computed, bit for bit. */
+    starfield_horizon_line(&g_basis, &g_horizon);
+
     if (g_time_speed_index > 0) {
         /* The running pass: the sidereal angle accrued since the freeze --
          * the LST delta between the instant sky_precompute froze the kept
@@ -3105,6 +3252,38 @@ static void view_cache_refresh(void)
         starfield_label_place(&g_body_label_anchor[i], &g_basis, &g_body_label_screen[i]);
     }
 
+    /* The compass labels join the same rebuild: one starfield_compass_place
+     * per 45-degree azimuth through this frame's basis into the cached slot
+     * of the same index -- the placement draw_compass_labels reads, with the
+     * projection cull, the anchor offset, the reserved readout rectangle and
+     * the title-safe bounds the entry point folds into its visible flag.
+     * Like the stars, the bodies and the segments they need no basis, no
+     * trig and no precession of their own -- the azimuth is the slot's own
+     * index times the 45 degrees one bucket is wide, and the character count
+     * the placement's title-safe rule needs is the length of the point's
+     * name, read from starfield_compass_direction's existing buckets rather
+     * than a second table (docs/specs/N64P-11-prd.yaml US-3) -- and like
+     * them they are re-projected only while the cached view is stale.
+     *
+     * The pass is skipped entirely while the cached horizon reports not
+     * visible: a compass point stands on the horizon, so a view that hides
+     * the horizon hides every label with it, and the slots the skip leaves
+     * stale are never drawn because the draw stage gates on the same flag.
+     * The horizon call above has already recomputed g_horizon for this
+     * frame's basis, so the gate reads the fresh record, and a view that
+     * brings the horizon back changes the stamp -- the early exit above is
+     * what a same-view frame takes -- so the rebuild that follows runs the
+     * pass again in the very frame the labels come back. */
+    if (g_horizon.visible) {
+        for (int i = 0; i < 8; i++) {
+            const float azimuth = 45.0f * (float)i;
+
+            starfield_compass_place(azimuth,
+                                    (int)strlen(starfield_compass_direction(azimuth)),
+                                    &g_basis, &g_compass_screen[i]);
+        }
+    }
+
     g_view_stamp = g_view;
     g_view_cache_valid = 1;
 }
@@ -3185,6 +3364,161 @@ static void draw_constellations(void)
         rdpq_triangle(&TRIFMT_FILL, start_left, end_left, end_right);
         rdpq_triangle(&TRIFMT_FILL, start_right, end_right, start_left);
     }
+}
+
+/* The altitude-0 horizon and the dark ground below it
+ * (docs/specs/N64P-11-prd.yaml EPIC-1 / US-2): the one draw stage that reads the
+ * cached g_horizon record -- the clipped endpoints and the visible flag
+ * starfield_horizon_line computed from this frame's basis in view_cache_refresh --
+ * and it queues nothing at all when that record reports the horizon not visible, so
+ * a straight-up or straight-down view, or any view that leaves the horizon wholly
+ * off the screen, queues no line and no fill and the frame is the pre-horizon frame.
+ *
+ * The ground is filled first: the frame area below the line as axis-aligned
+ * rdpq_fill_rectangle scanline quads, one per scanline band, each band's x span the
+ * part of the band that is below the line, between 0 and 320.  The line is the
+ * gnomonic image of the altitude-0 great circle, and for every view
+ * starfield_horizon_line reports visible the ground side is the one below it on the
+ * screen -- the site-up direction's component on the basis' up is cos(altitude),
+ * never negative for the [0, 90] altitudes starfield_apply_view clamps into, so the
+ * line's half-plane equation keeps the ground at the larger screen rows -- and per
+ * band the below-line span is read off the line's own slope: the column the line
+ * crosses the band's top edge at, and which side of that crossing the below-line
+ * half lies on, clamped into the frame's 0..320.  On either slope sign the
+ * below-line span widens monotonically down the band, so the span read at the top
+ * edge is the narrowest the band holds and the quad queued for it lies wholly below
+ * the line: no sky pixel is ever painted over and the stars drawn after this stage
+ * in fill mode are never covered by the ground.  A band the line passes through
+ * gets only that conservative part, the sliver below the line and outside the span
+ * staying sky-black -- the colour the sky already is -- while the horizon's own line
+ * quad, queued next, is 1 px wide across the boundary.
+ *
+ * The mode is the standard one with the flat combiner and primitive colours, set
+ * here for the whole stage rather than inherited from the constellation stage: the
+ * C-down toggle can leave the frame in the standard mode's default texture
+ * combiner, and both the fill rectangles and the line quad
+ * need RDPQ_COMBINER_FLAT to come out as their primitive colour.  The ground takes
+ * its own near-black triple first, then the line takes the existing
+ * STARS_LINE_R/G/B dim band -- dimmer than the faintest star, as N64P-5's US-4
+ * Decision names it -- at the same 1 px width, as the two-triangle thin quad
+ * N64P-5 builds: the line pushed STARS_LINE_HALF_WIDTH to either side of itself
+ * along its own normal, tiled from its four corners.  Fill mode is restored
+ * by the frame loop right after this returns, before draw_stars.
+ *
+ * Like every other draw stage here this stage projects nothing and does no trig of
+ * its own beyond the one sky_sqrtf the quad's normal needs: it reads the cached line
+ * view_cache_refresh wrote for this look direction, and its endpoints need no
+ * guard-band re-check because starfield_horizon_line's contract is that a visible
+ * record's endpoints lie inside STARFIELD_GUARD_BAND's bounds -- wider than the
+ * 320x240 frame -- so the record can never carry a coordinate this stage must not
+ * convert to fixed point. */
+static void draw_horizon(void)
+{
+    float dx;
+    float dy;
+    float slope;
+    float edge_x;
+    float x_lo;
+    float x_hi;
+    float length;
+    float offset_x;
+    float offset_y;
+    float start_left[2];
+    float start_right[2];
+    float end_left[2];
+    float end_right[2];
+
+    if (!g_horizon.visible) {
+        return;
+    }
+
+    dx = g_horizon.x1 - g_horizon.x0;
+    dy = g_horizon.y1 - g_horizon.y0;
+
+    /* The ground fill, in the ground's own primitive colour. */
+    rdpq_mode_combiner(RDPQ_COMBINER_FLAT);
+    rdpq_set_prim_color(RGBA32(HORIZON_GROUND_R, HORIZON_GROUND_G,
+                               HORIZON_GROUND_B, 255));
+
+    /* A visible record's endpoints always differ in x -- the line's y coefficient
+     * is never zero for a view the entry point reports visible, so no two kept
+     * endpoints share a column -- but a record that somehow did would have no
+     * below-line x span to read, and the fill stands down rather than divide by
+     * the zero span. */
+    if (dx != 0.0f) {
+        slope = dy / dx;
+        for (int row = 0; row < STARS_SCREEN_HEIGHT; row++) {
+            if (slope == 0.0f) {
+                /* A level line: the bands above the line's row stay sky -- the
+                 * band the line lands in keeps its thin below-line sliver, as in
+                 * the sloped case -- and the bands at or below it take the full
+                 * width. */
+                if ((float)row < g_horizon.y0) {
+                    continue;
+                }
+                x_lo = 0.0f;
+                x_hi = (float)STARS_SCREEN_WIDTH;
+            } else {
+                /* The column the line crosses the band's top edge at, and the
+                 * side of that crossing the band's below-line half lies on:
+                 * the row is below the line at a column exactly when it is
+                 * below the line's y at that column, which on this slope reads
+                 * x below the crossing for one sign and x above it for the
+                 * other. */
+                edge_x = g_horizon.x0 + ((float)row - g_horizon.y0) / slope;
+                if (slope > 0.0f) {
+                    x_lo = 0.0f;
+                    x_hi = edge_x;
+                } else {
+                    x_lo = edge_x;
+                    x_hi = (float)STARS_SCREEN_WIDTH;
+                }
+            }
+            /* Clamp the span into the frame, then queue it only when it holds
+             * a column: the clamps also fold the huge or infinite crossings a
+             * near-level slope produces onto the frame's edges. */
+            if (x_lo < 0.0f) {
+                x_lo = 0.0f;
+            }
+            if (x_lo > (float)STARS_SCREEN_WIDTH) {
+                x_lo = (float)STARS_SCREEN_WIDTH;
+            }
+            if (x_hi < 0.0f) {
+                x_hi = 0.0f;
+            }
+            if (x_hi > (float)STARS_SCREEN_WIDTH) {
+                x_hi = (float)STARS_SCREEN_WIDTH;
+            }
+            if (x_hi > x_lo) {
+                rdpq_fill_rectangle(x_lo, (float)row, x_hi, (float)row + 1.0f);
+            }
+        }
+    }
+
+    /* The horizon line itself: the same two-triangle thin quad N64P-5 builds for a
+     * segment, at the same 1 px width and the same dim band, queued over the fill
+     * so the line reads on top of the ground it bounds. */
+    length = sky_sqrtf(dx * dx + dy * dy);
+    if (length <= 0.0f) {
+        return;
+    }
+
+    rdpq_set_prim_color(RGBA32(STARS_LINE_R, STARS_LINE_G, STARS_LINE_B, 255));
+
+    offset_x = (dy / length) * STARS_LINE_HALF_WIDTH;
+    offset_y = (-dx / length) * STARS_LINE_HALF_WIDTH;
+
+    start_left[0] = g_horizon.x0 + offset_x;
+    start_left[1] = g_horizon.y0 + offset_y;
+    start_right[0] = g_horizon.x0 - offset_x;
+    start_right[1] = g_horizon.y0 - offset_y;
+    end_left[0] = g_horizon.x1 + offset_x;
+    end_left[1] = g_horizon.y1 + offset_y;
+    end_right[0] = g_horizon.x1 - offset_x;
+    end_right[1] = g_horizon.y1 - offset_y;
+
+    rdpq_triangle(&TRIFMT_FILL, start_left, end_left, end_right);
+    rdpq_triangle(&TRIFMT_FILL, start_right, end_right, start_left);
 }
 
 /* Every visible star of the night, as a tinted dot: one filled rectangle for a star of
@@ -3638,6 +3972,65 @@ static void draw_labels(void)
     }
 }
 
+/* The compass labels of docs/specs/N64P-11-prd.yaml EPIC-2 / US-4: the eight
+ * horizon points -- N, NE, E, SE, S, SW, W and NW -- each printed with the
+ * font STARS_FONT_ID main() registered, the same 8x8 debug mono the star and
+ * body labels draw with, so the placements and the clearance maths N64P-6
+ * pinned stay untouched (the PRD's Decision: the larger font is reserved for
+ * the readout and the panel).  The name printed for a slot is the point
+ * starfield_compass_direction's existing 45-degree buckets name for the
+ * slot's own azimuth -- the index times 45 degrees, the same azimuth the
+ * cached placement was built at -- so no second name table exists anywhere.
+ *
+ * The whole pass is skipped when the cached horizon reports not visible:
+ * every compass point stands on the horizon, so a view that hides the
+ * horizon -- straight up, or any view that leaves the great circle wholly
+ * off the screen -- hides all eight labels with it, and nothing of the pass
+ * runs (docs/specs/N64P-11-prd.yaml EPIC-2: "skipped wholly when the
+ * horizon is not visible").
+ *
+ * The positions and the visible flags are read from g_compass_screen, the
+ * cache view_cache_refresh keeps for the look direction of g_view, the same
+ * way draw_labels reads its three anchor tables: this stage projects
+ * nothing, does no trig and calls no placement entry point.  A label whose
+ * placement starfield_compass_place reported not visible -- behind the view,
+ * off the 320x240 screen, inside the reserved readout rectangle or past the
+ * title-safe bounds, the cases the entry point folds into the flag, with x
+ * and y at 0 -- is skipped and prints nothing, and over that the label's own
+ * rectangle is checked against the reserved readout rectangle
+ * (label_rectangle_over_readout), the clearance rule the label stage above
+ * applies, and skipped when it reaches into it, so no compass text is ever
+ * drawn over the frame-time readout.
+ *
+ * The stage sits between draw_bodies() and the frame-time readout printfs
+ * (docs/specs/N64P-11-prd.yaml US-4), beside the label stage above: its
+ * rdpq_text_printf calls are the frame's text work, inside the text stage's
+ * tick window, and the readout is printed after them so the readout wins
+ * any residual collision. */
+static void draw_compass_labels(void)
+{
+    if (!g_horizon.visible) {
+        return;
+    }
+
+    for (int i = 0; i < 8; i++) {
+        const struct star_screen screen = g_compass_screen[i];
+        const char *name;
+
+        if (!screen.visible) {
+            continue;
+        }
+
+        name = starfield_compass_direction(45.0f * (float)i);
+
+        if (label_rectangle_over_readout(screen.x, screen.y, (int)strlen(name))) {
+            continue;
+        }
+
+        rdpq_text_printf(NULL, STARS_FONT_ID, screen.x, screen.y, "%s", name);
+    }
+}
+
 int main(void)
 {
     /* Both debug channels: debug_init_usblog needs a USB cable on a dev cart,
@@ -3663,6 +4056,103 @@ int main(void)
     if (dfs_init(DFS_DEFAULT_LOCATION) != DFS_ESUCCESS) {
         fail("DragonFS did not mount", "the star catalog cannot be read");
     }
+
+    /* The panel font of docs/specs/N64P-11-prd.yaml EPIC-3's font loading
+     * contract: rdpq_font_load off the rom:/ path rdpq_text.h documents, into
+     * the STARS_PANEL_FONT_ID slot beside the debug font's.  The load sits here,
+     * behind the mount above and not beside the debug registration ahead of it,
+     * because dfs_init is what attaches the "rom:/" prefix the path resolves
+     * through (/opt/libdragon-src/src/dragonfs.c): a load before the mount
+     * cannot find the file at all.  A load that returns NULL stops the ROM here
+     * through fail() -- the same named-message stop the stars.bin loader uses,
+     * drawn with the debug font registered above -- rather than falling back to
+     * it: the readout box and the title-safe bounds are derived from this font's
+     * metrics, so text drawn with the debug font in its place would overflow a
+     * box sized for a font that never loaded. */
+    const rdpq_font_t *panel_font = rdpq_font_load("rom:/DejaVuSansMono.font64");
+    if (panel_font == NULL) {
+        fail("panel font did not load",
+             "rom:/DejaVuSansMono.font64 could not be read from the ROM");
+    }
+    rdpq_text_register_font(STARS_PANEL_FONT_ID, panel_font);
+
+    /* The panel font's glyph advance and height, read once here at boot into
+     * the two statics above and never per frame: the readout box and the
+     * title-safe bounds EPIC-3 / US-6 derive are the real font's, not the
+     * 6 x 8 debug-font constants.  The reference glyph is the digit zero, the
+     * glyph the readout prints most; a font that loaded but carries no metrics
+     * for it is as broken for this purpose as one that did not load, and says
+     * so through the same fail() stop. */
+    rdpq_font_gmetrics_t panel_metrics;
+    if (!rdpq_font_get_glyph_metrics(panel_font, '0', &panel_metrics)) {
+        fail("panel font has no digit glyph",
+             "the loaded font carries no metrics for the reference glyph '0'");
+    }
+    g_panel_glyph_advance_px = panel_metrics.xadvance;
+    g_panel_glyph_height_px = (float)(panel_metrics.y1 - panel_metrics.y0);
+
+    /* The two always-on readout positions of docs/specs/N64P-11-prd.yaml
+     * US-6, derived and never laid out by hand: x is the title-safe margin the
+     * header names, the first baseline is that margin plus one loaded glyph
+     * height -- the glyph rectangle's top flush with the safe bound's top, rdpq
+     * text printf taking y as the baseline -- and the second is one glyph height
+     * below the first, the line pitch the bbox height states.  The pair is then
+     * verified here, once at boot, through starfield_text_inside_bounds against
+     * the widest line either format prints (READOUT_INSTANT_MAX_CHARS /
+     * READOUT_FRAME_MAX_CHARS above): a font whose metrics would put a line out
+     * of the title-safe area stops the ROM through fail() here rather than draw
+     * the readout clipped or off the safe bound every frame. */
+    const float readout_x = STARFIELD_TITLE_SAFE_MARGIN_X;
+    const float readout_instant_y =
+        STARFIELD_TITLE_SAFE_MARGIN_Y + g_panel_glyph_height_px;
+    const float readout_frame_y = readout_instant_y + g_panel_glyph_height_px;
+    if (!starfield_text_inside_bounds(readout_x, readout_instant_y,
+                                      READOUT_INSTANT_MAX_CHARS,
+                                      g_panel_glyph_advance_px,
+                                      g_panel_glyph_height_px)
+        || !starfield_text_inside_bounds(readout_x, readout_frame_y,
+                                         READOUT_FRAME_MAX_CHARS,
+                                         g_panel_glyph_advance_px,
+                                         g_panel_glyph_height_px)) {
+        fail("readout outside the title-safe bounds",
+             "the derived readout baselines cannot hold the widest lines inside "
+             "the title-safe area at the loaded font's metrics");
+    }
+
+    /* The info panel's two baseline positions (docs/specs/N64P-11-prd.yaml
+     * EPIC-4 / US-8), derived the same way and never laid out by hand: the
+     * column is the readout's, and the first baseline is the reserved readout
+     * rectangle's bottom bound plus one loaded glyph height -- the glyph
+     * rectangle's top flush with the bound the label clearance rule keeps
+     * label text off, so the panel's rectangle starts at STARFIELD_LABEL_
+     * RESERVED_MAX_Y and never reaches into the band the two readouts own --
+     * and the second is one glyph height below the first, the same line pitch
+     * the readout pair stacks at.  The band the panel then prints in is the
+     * one below the readouts and above the compass label band: the view's
+     * altitude is kept within [0, 90], so the horizon's image sits at or below
+     * the screen's middle row and every compass label's rectangle starts a
+     * debug glyph height above it, rows this panel never reaches.  The pair is
+     * verified here, once at boot, through starfield_text_inside_bounds
+     * against the widest line either format prints (PANEL_MS_MAX_CHARS /
+     * PANEL_DIR_MAX_CHARS above): a font whose metrics would put a panel line
+     * out of the title-safe area stops the ROM through fail() here rather than
+     * draw the panel clipped or off the safe bound every frame it is shown. */
+    const float panel_ms_y =
+        STARFIELD_LABEL_RESERVED_MAX_Y + g_panel_glyph_height_px;
+    const float panel_dir_y = panel_ms_y + g_panel_glyph_height_px;
+    if (!starfield_text_inside_bounds(readout_x, panel_ms_y,
+                                      PANEL_MS_MAX_CHARS,
+                                      g_panel_glyph_advance_px,
+                                      g_panel_glyph_height_px)
+        || !starfield_text_inside_bounds(readout_x, panel_dir_y,
+                                         PANEL_DIR_MAX_CHARS,
+                                         g_panel_glyph_advance_px,
+                                         g_panel_glyph_height_px)) {
+        fail("panel outside the title-safe bounds",
+             "the derived panel baselines cannot hold the widest lines inside "
+             "the title-safe area at the loaded font's metrics");
+    }
+
     catalog_load();
     debugf("%s: records=%d\n", STAGE_LOG_CATALOG, g_star_count);
     constellation_load();
@@ -3884,6 +4374,24 @@ int main(void)
             }
         }
 
+        /* D-down toggles the info panel over the pannable night (docs/specs/
+         * N64P-11-prd.yaml EPIC-4 / US-7).  The same pressed-edge snapshot as
+         * every branch above -- the same joypad_get_buttons_pressed read, so one
+         * press is one toggle and a button held through several frames toggles
+         * once, because the later frames report the button as held rather than as
+         * pressed; reading the held variants instead would flicker the panel every
+         * frame of the hold.  The branch acts only in UI_MODE_SKY: the set-time
+         * screen and the tonight panel keep the D-pad for the field step and the
+         * cursor walk in their own blocks below, and D-down is clash-free precisely
+         * because it is free in UI_MODE_SKY -- C-down, C-up, Start, Z, A and L/R
+         * are already assigned, so the panel took the one direction left rather
+         * than stealing a control that had a job. */
+        if (pressed.d_down) {
+            if (g_ui_mode == UI_MODE_SKY) {
+                g_panel_on = !g_panel_on;
+            }
+        }
+
         /* The D-pad edits the field under the cursor while the set-time screen
          * is open (docs/specs/N64P-7-prd.yaml EPIC-2): left and right move the
          * cursor across the six fields and wrap, up and down move the field by
@@ -4051,19 +4559,27 @@ int main(void)
          * never a per-frame sun call, and pure black at the night rung, so the
          * fixed deep-night smoke frame's background is unchanged -- then the stick
          * figures as thin quads in the standard
-         * mode with the flat combiner, fill-mode rectangles for the stars and the
-         * bodies, the label text, then hand the surface to the VI.  The lines come
+         * mode with the flat combiner, the horizon's dark ground fill and its own
+         * line quad in the same band, fill-mode rectangles for the stars and the
+         * bodies, the label text, the compass labels, then hand the surface to
+         * the VI.  The lines come
          * first so the stars overwrite the crossings (docs/specs/N64P-5-prd.yaml's
-         * US-4 ordering), and fill mode is re-entered before them rather than left
+         * US-4 ordering), the horizon stage follows them and precedes fill mode --
+         * its ground fill covers the frame area below the cached line before the
+         * line quad is queued over it, so no star drawn after fill mode is ever
+         * covered by the ground (docs/specs/N64P-11-prd.yaml EPIC-1) -- and fill
+         * mode is re-entered before the stars rather than left
          * over from the previous frame's text pass.  The bodies are marked after the
          * stars and before the readout (docs/specs/N64P-6-prd.yaml US-2's decision),
          * so the text is never covered by a marker, and the labels are printed after
          * the bodies and before the readout (the same spec's US-6 decision), so the
-         * readout is never covered by a label.  The line stage is the one the C-down
-         * toggle switches: with g_lines_on 0 the frame queues no triangle at all and
-         * is the pre-ticket frame, so standard mode is still entered -- it is the mode
+         * readout is never covered by a label.  The constellation line stage is the
+         * one the C-down toggle switches: with g_lines_on 0 the frame queues no
+         * constellation triangle, so standard mode is still entered -- it is the mode
          * the frame is written for, and skipping it for one stage would make the draw
-         * order depend on the toggle. */
+         * order depend on the toggle.  The horizon stage is not behind the toggle: it
+         * gates on the cached horizon's own visible flag and draws in either toggle
+         * state (docs/specs/N64P-11-prd.yaml EPIC-1). */
         /* The clear colour is recomputed from the recorded sun altitude every
          * frame -- starfield_twilight_rgb clamps the altitude into the rung band
          * and answers a NaN with the night colour, so no altitude the recompute
@@ -4084,6 +4600,7 @@ int main(void)
         if (g_lines_on) {
             draw_constellations();
         }
+        draw_horizon();
         rdpq_set_mode_fill(RGBA32(0, 0, 0, 255));
         draw_stars();
         draw_bodies();
@@ -4102,54 +4619,112 @@ int main(void)
             g_ticks_rdp = TICKS_SINCE(cpu_end_tick);
         }
 
-        /* The text stage: the label printfs, the time-source readout and the
-         * frame-time readout, in that order, so the readout is the last text
-         * written and wins any residual collision with a label
-         * (docs/specs/N64P-6-prd.yaml US-6's decision).  The time-source line
-         * is the one docs/specs/N64P-7-prd.yaml US-1 asks for: one short line
-         * naming the source the boot resolution chose -- joybus, dd, bb or
-         * "fixed" -- beside the applied instant's date and time, the offset in
-         * hours that was applied and the DST state it comes from, printed at
-         * (8, 24) below the frame-time readout.  docs/specs/N64P-8-prd.yaml
-         * EPIC-1 / US-1 extends that same line with the speed tag the shoulder
-         * ladder is at: the rung's own speed printed out of
-         * skytime_speed_steps itself -- 1x, 60x, 600x, 3600x -- never a
-         * duplicated literal list of the rungs, and the date and time are the
-         * applied instant's civil reading, g_readout_local, which
-         * sky_local_time_from_jd fills from g_time.jd and the session offset
-         * and readout_local_refresh keeps current wherever the instant
-         * changes -- the boot resolution, the fixed-source build, the running
-         * clock's advance (a clamped instant keeping the fields of the bound
-         * it stuck at), the clock poll and the set-time apply.  The whole
-         * string stays the one line at (8, 24) inside the reserved readout
+        /* The text stage: the label printfs, the applied-instant readout and
+         * the frame-time readout, in that order, so the readout is the last
+         * text written and wins any residual collision with a label
+         * (docs/specs/N64P-6-prd.yaml US-6's decision).  Both readout lines are
+         * the panel font's, at the baselines main() derived from the title-safe
+         * margins and the loaded glyph height and verified there through
+         * starfield_text_inside_bounds (docs/specs/N64P-11-prd.yaml US-6): the
+         * applied instant's date, time and offset on the first line, the
+         * frame-time reading on the second, the date and time the applied
+         * instant's civil reading, g_readout_local, which sky_local_time_from_jd
+         * fills from g_time.jd and the session offset and readout_local_refresh
+         * keeps current wherever the instant changes -- the boot resolution,
+         * the fixed-source build, the running clock's advance (a clamped instant
+         * keeping the fields of the bound it stuck at), the clock poll and the
+         * set-time apply.  Decision (N64P-11-10): the title-safe area is
+         * 288 - 32 = 256 px wide, 25 characters at the loaded font's 10 px
+         * advance, and the one line docs/specs/N64P-7-prd.yaml US-1 and
+         * docs/specs/N64P-8-prd.yaml EPIC-1 / US-1 named -- source, date, time,
+         * offset, DST state and speed tag -- prints 33 characters and more, so
+          * it cannot lie inside those bounds at any position: the screen line
+          * keeps the applied instant's date, time and offset, and the source
+          * name, the DST state, the speed tag and the units -- the offset's
+          * hour mark and the frame line's ms -- stay where they were printed
+          * before the move -- the boot's "stage: time source" line, the
+          * set-time screen's own fields and README's frame-time section --
+          * because the panel charset is uppercase-only
+          * (data/fonts/panel-charset.txt, gated by tests/test_font_data.py)
+          * and rdpq_text_printf skips a glyph the font does not carry, and
+          * because the unit ink does not fit the smoke ceiling: with the units
+          * on the line the simulated-pan gate's view measures 0.1009 against
+          * the 0.10 one.  The date and time stay the one
+         * line, with no second text block and no growth down into the band the
+         * set-time screen and the tonight panel print in.  The reserved readout
          * rectangle src/render/starfield.h's STARFIELD_LABEL_RESERVED_MAX_X /
-         * _MAX_Y bounds pin -- the band the label stage's collision rule keeps
-         * label text off -- with no second text block and no growth down into
-         * the band the set-time screen and the tonight panel print in.  The
-         * set-time screen prints between the labels and the readouts while it
-         * is open (docs/specs/N64P-7-prd.yaml EPIC-2), below the reserved
-         * rectangle's band, so the readouts stay the last text written and the
-         * applied instant stays readable beside the edit.  The tonight panel
-         * prints in the same place while it is open (EPIC-3 / US-5), in the
-         * same reserved band below the readouts: the gathered list's rows, the
-         * cursor marker on the selected row, or the empty list's reason in its
-         * place, so the panel is never blank and the readouts still win any
-         * residual collision. */
+         * _MAX_Y bounds pin moved with the readouts (the PRD's data_model
+         * Decision), the band the label stage's collision rule keeps label text
+         * off.  The set-time screen prints between the labels and the readouts
+         * while it is open (docs/specs/N64P-7-prd.yaml EPIC-2), below the
+         * reserved rectangle's new band, so the readouts stay the last text
+         * written and the applied instant stays readable beside the edit.  The
+         * tonight panel prints in the same place while it is open (EPIC-3 /
+         * US-5), in the same band below the readouts: the gathered list's rows,
+         * the cursor marker on the selected row, or the empty list's reason in
+         * its place, so the panel is never blank and the readouts still win any
+         * residual collision.  The compass labels print beside the label stage
+         * -- after it and before the screens and the readouts -- the same pass
+         * the horizon's own labels are (docs/specs/N64P-11-prd.yaml EPIC-2 /
+         * US-4), so the readout is still the last text written. */
         text_tick = TICKS_READ();
         draw_labels();
+        draw_compass_labels();
+
+        /* The info panel (docs/specs/N64P-11-prd.yaml EPIC-4 / US-8): the two
+         * lines the D-down toggle reveals, printed with the panel font just
+         * below the readouts and gated on g_panel_on alone -- the state the
+         * toggle flips and nothing else -- so the default picture, which
+         * presses no button, shows no panel text at all.  The frame-time line
+         * carries the frame's total stage window through TICKS_TO_MS, the
+         * tick-to-milliseconds the stage log's total_ms and README's
+         * frame-time table use, cast to the float the existing "%.1f" format
+         * takes: no new clock or timing API and no per-frame maths beyond that
+         * cast, the stage windows being the panel's only timing source, and the
+         * window the static holds is the most recent frame's -- the same value
+         * the stage log prints.  The format carries no unit mark because the
+         * panel charset is uppercase-only and rdpq_text_printf skips a glyph
+         * the font does not carry, so the "ms" the old debug-font frame line
+         * carried would print as a hole where the unit was (the N64P-11-10
+         * Decision keeps the units off every panel-font line).  The direction
+         * line is the render layer's formatter's -- starfield_view_readout of
+         * g_view, the same struct the stick pan and the tonight aim write --
+         * written into a stack buffer the formatter's own size contract guards
+         * and printed as one string: the ticket's 'S 180 / 30' form, host-tested
+         * at exact-string equality in the render harness rather than formatted
+         * only here.  Both rectangles start at the reserved readout rectangle's
+         * bottom bound and stay above the compass label band -- the placement
+         * main() derived from the loaded metrics and verified at boot through
+         * starfield_text_inside_bounds.  The block sits after the compass pass
+         * and before the two screens and the readouts, so the screens' opaque
+         * panels cover the panel's text while either is open instead of the two
+         * texts fighting over the rows, and the readout stays the last text
+         * written. */
+        if (g_panel_on) {
+            char direction[STARFIELD_READOUT_MAX_BYTES];
+
+            starfield_view_readout(&g_view, direction, sizeof(direction));
+            rdpq_text_printf(NULL, STARS_PANEL_FONT_ID, (int)readout_x,
+                             (int)panel_ms_y, "%.1f",
+                             (float)TICKS_TO_MS(g_ticks_total));
+            rdpq_text_printf(NULL, STARS_PANEL_FONT_ID, (int)readout_x,
+                             (int)panel_dir_y, "%s", direction);
+        }
+
         if (g_ui_mode == UI_MODE_SET_TIME) {
             draw_set_time_screen();
         }
         if (g_ui_mode == UI_MODE_TONIGHT) {
             draw_tonight_panel();
         }
-        rdpq_text_printf(NULL, STARS_FONT_ID, 8, 24, "%s %04d-%02d-%02d %02d:%02d %+.0fh %s %.0fx",
-                         g_time_source_name,
-                         g_readout_local.year, g_readout_local.month, g_readout_local.day,
-                         g_readout_local.hour, g_readout_local.minute,
-                         g_applied_offset_hours, g_applied_dst ? "DST" : "STD",
-                         skytime_speed_steps[g_time_speed_index]);
-        rdpq_text_printf(NULL, STARS_FONT_ID, 8, 12, "%.1f ms",
+        rdpq_text_printf(NULL, STARS_PANEL_FONT_ID, (int)readout_x,
+                         (int)readout_instant_y,
+                         "%04d-%02d-%02d %02d:%02d %+.0f",
+                         g_readout_local.year, g_readout_local.month,
+                         g_readout_local.day, g_readout_local.hour,
+                         g_readout_local.minute, g_applied_offset_hours);
+        rdpq_text_printf(NULL, STARS_PANEL_FONT_ID, (int)readout_x,
+                         (int)readout_frame_y, "%.1f",
                          delta_time * 1000.0f);
         g_ticks_text = TICKS_SINCE(text_tick);
 

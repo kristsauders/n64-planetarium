@@ -92,6 +92,16 @@
  * RDP scissor clips the line -- which is the one thing that separates a segment
  * from a star here.
  *
+ * The horizon line (starfield_horizon_line) is the same cached basis read as
+ * geometry rather than as a projection: the altitude-0 great circle projects
+ * to a straight line, the line is the set of directions whose site-up
+ * component -- the site-up direction taken in basis coordinates -- vanishes,
+ * and the two endpoints are where that line meets the 320x240 frame
+ * (docs/specs/N64P-11-prd.yaml EPIC-1).  A straight-up or straight-down view,
+ * a horizon wholly off the screen or endpoints past the guard band report
+ * visible 0 with zeroed coordinates, so a near-zenith view never hands the
+ * rasteriser a coordinate its fixed point cannot hold.
+ *
  * The label layer (starfield_label_anchor and starfield_label_place) is the
  * cached projection taken a step further for the text labels: the anchor of a
  * label is a J2000 place precessed and turned into the same site-frame unit
@@ -217,6 +227,21 @@
  * star it culls is far off the 320x240 screen and the two paths report the same
  * invisible, zeroed record. */
 #define STARFIELD_CULL_FORWARD_EPSILON 1e-6f
+
+/* The near-zero band the horizon line (starfield_horizon_line) reads the
+ * site-up direction's basis coordinates against.  The band is the same
+ * order as STARFIELD_CULL_FORWARD_EPSILON -- a few times the float32
+ * rounding of the dot products that build the components -- and it decides
+ * two things: a view whose site-up direction has no forward and no up
+ * component (straight up or straight down, where the horizon equation has
+ * no solution at all) reports no line, and a site-up direction with a near
+ * zero right component takes the two x-edge intersections directly, the
+ * level-line path the basis' horizontal right vector makes the normal case
+ * rather than the exception.  A view the band could misjudge is one within
+ * a hair of the zenith or nadir, whose horizon line sits hundreds of
+ * thousands of pixels off the screen and is rejected by the guard band
+ * either way, so the band moves no verdict but the degenerate one. */
+#define STARFIELD_HORIZON_EPSILON 1e-6f
 
 /* The packed B-V colour range starfield_bv_to_rgb clamps against (the header's
  * "RANGE B-V colour index").  stars.bin holds BSC5's B-V values for the packed
@@ -647,6 +672,215 @@ void starfield_project_vector(const struct star_unit_vector *vec,
                     && out->y >= 0.0f && out->y <= STARFIELD_SCREEN_MAX_Y) ? 1 : 0;
 }
 
+/* ---------------------------------------------------------------------------
+ * The altitude-0 horizon line (src/render/starfield.h "The altitude-0
+ * horizon line", docs/specs/N64P-11-prd.yaml EPIC-1).
+ * ------------------------------------------------------------------------- */
+
+/* 1 when a coordinate lies inside the guard band the header names.  The
+ * comparisons are written so a NaN or an infinity fails them -- an unusable
+ * endpoint is never inside the band, the arrangement starfield_segment_in_guard_band
+ * keeps -- and so the band check doubles as the finiteness check that keeps
+ * a NaN or an infinity out of the record this function writes. */
+static int horizon_coord_in_guard_band_x(float x)
+{
+    return x >= STARFIELD_GUARD_BAND_MIN_X && x <= STARFIELD_GUARD_BAND_MAX_X;
+}
+
+static int horizon_coord_in_guard_band_y(float y)
+{
+    return y >= STARFIELD_GUARD_BAND_MIN_Y && y <= STARFIELD_GUARD_BAND_MAX_Y;
+}
+
+/* The band two candidate intersections may differ by and still be the same
+ * point: a line through a frame corner meets two edges at that corner, and
+ * the two edge equations reach it by different divisions, so the same corner
+ * can arrive as two float32 numbers a rounding apart.  A point within this
+ * band of one already kept is that point, not a second endpoint; two truly
+ * distinct intersections of one line are farther apart than this unless the
+ * line clips a sub-thousandth-of-a-pixel corner, which is not a drawable
+ * segment anyway. */
+#define STARFIELD_HORIZON_DEDUPLICATE_PX 0.001f
+
+/* Adds one candidate intersection to the kept list held in kept_x/kept_y and
+ * returns the new count.  A candidate outside the 0..320 x 0..240 frame is
+ * dropped (the comparisons are written so a NaN or an infinity fails them),
+ * as is a candidate within STARFIELD_HORIZON_DEDUPLICATE_PX of one already
+ * kept, and the list is capped at two entries, so it never holds more than
+ * the two endpoints of the clipped line and a corner met through two edges
+ * is never counted twice. */
+static int horizon_keep_point(float x, float y, float *kept_x, float *kept_y,
+                              int kept)
+{
+    int i;
+
+    if (kept >= 2) {
+        return kept;
+    }
+    if (!(x >= 0.0f && x <= STARFIELD_SCREEN_WIDTH
+          && y >= 0.0f && y <= STARFIELD_SCREEN_HEIGHT)) {
+        return kept;
+    }
+    for (i = 0; i < kept; i++) {
+        if (fabsf(x - kept_x[i]) <= STARFIELD_HORIZON_DEDUPLICATE_PX
+            && fabsf(y - kept_y[i]) <= STARFIELD_HORIZON_DEDUPLICATE_PX) {
+            return kept;
+        }
+    }
+    kept_x[kept] = x;
+    kept_y[kept] = y;
+    return kept + 1;
+}
+
+void starfield_horizon_line(const struct star_basis *basis,
+                            struct star_horizon *out)
+{
+    struct star_unit_vector site_up;
+    float su_f;
+    float su_r;
+    float su_u;
+    float kx;
+    float ky;
+    float k0;
+    float y_at_left;
+    float y_at_right;
+    float x_at_top;
+    float x_at_bottom;
+    float kept_x[2];
+    float kept_y[2];
+    int kept;
+
+    assert(basis != NULL);
+    assert(out != NULL);
+
+    /* The not-visible record first, so every early return below leaves the
+     * zeroed coordinates the contract states and no path can leave a stale
+     * or uninitialised value in out. */
+    out->x0 = 0.0f;
+    out->y0 = 0.0f;
+    out->x1 = 0.0f;
+    out->y1 = 0.0f;
+    out->visible = 0;
+
+    /* The site-up direction -- altitude 90 -- reconstructed the same way the
+     * stars' vectors are built, and taken in the basis' coordinates:
+     * (su_f, su_r, su_u) = (dot(up, forward), dot(up, right), dot(up, up)).
+     * A direction d = a*forward + b*right + c*up lies on the horizon exactly
+     * when its site-up component vanishes, which on this basis is
+     * a*su_f + b*su_r + c*su_u = 0. */
+    starfield_unit_vector(90.0f, 0.0f, &site_up);
+    su_f = enu_dot(&site_up, &basis->forward);
+    su_r = enu_dot(&site_up, &basis->right);
+    su_u = enu_dot(&site_up, &basis->up);
+
+    /* Straight up or straight down: the site-up direction is the view axis
+     * itself (or its negative), so su_f is +/-1 and the other two components
+     * are the float32 rounding of zero.  The horizon equation then reads
+     * +/-1 = 0, which has no solution -- the horizon sits on the 90 degree
+     * asymptote and has no finite image -- so the view reports no line. */
+    if (fabsf(su_r) <= STARFIELD_HORIZON_EPSILON
+        && fabsf(su_u) <= STARFIELD_HORIZON_EPSILON) {
+        return;
+    }
+
+    /* The horizon line in the screen space starfield_project_vector produces.
+     * A direction with a positive forward component a lands at
+     * x = 160 + (b/a) * (160 / tan_half_fov_x) and
+     * y = 120 - (c/a) * (120 / tan_half_fov_y), so dividing the horizon
+     * equation by a and substituting those two ratios gives the straight
+     * line kx*x + ky*y + k0 = 0 below: the gnomonic image of a great
+     * circle is a straight line, and this is it, in the same pixel space
+     * the stars land in. */
+    kx = su_r * basis->tan_half_fov_x / STARFIELD_SCREEN_HALF_WIDTH;
+    ky = -su_u * basis->tan_half_fov_y / STARFIELD_SCREEN_HALF_HEIGHT;
+    k0 = su_f
+         - STARFIELD_SCREEN_HALF_WIDTH * kx
+         - STARFIELD_SCREEN_HALF_HEIGHT * ky;
+
+    if (fabsf(su_r) <= STARFIELD_HORIZON_EPSILON) {
+        /* su_r near zero -- the normal case, since the basis' right vector
+         * is horizontal by construction: solve y at each x edge directly,
+         * the two x-edge intersections the line meets (or fails to meet)
+         * the frame borders at.  ky cannot be zero here: the degenerate
+         * view returned above, and any view with |su_u| above the band has
+         * a ky above the band's own scaling, so the divisions are finite. */
+        y_at_left = -k0 / ky;
+        y_at_right = -(k0 + kx * STARFIELD_SCREEN_WIDTH) / ky;
+
+        /* The guard band first: a near-zenith view puts the line's row far
+         * past STARFIELD_GUARD_BAND_MAX_Y, and a row that far out must be
+         * rejected here rather than clipped, because the fixed-point
+         * conversion the draw stage runs cannot hold it. */
+        if (!horizon_coord_in_guard_band_y(y_at_left)
+            || !horizon_coord_in_guard_band_y(y_at_right)) {
+            return;
+        }
+
+        /* Keep the intersections that lie inside the frame; a line that
+         * meets fewer than two of them leaves the horizon wholly off the
+         * screen and reports no line. */
+        kept = (y_at_left >= 0.0f && y_at_left <= STARFIELD_SCREEN_HEIGHT)
+               + (y_at_right >= 0.0f && y_at_right <= STARFIELD_SCREEN_HEIGHT);
+        if (kept < 2) {
+            return;
+        }
+
+        out->x0 = 0.0f;
+        out->y0 = y_at_left;
+        out->x1 = STARFIELD_SCREEN_WIDTH;
+        out->y1 = y_at_right;
+        out->visible = 1;
+        return;
+    }
+
+    /* The general line: solve y at each x edge and x at each y edge, keeping
+     * the intersections that lie inside the frame.  An edge the line is
+     * parallel to contributes nothing (its coordinate's coefficient is
+     * inside the near-zero band), and horizon_keep_point holds at most the
+     * two distinct endpoints of the clipped line -- a line through a frame
+     * corner meets two edges at that one corner and is counted once, so no
+     * endpoint slot is ever overwritten by a duplicate.  Kept endpoints are
+     * inside the frame and so inside the guard band by construction; the
+     * band check runs on them anyway so the record can never carry a
+     * coordinate the draw stage must not convert to fixed point. */
+    kept_x[0] = 0.0f;
+    kept_x[1] = 0.0f;
+    kept_y[0] = 0.0f;
+    kept_y[1] = 0.0f;
+    kept = 0;
+    if (fabsf(ky) > STARFIELD_HORIZON_EPSILON) {
+        y_at_left = -k0 / ky;
+        kept = horizon_keep_point(0.0f, y_at_left, kept_x, kept_y, kept);
+        y_at_right = -(k0 + kx * STARFIELD_SCREEN_WIDTH) / ky;
+        kept = horizon_keep_point(STARFIELD_SCREEN_WIDTH, y_at_right,
+                                  kept_x, kept_y, kept);
+    }
+    if (fabsf(kx) > STARFIELD_HORIZON_EPSILON) {
+        x_at_top = -k0 / kx;
+        kept = horizon_keep_point(x_at_top, 0.0f, kept_x, kept_y, kept);
+        x_at_bottom = -(k0 + ky * STARFIELD_SCREEN_HEIGHT) / kx;
+        kept = horizon_keep_point(x_at_bottom, STARFIELD_SCREEN_HEIGHT,
+                                  kept_x, kept_y, kept);
+    }
+
+    if (kept < 2) {
+        return;
+    }
+
+    if (!horizon_coord_in_guard_band_x(kept_x[0])
+        || !horizon_coord_in_guard_band_x(kept_x[1])
+        || !horizon_coord_in_guard_band_y(kept_y[0])
+        || !horizon_coord_in_guard_band_y(kept_y[1])) {
+        return;
+    }
+
+    out->x0 = kept_x[0];
+    out->y0 = kept_y[0];
+    out->x1 = kept_x[1];
+    out->y1 = kept_y[1];
+    out->visible = 1;
+}
+
 /* 1 when the endpoint direction is in front of the look basis: its forward
  * component is clearly positive, which is the one decision
  * starfield_project_vector culls on (STARFIELD_CULL_FORWARD_EPSILON), restated
@@ -800,6 +1034,94 @@ void starfield_label_place(const struct star_unit_vector *anchor,
     }
 }
 
+/* ---------------------------------------------------------------------------
+ * Title-safe text bounds (src/render/starfield.h "Title-safe text bounds",
+ * docs/specs/N64P-11-prd.yaml).
+ * ------------------------------------------------------------------------- */
+
+int starfield_text_inside_bounds(float x, float y, int chars,
+                                 float advance, float height)
+{
+    /* The title-safe rectangle, derived: the header's margins measured off
+     * the 320x240 screen this file's projections land on, so 32..288 x
+     * 24..216 at the committed margins and never a restated bound of its
+     * own. */
+    const float safe_min_x = STARFIELD_TITLE_SAFE_MARGIN_X;
+    const float safe_max_x = STARFIELD_SCREEN_WIDTH - STARFIELD_TITLE_SAFE_MARGIN_X;
+    const float safe_min_y = STARFIELD_TITLE_SAFE_MARGIN_Y;
+    const float safe_max_y = STARFIELD_SCREEN_HEIGHT - STARFIELD_TITLE_SAFE_MARGIN_Y;
+
+    /* The four inclusive comparisons the header states: the text rectangle
+     * [x, x + chars * advance] x [y - height, y] -- the baseline sense the
+     * glyph metrics document -- against the four sides of the safe
+     * rectangle.  A rectangle flush with a bound is inside; a non-finite
+     * coordinate fails every comparison it touches and is reported outside,
+     * the same arrangement starfield_segment_in_guard_band keeps. */
+    return x >= safe_min_x
+           && x + (float)chars * advance <= safe_max_x
+           && y - height >= safe_min_y
+           && y <= safe_max_y;
+}
+
+/* ---------------------------------------------------------------------------
+ * The compass-point placements (src/render/starfield.h "The compass-point
+ * placements", docs/specs/N64P-11-prd.yaml EPIC-2 / US-3).
+ * ------------------------------------------------------------------------- */
+
+void starfield_compass_place(float azimuth_degrees, int chars,
+                             const struct star_basis *basis,
+                             struct star_screen *out)
+{
+    struct star_unit_vector horizon_direction;
+
+    assert(basis != NULL);
+    assert(out != NULL);
+
+    /* The compass point's place: altitude 0 at the azimuth, the horizon point
+     * the label hangs over.  The projection is starfield_project_vector's
+     * untouched -- the same three dot products, the same forward-component
+     * cull and the same two divisions -- so a behind-view azimuth is culled
+     * there exactly as a star past the asymptote is, and the placement lands
+     * on the pixel a star of the same direction is drawn at. */
+    starfield_unit_vector(0.0f, azimuth_degrees, &horizon_direction);
+    starfield_project_vector(&horizon_direction, basis, out);
+
+    if (out->visible != 1) {
+        /* Behind the view or off the 320x240 screen: the zeroed record, and
+         * the offset is never applied to a placement that is not drawn.  The
+         * zeroing also catches the non-finite case -- a NaN coordinate fails
+         * the screen-bound comparisons starfield_project_vector decides
+         * visible with, so it arrives here and leaves as the zeroed record
+         * instead of carrying a NaN out. */
+        out->x = 0.0f;
+        out->y = 0.0f;
+        return;
+    }
+
+    /* The anchor offset: the baseline one glyph height above the horizon
+     * point, so the label sits above the horizon line instead of on it.  The
+     * offset is vertical only; the column is the horizon point's own. */
+    out->y -= STARFIELD_GLYPH_HEIGHT_PX;
+
+    /* The two rules a label adds on top of the projection, both decided on
+     * the offset placement -- the position the text is actually drawn at:
+     * the reserved readout rectangle starfield_label_place culls on, and the
+     * title-safe rectangle the label's text rectangle must fit.  A
+     * non-finite coordinate fails starfield_text_inside_bounds' comparisons
+     * and is culled here too, so neither a NaN nor an infinity can leave in
+     * out, and every not-visible record leaves with x and y at 0. */
+    if (label_in_reserved_rectangle(out->x, out->y)
+        || !starfield_text_inside_bounds(out->x, out->y, chars,
+                                         STARFIELD_GLYPH_ADVANCE_PX,
+                                         STARFIELD_GLYPH_HEIGHT_PX)) {
+        out->visible = 0;
+    }
+    if (out->visible == 0) {
+        out->x = 0.0f;
+        out->y = 0.0f;
+    }
+}
+
 float starfield_magnitude_scale(float vmag)
 {
     float clamped_vmag;
@@ -905,6 +1227,106 @@ void starfield_view_aim(float altitude_degrees, float azimuth_degrees,
      * it is aimed at. */
     out->altitude_degrees = clamp_view_altitude(altitude_degrees);
     out->azimuth_degrees = skytime_normalize_deg(azimuth_degrees);
+}
+
+/* ---------------------------------------------------------------------------
+ * The panel's direction line (src/render/starfield.h "The panel's direction
+ * line").
+ * ------------------------------------------------------------------------- */
+
+/* Appends the `digits` zero-padded decimal digits of value to line and
+ * returns the new end pointer.  value must be below 10^digits; the formatter
+ * only ever calls it with values its own wraps and clamps bound, so the
+ * bound holds by construction. */
+static char *readout_append_digits(char *line, unsigned value, int digits)
+{
+    char buffer[3];
+    int i;
+
+    for (i = digits - 1; i >= 0; i--) {
+        buffer[i] = (char)('0' + (int)(value % 10u));
+        value /= 10u;
+    }
+    for (i = 0; i < digits; i++) {
+        *line++ = buffer[i];
+    }
+    return line;
+}
+
+void starfield_view_readout(const struct star_view *view, char *out,
+                            size_t out_size)
+{
+    char line[STARFIELD_READOUT_MAX_BYTES];
+    char *end;
+    const char *direction;
+    float azimuth;
+    float altitude;
+    int az_digits;
+    int alt_digits;
+
+    /* The buffer-size guard: the line is built in a local buffer of exactly
+     * the maximum size and copied out only when out can hold it, so a buffer
+     * that cannot hold the longest possible line is left untouched rather
+     * than overflowed or truncated mid-line. */
+    if (out == NULL || out_size < STARFIELD_READOUT_MAX_BYTES) {
+        return;
+    }
+
+    /* The compass point is the existing bucket's name, taken from the raw
+     * azimuth: starfield_compass_direction normalises before it buckets, so
+     * the name and the digits below -- which wrap through the same helper --
+     * always describe the same direction. */
+    direction = starfield_compass_direction(view->azimuth_degrees);
+
+    /* The wrap and the clamp the line is total in: the azimuth through the
+     * same skytime_normalize_deg starfield_apply_view and
+     * starfield_compass_direction wrap with, and the altitude onto the
+     * [-90, 90] display band before the integer conversion, so no
+     * out-of-band value can reach the cast. */
+    azimuth = skytime_normalize_deg(view->azimuth_degrees);
+    altitude = view->altitude_degrees;
+    if (altitude < -90.0f) {
+        altitude = -90.0f;
+    }
+    if (altitude > 90.0f) {
+        altitude = 90.0f;
+    }
+    az_digits = (int)azimuth;   /* [0, 359] after the wrap */
+    alt_digits = (int)altitude; /* [-90, 90] after the clamp, truncated
+                                 * towards zero the way the tonight panel
+                                 * prints its altitudes */
+
+    /* "%s %03d / %02d", written out digit by digit: no printf-family call
+     * lives in this layer, and the harness prints the result. */
+    end = line;
+    for (; *direction != '\0'; direction++) {
+        *end++ = *direction;
+    }
+    *end++ = ' ';
+    end = readout_append_digits(end, (unsigned)az_digits, 3);
+    *end++ = ' ';
+    *end++ = '/';
+    *end++ = ' ';
+    if (alt_digits < 0) {
+        /* The signed form %02d prints for a negative: the sign and the
+         * magnitude's own digits, no zero padding below ten. */
+        *end++ = '-';
+        alt_digits = -alt_digits; /* [1, 90] */
+        if (alt_digits >= 10) {
+            *end++ = (char)('0' + alt_digits / 10);
+        }
+        *end++ = (char)('0' + alt_digits % 10);
+    } else if (alt_digits < 10) {
+        /* %02d zero-pads a positive single digit: 5 prints as "05". */
+        *end++ = '0';
+        *end++ = (char)('0' + alt_digits);
+    } else {
+        *end++ = (char)('0' + alt_digits / 10);
+        *end++ = (char)('0' + alt_digits % 10);
+    }
+    *end = '\0';
+
+    memcpy(out, line, (size_t)(end - line) + 1);
 }
 
 /* ---------------------------------------------------------------------------

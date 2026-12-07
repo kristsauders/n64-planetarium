@@ -22,7 +22,10 @@ is what its source states against the contracts it is written from:
   four), documents exclusive bottom-right bounds, and silently drops a rectangle that
   is under four subpixels -- one pixel -- wide or tall;
  * /opt/libdragon-src/include/rdpq_font.h gives FONT_BUILTIN_DEBUG_MONO the value 1,
-   which is the font slot rom/main.c registers it in;
+   which is the font slot rom/main.c registers it in, and declares rdpq_font_load
+   and rdpq_font_get_glyph_metrics, the two entry points the panel font's slot 2
+   registration and its once-at-boot metric read are written from
+   (docs/specs/N64P-11-prd.yaml EPIC-3's font loading contract);
  * /opt/libdragon-src/include/joypad.h declares joypad_get_buttons_pressed as the buttons
    pressed since the joypads were last read, which is the edge the C-down line toggle in
    the frame loop is built on.
@@ -1157,36 +1160,44 @@ def test_each_frame_reestablishes_fill_mode_before_the_star_primitives() -> None
     does not leave fill mode and a star colour set up for the next one: the settled
     frame runs the N64P-7 input branches and recompute stages -- the Start, Z and A
     pressed-edge branches, the mode-guarded clock poll, the dirty-flag recompute chain
-    and the view cache refresh -- and then re-attaches, enters standard mode for the
-    constellation lines, re-enters fill mode, draws the stars, marks the bodies,
-    prints the labels, writes the time-source readout and hands the surface over --
-    in that order, every frame, with each star's fill colour set once, inside the
-    per-star loop and before any primitive of that star is queued, so a disc's rows
-    all carry its own tint and its neighbour keeps its own.  The branches and stages
-    come ahead of the drawing they feed: the poll and the dirty flag run before the
-    frame's projection, and the recompute gate's cache invalidation is what the
-    refresh acts on (docs/specs/N64P-7-prd.yaml EPIC-4).  The lines come before the
+    and the view cache     refresh -- and then re-attaches, enters standard mode for the
+    constellation lines and the horizon stage, re-enters fill mode, draws the stars,
+    marks the bodies, prints the labels and the compass labels, writes the
+    time-source readout and hands the
+    surface over -- in that order, every frame, with each star's fill colour set once,
+    inside the per-star loop and before any primitive of that star is queued, so a
+    disc's rows all carry its own tint and its neighbour keeps its own.  The branches
+    and stages come ahead of the drawing they feed: the poll and the dirty flag run
+    before the frame's projection, and the recompute gate's cache invalidation is what
+    the refresh acts on (docs/specs/N64P-7-prd.yaml EPIC-4).  The lines come before the
     stars so the stars overwrite the crossings (docs/specs/N64P-5-prd.yaml's US-4
-    ordering), the body markers come after the stars and before the readout so the
+    ordering), the horizon stage follows the lines and precedes fill mode so its ground
+    fill covers the frame area below the cached line before the line quad is queued
+    over it and no star is ever covered by the ground (docs/specs/N64P-11-prd.yaml
+    EPIC-1), the body markers come after the stars and before the readout so the
     text is never covered by a marker (docs/specs/N64P-6-prd.yaml's US-2 decision),
     and the labels come after the bodies and before the readout so the readout wins
-    any residual collision with a label (the same spec's US-6 decision)."""
+    any residual collision with a label (the same spec's US-6 decision); the compass
+    labels of docs/specs/N64P-11-prd.yaml EPIC-2 print beside them -- after the
+    label stage and before the readouts -- under the same rule."""
     loop = _frame_loop()
     positions = []
     for token in ("if (pressed.start)", "if (pressed.z)", "if (pressed.a)",
                   "if (g_ui_mode != UI_MODE_SET_TIME) {\n            sky_clock_poll();",
                   "if (g_sky_dirty)", "sky_recompute_chain();", "view_cache_refresh();",
                   "rdpq_attach(surface, NULL)", "rdpq_set_mode_standard", "draw_constellations()",
-                  "rdpq_set_mode_fill", "draw_stars()", "draw_bodies()", "draw_labels()",
-                  "rdpq_text_printf", "g_time_source_name", "rdpq_detach_show"):
+                  "draw_horizon()", "rdpq_set_mode_fill", "draw_stars()", "draw_bodies()",
+                  "draw_labels()", "draw_compass_labels()", "rdpq_text_printf",
+                  "rdpq_detach_show"):
         assert token in loop, f"the frame loop never reaches {token}"
         positions.append(loop.index(token))
     assert positions == sorted(positions), (
         "the frame loop does not run the Start, Z and A pressed-edge branches, the "
         "mode-guarded clock poll, the dirty-flag recompute chain and the view cache "
-        "refresh, then attach, enter standard mode, draw the constellation lines, "
-        "enter fill mode, draw the stars, mark the bodies, print the labels, write "
-        f"the time-source readout and show the surface in that order: {positions}"
+        "refresh, then attach, enter standard mode, draw the constellation lines, draw "
+        "the horizon, enter fill mode, draw the stars, mark the bodies, print the "
+        "labels and the compass labels, write the time-source readout and show the "
+        f"surface in that order: {positions}"
     )
 
     body = _draw_stars_body()
@@ -1240,6 +1251,146 @@ def test_the_text_layer_registers_the_builtin_font_in_the_slot_that_font_names()
     )
     assert body.index("rdpq_text_register_font") < body.index("rdpq_text_printf"), (
         "rom/main.c prints text before registering the font it prints with"
+    )
+
+
+@pytest.mark.skipif(not RDPQ_FONT_HEADER.is_file(), reason=f"{RDPQ_FONT_HEADER} is not installed")
+def test_the_panel_font_loads_into_its_own_slot_or_stops_the_rom_by_name() -> None:
+    """docs/specs/N64P-11-prd.yaml EPIC-3's font loading contract over the boot
+    sequence: the glyph-limited DejaVu Sans Mono is loaded with rdpq_font_load off
+    the "rom:/DejaVuSansMono.font64" path rdpq_text.h documents and registered in
+    STARS_PANEL_FONT_ID 2, beside -- never in place of -- the debug font's
+    STARS_FONT_ID 1 slot the test above pins, and a load that returns NULL stops
+    the ROM through fail()'s named-message stop before anything is registered or
+    drawn with the font: no silent fallback to FONT_BUILTIN_DEBUG_MONO, because
+    the readout box and the title-safe bounds are derived from this font's own
+    metrics and a fallback would draw text at a size those bounds were not sized
+    for.  The load sits behind the dfs_init call that mounts the "rom:/" prefix
+    the path resolves through, so it can only run once the filesystem is there.
+    Right after the load, the font's glyph advance and height are read once
+    through rdpq_font_get_glyph_metrics -- the header's metrics entry point -- into
+    two file-scope statics, so the bounds the later steps derive are the real
+    font's rather than the 6 x 8 debug-font constants, and the read stays at boot:
+    the frame loop re-reads neither the font nor its metrics."""
+    header = RDPQ_FONT_HEADER.read_text(encoding="utf-8")
+    assert re.search(r"rdpq_font_t\s*\*\s*rdpq_font_load\s*\(\s*const\s+char\s*\*", header), (
+        f"{RDPQ_FONT_HEADER} does not declare rdpq_font_load"
+    )
+    assert re.search(
+        r"bool\s+rdpq_font_get_glyph_metrics\s*\(\s*const\s+rdpq_font_t\s*\*\s*\w+\s*,"
+        r"\s*uint32_t\s+\w+\s*,\s*rdpq_font_gmetrics_t\s*\*\s*\w+\s*\)",
+        header,
+    ), f"{RDPQ_FONT_HEADER} does not declare rdpq_font_get_glyph_metrics"
+    assert re.search(r"float\s+xadvance\s*;", header), (
+        f"{RDPQ_FONT_HEADER}'s glyph metrics carry no float advance to read"
+    )
+    assert re.search(r"int8_t\s+y0\s*;", header) and re.search(r"int8_t\s+y1\s*;", header), (
+        f"{RDPQ_FONT_HEADER}'s glyph metrics carry no bounding-box rows to read a "
+        "height from"
+    )
+
+    assert _define_number(_MAIN_C, "STARS_PANEL_FONT_ID", ROM_MAIN) == 2, (
+        "rom/main.c does not name the panel font's slot as 2, the slot "
+        "docs/specs/N64P-11-prd.yaml EPIC-3's font loading contract names"
+    )
+    assert _define_number(_MAIN_C, "STARS_FONT_ID", ROM_MAIN) == 1, (
+        "rom/main.c moved the debug font's slot off 1, the value "
+        "FONT_BUILTIN_DEBUG_MONO names, so the set-time and tonight layouts the "
+        "earlier tickets pinned would draw with another font"
+    )
+
+    code = _strip_c_comments(_MAIN_C)
+    assert re.search(r"^static float g_panel_glyph_advance_px;", code, re.M), (
+        "rom/main.c keeps no file-scope static for the panel font's glyph advance"
+    )
+    assert re.search(r"^static float g_panel_glyph_height_px;", code, re.M), (
+        "rom/main.c keeps no file-scope static for the panel font's glyph height"
+    )
+
+    body = _strip_c_comments(_main_body())
+    load_matches = list(re.finditer(r"rdpq_font_load\s*\(\s*\"([^\"]+)\"\s*\)", body))
+    assert [match.group(1) for match in load_matches] == ["rom:/DejaVuSansMono.font64"], (
+        f"rom/main.c's main() loads {[match.group(1) for match in load_matches]} with "
+        "rdpq_font_load, not exactly the one panel font path: a second load or "
+        "another path is a font the boot sequence never registered, and the debug "
+        "font's own load goes through rdpq_font_load_builtin, not through this one"
+    )
+    load_at = load_matches[0].start()
+    assert body.index("dfs_init") < load_at, (
+        "rom/main.c loads the panel font before the dfs_init call that mounts it: "
+        "the \"rom:/\" prefix the path resolves through is attached by dfs_init "
+        "(/opt/libdragon-src/src/dragonfs.c), so a load ahead of the mount cannot "
+        "find the file and the ROM asserts at boot instead of drawing"
+    )
+    null_check = re.search(
+        r"if\s*\(\s*(\w+)\s*==\s*NULL\s*\)\s*\{\s*fail\s*\(\s*\"[^\"]+\"\s*,\s*\"[^\"]+\"\s*\)\s*;\s*\}",
+        body[load_at:],
+    )
+    assert null_check is not None, (
+        "rom/main.c does not check the panel font load against NULL and stop through "
+        "fail() with a named headline and detail, so a missing or unreadable "
+        "DejaVuSansMono.font64 would register NULL and draw nothing"
+    )
+    register = re.search(
+        rf"rdpq_text_register_font\s*\(\s*STARS_PANEL_FONT_ID\s*,\s*{null_check.group(1)}\s*\)\s*;",
+        body,
+    )
+    assert register is not None, (
+        "rom/main.c does not register the loaded panel font in the STARS_PANEL_FONT_ID "
+        "slot, so the panel's text asks for a font no boot sequence filled"
+    )
+    assert load_at < load_at + null_check.start() < register.start(), (
+        "rom/main.c does not load, then NULL-check, then register the panel font in "
+        "that order, so a NULL could be registered or drawn before the stop"
+    )
+    assert len(re.findall(r"rdpq_font_load_builtin\s*\(", body)) == 1, (
+        "rom/main.c loads more than one builtin font, so the debug font is no longer "
+        "the only fallback-shaped load and the panel slot's NULL stop is no longer "
+        "the only stop a failed panel load meets"
+    )
+
+    metrics = re.search(
+        r"rdpq_font_get_glyph_metrics\s*\(\s*(\w+)\s*,\s*('(?:[^'\\]|\\.)'|[0-9]+)\s*,"
+        r"\s*&(\w+)\s*\)",
+        body,
+    )
+    assert metrics is not None, (
+        "rom/main.c never reads the panel font's glyph metrics through "
+        "rdpq_font_get_glyph_metrics, so the readout box and the title-safe bounds "
+        "the later steps derive would fall back to the 6 x 8 debug-font constants"
+    )
+    assert metrics.group(1) == null_check.group(1), (
+        "rom/main.c reads the metrics of a font other than the one it NULL-checked "
+        "and registered"
+    )
+    assert body.index("rdpq_font_get_glyph_metrics") > register.start(), (
+        "rom/main.c reads the panel font's metrics before registering it, so the "
+        "read is not the right-after-the-load read the contract names"
+    )
+    assert re.search(
+        rf"{metrics.group(3)}\.xadvance", body
+    ), "rom/main.c does not take the glyph advance out of the metrics it read"
+    assert re.search(
+        rf"{metrics.group(3)}\.y1\s*-\s*{metrics.group(3)}\.y0", body
+    ), "rom/main.c does not take the glyph height out of the metrics' bounding box"
+    assert re.search(r"g_panel_glyph_advance_px\s*=\s*", body), (
+        "rom/main.c does not store the advance it read into the file-scope static"
+    )
+    assert re.search(r"g_panel_glyph_height_px\s*=\s*", body), (
+        "rom/main.c does not store the height it read into the file-scope static"
+    )
+
+    loop = _frame_loop()
+    for call in ("rdpq_font_load", "rdpq_font_get_glyph_metrics", "rdpq_text_register_font"):
+        assert call not in loop, (
+            f"rom/main.c's frame loop reaches {call}: the font and its metrics are "
+            "read once at boot, and a per-frame read is the work the contract "
+            "rules out"
+        )
+    loop_start = body.index("while (1) {")
+    assert body.index("rdpq_font_get_glyph_metrics") < loop_start, (
+        "rom/main.c reads the panel font's metrics inside or after the frame loop "
+        "rather than once at boot"
     )
 
 
@@ -1967,7 +2118,7 @@ def test_the_frame_loop_projects_through_the_cache_before_it_draws() -> None:
         "it includes the drawing it is meant to be timed against"
     )
     for order in ("rdpq_attach(surface, NULL)", "rdpq_set_mode_standard", "draw_constellations()",
-                  "rdpq_set_mode_fill", "draw_stars();", "draw_bodies();",
+                  "draw_horizon();", "rdpq_set_mode_fill", "draw_stars();", "draw_bodies();",
                   "rdpq_text_printf", "rdpq_detach_show"):
         assert order in loop, f"the frame loop no longer reaches {order}"
     for call in ("starfield_project_vector", "starfield_build_basis", "starfield_project",
@@ -2480,9 +2631,11 @@ def test_the_label_anchors_are_projected_only_in_the_cached_refresh() -> None:
 # What the source can be held to here, because no emulator runs in the host
 # gates:
 # * the stage walks all three tables in order and prints each row's own name
-#   through rdpq_text_printf with STARS_FONT_ID -- no second font registration
-#   anywhere in the file, and the g_bodies label column is exactly the seven
-#   body names, so a label printf exists for each of them;
+#   through rdpq_text_printf with STARS_FONT_ID -- the one registration the
+#   labels draw with, beside the panel font's own STARS_PANEL_FONT_ID slot that
+#   no label reaches (docs/specs/N64P-11-prd.yaml EPIC-3's second slot, pinned
+#   by the panel-font gate above), and the g_bodies label column is exactly the
+#   seven body names, so a label printf exists for each of them;
 # * every printf is reached only after the cached placement's visible-flag skip
 #   and the label-rectangle skip, the rectangle computed from the character
 #   count times the named glyph advance and height constants of
@@ -2520,7 +2673,10 @@ def test_draw_labels_walks_every_label_table_through_the_registered_font() -> No
     of the fixed night -- the 25 star proper names, the 88 constellation full names
     and the seven body names -- is drawn with the font STARS_FONT_ID main()
     registered, through rdpq_text_printf, at the cached placement of its anchor,
-    and no second font registration exists anywhere in the file.  The three tables
+    and the file's font registrations are exactly the two slots the boot sequence
+    names -- the debug font's STARS_FONT_ID and the panel font's
+    STARS_PANEL_FONT_ID -- so no third registration can steal the slot the labels
+    draw with.  The three tables
     are walked in order and each row's own name is the text printed, and the
     g_bodies label column is held to exactly the seven body names, so a label
     printf exists for each of Sun, Moon, Mercury, Venus, Mars, Jupiter and Saturn
@@ -2544,9 +2700,13 @@ def test_draw_labels_walks_every_label_table_through_the_registered_font() -> No
         )
 
     code = _strip_c_comments(_MAIN_C)
-    assert len(re.findall(r"rdpq_text_register_font\s*\(", code)) == 1, (
-        "rom/main.c registers more than one font, so the labels are not drawn with "
-        "the one STARS_FONT_ID registration the readout uses"
+    registrations = re.findall(r"rdpq_text_register_font\s*\(\s*(\w+)\s*,", code)
+    assert registrations == ["STARS_FONT_ID", "STARS_PANEL_FONT_ID"], (
+        f"rom/main.c registers the fonts {registrations}, not the debug font's "
+        "STARS_FONT_ID slot beside the panel font's STARS_PANEL_FONT_ID slot in "
+        "that order: the labels are drawn with the STARS_FONT_ID registration the "
+        "readout uses, and a third registration or a swapped order is a slot the "
+        "label stage does not draw with"
     )
 
     rows = _BODY_TABLE_ROW.findall(_body_marker_table_block())
@@ -2608,7 +2768,7 @@ def test_label_rectangle_sits_above_the_baseline_it_is_printed_at() -> None:
     yoff, so a label's glyph rectangle is the band STARFIELD_GLYPH_HEIGHT_PX
     *above* the anchor, y - STARFIELD_GLYPH_HEIGHT_PX .. y -- not the band below
     it.  A label anchored just past the reserved rectangle's bottom bound (y in
-    [42, 50) at x < 120) therefore reaches into the readout's band with its glyph
+    [53, 61) at x < 122) therefore reaches into the readout's band with its glyph
     tops even though its anchor is outside the rectangle the placement rule
     skips; the helper has to test that top edge against
     STARFIELD_LABEL_RESERVED_MAX_Y for the skip to catch it."""
@@ -2630,7 +2790,7 @@ def test_label_rectangle_sits_above_the_baseline_it_is_printed_at() -> None:
     assert re.search(r"(?<![\w.])y\s*<\s*STARFIELD_LABEL_RESERVED_MAX_Y\b", helper) is None, (
         "label_rectangle_over_readout still compares the baseline y itself against "
         "the reserved rectangle's bottom bound -- the below-the-anchor model that "
-        "lets a label anchored at y 42..49 print glyphs over the readout"
+        "lets a label anchored at y 53..60 print glyphs over the readout"
     )
     assert re.search(r"\by\s*>\s*0\.0f\b", helper), (
         "label_rectangle_over_readout does not keep the rectangle's far edge clear "
@@ -4673,71 +4833,107 @@ def test_the_rtc_path_fills_g_time_through_the_library_jd_entry_points() -> None
 
 
 def test_the_frame_loop_prints_the_applied_instant_readout_the_prd_names() -> None:
-    """docs/specs/N64P-7-prd.yaml US-1 and docs/specs/N64P-8-prd.yaml EPIC-1 /
-    US-1: the applied local date, time, offset and DST state are readable on
-    screen in one short line, the line names the source -- the hardware source
-    (joybus, dd or bb) when rtc_init() applied a reading, "fixed" when the
-    fallback did -- and the N64P-8 ticket extends that same line with the
-    speed tag the shoulder ladder is at: the rung's speed printed out of
-    skytime_speed_steps itself, never a duplicated literal list of the rungs,
-    and the date and time fields are the applied instant's civil reading, the
-    struct sky_local_time sky_local_time_from_jd fills from g_time.jd and the
-    session UTC offset, refreshed wherever the applied instant changes -- a
-    clamped instant keeping the reading of the bound it stuck at.  The line
-    prints inside the reserved readout band below the frame-time readout,
-    which stays the last text written (docs/specs/N64P-6-prd.yaml US-6's
-    decision), with no second text block, and the hardware names come from
-    time_source_name's mapping of rtc.h's three hardware sources."""
+    """docs/specs/N64P-11-prd.yaml US-6 with docs/specs/N64P-7-prd.yaml US-1
+    and docs/specs/N64P-8-prd.yaml EPIC-1 / US-1 as the N64P-11-10 Decision
+    narrows them: the applied instant's date, time and offset print on one line
+    with the panel font at the title-safe position main() derives -- the title-
+    safe margin across, the margin plus one loaded glyph height down, the second
+    line one glyph height below the first -- and verified at boot through
+    starfield_text_inside_bounds against the widest line either format prints,
+    because the title-safe area is 256 px wide and the one line US-1 and the
+    N64P-8 speed tag named together print 33 characters and more, so the source
+    name, the DST state, the speed tag and the units -- the offset's hour mark
+    and the frame line's ms, which the uppercase-only panel charset
+    (data/fonts/panel-charset.txt) cannot carry and rdpq would skip silently --
+    stay on the boot's "stage: time source" line, the set-time screen's fields
+    and README's frame-time section.  The date and time fields are
+    the applied instant's civil reading, the struct sky_local_time
+    sky_local_time_from_jd fills from g_time.jd and the session UTC offset,
+    refreshed wherever the applied instant changes -- a clamped instant keeping
+    the reading of the bound it stuck at -- and the line stays the frame's last
+    text written (docs/specs/N64P-6-prd.yaml US-6's decision), with no second
+    text block."""
     loop = _frame_loop()
     readouts = [
         match for match in re.finditer(
-            r'rdpq_text_printf\(\s*NULL,\s*STARS_FONT_ID,\s*(\d+),\s*(\d+),\s*"([^"]*)"',
+            r'rdpq_text_printf\(\s*NULL,\s*STARS_PANEL_FONT_ID,\s*'
+            r'\(int\)readout_x,\s*\(int\)readout_(?P<line>\w+),\s*"([^"]*)"',
             loop)
-        if "%04d-%02d-%02d" in match.group(3)
+        if "%04d-%02d-%02d" in match.group(2)
     ]
     assert len(readouts) == 1, (
         f"the frame loop prints {len(readouts)} date-carrying readout lines: the PRD "
-        "asks for the applied instant in one short line, and the N64P-8 speed tag "
-        "rides that line rather than a second text block"
+        "asks for the applied instant in one line at the derived title-safe "
+        "position, and no second text block carries what it drops"
     )
     match = readouts[0]
-    x, y, fmt = int(match.group(1)), int(match.group(2)), match.group(3)
-    assert (x, y) == (8, 24), (
-        f"the time-source readout prints at ({x}, {y}), not the (8, 24) below the "
-        "frame-time readout and inside the reserved rectangle src/render/starfield.h "
-        "declares that the N64P-6 clearance gate holds every literal position to"
+    assert match.group("line") == "instant_y", (
+        f"the date-carrying readout prints on the {match.group('line')} line, not "
+        "the applied-instant line the derivation names"
     )
-    bound = _define_number(STARFIELD_H.read_text(encoding="utf-8"),
-                           "STARFIELD_LABEL_RESERVED_MAX_Y", STARFIELD_H)
-    assert y < bound, (
-        f"the readout's baseline {y} is not inside the band below y {bound:g} the "
-        "reserved readout rectangle's STARFIELD_LABEL_RESERVED_MAX_Y pins, so the "
-        "N64P-8 speed tag would push the line out of the readout band"
-    )
-    for token in ("%04d-%02d-%02d", "%02d:%02d", "%+.0f"):
-        assert token in fmt, (
-            f"the readout's format {fmt!r} does not carry {token}, so the applied "
-            "instant is not fully on screen"
-        )
-    assert "%.0f" in fmt, (
-        f"the readout's format {fmt!r} carries no float tag field, so the speed tag "
-        "is not printed from the ladder table's own float rungs"
-    )
-    assert fmt.count("%s") == 2, (
-        f"the readout's format {fmt!r} carries {fmt.count('%s')} name fields, not the "
-        "two US-1 names the source and the DST state are printed under: the speed "
-        "tag is a float field of skytime_speed_steps, never a third name"
+    fmt = match.group(2)
+    assert fmt == "%04d-%02d-%02d %02d:%02d %+.0f", (
+        f"the readout's format {fmt!r} is not the date, time and offset the "
+        "title-safe area can carry in the uppercase-only panel charset: every "
+        "field the line drops would push the rectangle past column 288, and a "
+        "unit mark the charset does not carry would print as nothing at all"
     )
     arguments = loop[match.end():match.end() + 500]
-    for state in ("g_time_source_name",
-                  "g_readout_local.year", "g_readout_local.month",
-                  "g_readout_local.day", "g_readout_local.hour", "g_readout_local.minute",
-                  "g_applied_offset_hours", "g_applied_dst", '"DST"', '"STD"',
-                  "skytime_speed_steps[g_time_speed_index]"):
+    for state in ("g_readout_local.year", "g_readout_local.month",
+                  "g_readout_local.day", "g_readout_local.hour",
+                  "g_readout_local.minute", "g_applied_offset_hours"):
         assert state in arguments, (
             f"the readout's arguments do not carry {state}, so the line does not name "
             "what the PRD's US-1 asks to be readable on screen"
         )
+    for dropped in ("g_time_source_name", "g_applied_dst", "skytime_speed_steps"):
+        assert dropped not in arguments, (
+            f"the readout's arguments carry {dropped}, which the title-safe area "
+            "cannot hold on the line: the field belongs to the boot's stage log "
+            "and the set-time screen, not to this line"
+        )
+
+    code = _strip_c_comments(_MAIN_C)
+    main_body = code[code.index("int main(void)"):]
+    assert re.search(r"readout_x\s*=\s*STARFIELD_TITLE_SAFE_MARGIN_X\s*;", main_body), (
+        "main() does not take the readout's column from the header's title-safe "
+        "margin, so the position is laid out by hand"
+    )
+    assert re.search(
+        r"readout_instant_y\s*=\s*STARFIELD_TITLE_SAFE_MARGIN_Y\s*\+\s*"
+        r"g_panel_glyph_height_px\s*;", main_body), (
+        "main() does not derive the first readout baseline from the title-safe "
+        "margin plus the loaded glyph height, so the glyph tops are not flush "
+        "with the safe bound's top"
+    )
+    assert re.search(
+        r"readout_frame_y\s*=\s*readout_instant_y\s*\+\s*g_panel_glyph_height_px\s*;",
+        main_body), (
+        "main() does not stack the frame-time line one loaded glyph height below "
+        "the applied-instant line, so the two lines are not the bbox pitch"
+    )
+    assert _define_number(_MAIN_C, "READOUT_INSTANT_MAX_CHARS", ROM_MAIN) == 21, (
+        "the applied-instant line is not verified at 21 characters, the width the "
+        "band was recorded at while the line carried its hour mark (the format "
+        "without it prints at most 20)"
+    )
+    assert _define_number(_MAIN_C, "READOUT_FRAME_MAX_CHARS", ROM_MAIN) == 9, (
+        "the frame-time line is not verified at 9 characters, the width the band "
+        "was recorded at while the line carried its ms (the format without them "
+        "prints at most 6)"
+    )
+    assert re.search(
+        r"if\s*\(\s*!\s*starfield_text_inside_bounds\(\s*readout_x,\s*"
+        r"readout_instant_y,\s*READOUT_INSTANT_MAX_CHARS,\s*"
+        r"g_panel_glyph_advance_px,\s*g_panel_glyph_height_px\s*\)\s*\|\|\s*!\s*"
+        r"starfield_text_inside_bounds\(\s*readout_x,\s*readout_frame_y,\s*"
+        r"READOUT_FRAME_MAX_CHARS,\s*g_panel_glyph_advance_px,\s*"
+        r"g_panel_glyph_height_px\s*\)\s*\)\s*\{\s*fail\(", main_body, re.S), (
+        "main() does not verify both derived readout placements through "
+        "starfield_text_inside_bounds against the widest lines and stop the ROM "
+        "through fail() when a font's metrics would put a line out of the "
+        "title-safe area"
+    )
 
     refresh = _function_body("readout_local_refresh")
     assert re.search(
@@ -4776,11 +4972,17 @@ def test_the_frame_loop_prints_the_applied_instant_readout_the_prd_names() -> No
         "over it with no later text to win the collision"
     )
     frame_time = re.search(
-        r'rdpq_text_printf\(\s*NULL,\s*STARS_FONT_ID,\s*8,\s*12,\s*"%', loop)
+        r'rdpq_text_printf\(\s*NULL,\s*STARS_PANEL_FONT_ID,\s*'
+        r'\(int\)readout_x,\s*\(int\)readout_frame_y,\s*"([^"]*)"', loop)
     assert frame_time is not None and frame_time.start() > match.start(), (
         "the frame-time readout is no longer the last text written after the "
         "time-source line, so the N64P-6 US-6 decision that the readout wins any "
         "residual collision with a label no longer holds"
+    )
+    assert frame_time.group(1) == "%.1f", (
+        f"the frame-time line's format {frame_time.group(1)!r} carries unit "
+        "characters the panel charset does not hold: rdpq would skip them and the "
+        "line would print a number with no mark and a hole where the ms were"
     )
     assert match.start() < loop.index("rdpq_detach_show();"), (
         "the time-source readout prints after the surface is handed over"
@@ -5351,7 +5553,9 @@ def test_the_set_time_screen_shows_the_edited_fields_offset_and_dst() -> None:
         "the set-time screen prints before the label stage, so a label can land "
         "over it with no later text to win the collision"
     )
-    readout = re.search(r'rdpq_text_printf\(\s*NULL,\s*STARS_FONT_ID,\s*8,\s*24,', loop)
+    readout = re.search(
+        r'rdpq_text_printf\(\s*NULL,\s*STARS_PANEL_FONT_ID,\s*'
+        r'\(int\)readout_x,\s*\(int\)readout_instant_y,', loop)
     assert readout is not None, "the frame loop prints no time-source readout at all"
     assert call.end() < readout.start(), (
         "the set-time screen prints after the time-source readout, so the readout "
@@ -5720,8 +5924,11 @@ def test_the_tonight_panel_draws_the_cursor_row_and_the_empty_list_reason() -> N
         "the tonight panel prints before the label stage, so a label can land "
         "over it with no later text to win the collision"
     )
-    for readout in (r'rdpq_text_printf\(\s*NULL,\s*STARS_FONT_ID,\s*8,\s*24,',
-                    r'rdpq_text_printf\(\s*NULL,\s*STARS_FONT_ID,\s*8,\s*12,'):
+    for readout in (
+            r'rdpq_text_printf\(\s*NULL,\s*STARS_PANEL_FONT_ID,\s*'
+            r'\(int\)readout_x,\s*\(int\)readout_instant_y,',
+            r'rdpq_text_printf\(\s*NULL,\s*STARS_PANEL_FONT_ID,\s*'
+            r'\(int\)readout_x,\s*\(int\)readout_frame_y,'):
         found = re.search(readout, loop)
         assert found is not None, "the frame loop prints no readout line at all"
         assert call.end() < found.start(), (
@@ -6925,4 +7132,838 @@ def test_the_running_frame_rotates_the_frozen_vectors_instead_of_recomputing_pla
                 f"the {stage} draw stage reaches {entry}: the draw stages read "
                 "the cached screen table and recompute no place"
             )
+
+
+# ---------------------------------------------------------------------------
+# The horizon cache (docs/specs/N64P-11-prd.yaml EPIC-1: "Cache the horizon per
+# view in rom/main.c beside the existing cached tables, rebuilt only when the
+# view stamp changes in view_cache_refresh").
+#
+# What the ticket's acceptance criteria turn into source rules: g_horizon is a
+# file-scope static declared before main(), like every other cached table, so
+# the frame loop allocates nothing and the record carries from frame to frame;
+# the one rebuild is starfield_horizon_line(&g_basis, &g_horizon) inside
+# view_cache_refresh behind the stamp's early exit and before the stamp moves,
+# the same guard the other tables rebuild under; and the frame loop never
+# reaches the entry point at all, so a frame that looks where the previous
+# frame looked rebuilds no horizon -- the drawing stage reads the cached line
+# the way it reads the cached star and segment positions.
+# ---------------------------------------------------------------------------
+
+def test_the_horizon_cache_is_a_file_scope_static_declared_before_main() -> None:
+    """One horizon record at file scope, beside the cached tables: the line is
+    frame-to-frame state like the screens and the stamp, and a record that lived
+    in a local of the frame loop would be rebuilt empty every frame -- or, worse,
+    not at all, since the entry point writes through a caller-provided pointer."""
+    main_at = _MAIN_C.index("int main(void)")
+    declaration = re.search(r"^static\s+struct\s+star_horizon\s+g_horizon\s*;", _MAIN_C, re.M)
+    assert declaration is not None, (
+        "rom/main.c declares no file-scope static struct star_horizon g_horizon, so it "
+        "has no cached horizon record beside the star, body and segment tables"
+    )
+    assert declaration.start() < main_at, "g_horizon is declared inside main()"
+    assert re.search(r"\bstruct\s+star_horizon\s+g_horizon\b", _MAIN_C[main_at:]) is None, (
+        "g_horizon is also a local of main(), which would reset the cached line every frame"
+    )
+
+
+def test_the_horizon_is_rebuilt_in_view_cache_refresh_under_the_stamp_guard() -> None:
+    """The rebuild is the one behind the stamp's early exit: the entry point is
+    called with the frame's basis and the cached record, after the reuse path has
+    returned and before the stamp records the view, so a frame whose look direction
+    did not move keeps the line its last rebuild computed and a frame that moved
+    rebuilds it in the same frame it moved -- the same guard the other tables
+    rebuild under, with no second stamp and no second validity flag."""
+    body = _view_cache_body()
+
+    call = re.search(r"starfield_horizon_line\(\s*&g_basis,\s*&g_horizon\s*\)\s*;", body)
+    assert call is not None, (
+        "view_cache_refresh does not call starfield_horizon_line(&g_basis, &g_horizon), "
+        "so a cache miss does not rebuild the horizon line from the frame's basis"
+    )
+    assert (body.index("return;") < body.index("starfield_build_basis")
+            < call.start() < body.index("g_view_stamp = g_view;")), (
+        "the horizon call is not behind the stamp's early exit and before the stamp "
+        "moves, so a reused cache still rebuilds the line or a rebuilt one is not "
+        "recorded for the view it was built from"
+    )
+
+    code = _strip_c_comments(_MAIN_C)
+    assert len(re.findall(r"\bstarfield_horizon_line\s*\(", code)) == 1, (
+        "rom/main.c reaches starfield_horizon_line more than once: the cached-table "
+        "rebuild path is view_cache_refresh alone, and a second call site would be a "
+        "rebuild path outside the stamp guard"
+    )
+
+
+def test_the_frame_loop_never_calls_the_horizon_entry_point() -> None:
+    """The steady-state frame reads the cached line and projects nothing: no
+    starfield_horizon_line between the surface attach and the show -- the band the
+    drawing stages run in -- and none anywhere in the frame loop, so the horizon
+    costs one rebuild per view and not one pass per frame (docs/specs/N64P-9-prd.yaml's
+    cached-view rule the horizon cache reuses)."""
+    loop = _frame_loop()
+
+    attach = loop.index("rdpq_attach(surface, NULL)")
+    detach = loop.index("rdpq_detach_show")
+    band = loop[attach:detach]
+    assert re.search(r"\bstarfield_horizon_line\s*\(", band) is None, (
+        "the frame loop calls starfield_horizon_line between rdpq_attach and "
+        "rdpq_detach_show: the horizon is projected per frame instead of read "
+        "from the cache view_cache_refresh keeps"
+    )
+    assert re.search(r"\bstarfield_horizon_line\s*\(", loop) is None, (
+        "the frame loop reaches starfield_horizon_line at all, so the horizon "
+        "cache has a second rebuild path outside view_cache_refresh"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The horizon draw stage (docs/specs/N64P-11-prd.yaml EPIC-1 / US-2 "The horizon
+# draws with a dark ground fill below it"): the cached line's draw stage, in the
+# standard-mode line band between the constellation lines and the fill mode the
+# stars need, queuing nothing when the cached horizon reports not visible, filling
+# the frame area below the line with scanline quads in a triple the smoke checker
+# still counts as black, and drawing the line itself as N64P-5's thin quad at the
+# existing dim band.
+#
+# What the source can be held to here, because no emulator runs in the host gates:
+# * the queue gate is the cached record's own visible flag, read before any RDP
+#   call of the stage, so a straight-up or straight-down view -- and every view
+#   that leaves the horizon wholly off the screen -- queues no line and no fill;
+# * the stage sits between draw_constellations() and rdpq_set_mode_fill in the
+#   frame loop, so the ground fill lands over the clear and under the stars, and
+#   the line quad lands over the fill it bounds;
+# * the ground triple is three named components whose Rec.601 luma -- the luma
+#   tools/check_screenshot.py counts with, under the weights that file already
+#   uses -- sits below its BLACK_LUMINANCE_MAX, so the filled ground still counts
+#   as black and MAX_NONBLACK_FRACTION is unchanged;
+# * the horizon line is the two-triangle TRIFMT_FILL thin quad N64P-5 builds, at
+#   STARS_LINE_HALF_WIDTH and in the existing STARS_LINE_R/G/B dim band, queued
+#   after the fill's own primitive colour;
+# * the stage reads the cached record and projects nothing, changes no RDP mode
+#   of its own, and allocates nothing.
+# ---------------------------------------------------------------------------
+
+def test_draw_horizon_queues_nothing_unless_the_cached_horizon_is_visible() -> None:
+    """The queue gate is the cached record's visible flag, read before any RDP call
+    of the stage: starfield_horizon_line reports visible 0 for the straight-up and
+    straight-down views and for every view that leaves the horizon wholly off the
+    screen, and US-2's "Nothing is queued when the horizon reports visible 0" makes
+    those frames draw no line and no fill -- the pre-horizon frame.  The stage is in
+    the standard-mode line band: draw_constellations(), draw_horizon(),
+    rdpq_set_mode_fill, in that order every frame, so the fill mode the stars need
+    is restored after it and the ground never covers a star."""
+    body = _function_body("draw_horizon")
+
+    gate = re.search(r"if\s*\(\s*!\s*g_horizon\.visible\s*\)\s*\{\s*return;\s*\}", body)
+    assert gate is not None, (
+        "draw_horizon does not gate on the cached horizon's visible flag, so a view "
+        "whose horizon is off the screen still queues a ground fill and a line"
+    )
+    first_rdpq = min(body.index(token)
+                     for token in ("rdpq_mode_combiner", "rdpq_set_prim_color",
+                                   "rdpq_fill_rectangle", "rdpq_triangle"))
+    assert gate.start() < first_rdpq, (
+        "draw_horizon reaches the RDP before the visible gate, so the gate is not a "
+        "gate on the queue"
+    )
+
+    loop = _frame_loop()
+    positions = [loop.index("draw_constellations()"), loop.index("draw_horizon();"),
+                 loop.index("rdpq_set_mode_fill")]
+    assert positions == sorted(positions), (
+        "draw_horizon is not called in the standard-mode line band between the "
+        f"constellation lines and the fill mode the stars need: {positions}"
+    )
+    assert len(re.findall(r"draw_horizon\s*\(\s*\)\s*;", loop)) == 1, (
+        "the frame loop queues the horizon stage more than once per frame"
+    )
+
+    for call in ("starfield_horizon_line", "starfield_build_basis", "starfield_project",
+                 "starfield_project_vector", "starfield_project_segment_vector",
+                 "view_cache_refresh", "sinf", "cosf", "tanf", "atan2f", "sqrtf"):
+        assert re.search(rf"\b{call}\s*\(", body) is None, (
+            f"draw_horizon calls {call}: the horizon stage re-does projection or "
+            "trigonometry the cached record and the quad's one sky_sqrtf already "
+            "cover"
+        )
+    assert re.search(r"\bdouble\b", body) is None, (
+        "draw_horizon does line geometry in double precision, which the AGENTS.md "
+        "on-console rule and the single-precision render layers rule out"
+    )
+    assert re.search(r"\b(malloc|calloc|realloc|alloca)\s*\(", body) is None, (
+        "draw_horizon allocates at draw time instead of reading the static cache"
+    )
+    assert re.search(r"\brdpq_set_mode", body) is None, (
+        "draw_horizon changes the RDP mode itself: the standard mode the stage needs "
+        "is the frame loop's line band, and fill mode is restored there before "
+        "draw_stars"
+    )
+
+
+def test_the_ground_fill_is_named_and_counts_as_black_under_the_smoke_checker() -> None:
+    """US-2's ground rule: the fill's Rec.601 luma -- the luma
+    tools/check_screenshot.py counts with, under the very weights that file already
+    uses -- sits below its BLACK_LUMINANCE_MAX, so the filled ground still counts as
+    black and MAX_NONBLACK_FRACTION is unchanged when the horizon stage lands.  The
+    triple is three named components rather than a literal in the middle of the draw
+    stage, and the stage fills with them through the primitive colour the flat
+    combiner writes out, as rdpq_fill_rectangle scanline quads -- not with
+    rdpq_attach_clear and not in a mode of its own."""
+    channels = (
+        _define_number(_MAIN_C, "HORIZON_GROUND_R", ROM_MAIN),
+        _define_number(_MAIN_C, "HORIZON_GROUND_G", ROM_MAIN),
+        _define_number(_MAIN_C, "HORIZON_GROUND_B", ROM_MAIN),
+    )
+    assert all(channel == int(channel) for channel in channels), (
+        f"the ground channels {channels} are not whole 0..255 colour channel values"
+    )
+    black_max = float(screenshot_checker.BLACK_LUMINANCE_MAX)
+    luma = sum(value * weight
+               for value, weight in zip(channels, screenshot_checker.LUMA_WEIGHTS,
+                                        strict=True))
+    assert luma < black_max, (
+        f"the ground fill's Rec.601 luma {luma:.2f} reaches the {black_max} "
+        "BLACK_LUMINANCE_MAX the smoke checker counts as black, so the filled ground "
+        "would stop counting as sky and MAX_NONBLACK_FRACTION would move"
+    )
+
+    body = _function_body("draw_horizon")
+    assert re.search(
+        r"rdpq_set_prim_color\s*\(\s*RGBA32\s*\(\s*HORIZON_GROUND_R,\s*HORIZON_GROUND_G,\s*"
+        r"HORIZON_GROUND_B,\s*255\s*\)\s*\)\s*;",
+        body,
+    ), (
+        "draw_horizon does not set the ground's primitive colour from the three named "
+        "components with an opaque alpha"
+    )
+    assert re.search(r"rdpq_fill_rectangle\s*\(", body), (
+        "draw_horizon does not fill the ground with rdpq_fill_rectangle scanline quads"
+    )
+    assert re.search(r"\brdpq_mode_combiner\s*\(\s*RDPQ_COMBINER_FLAT\s*\)\s*;", body), (
+        "draw_horizon does not set the flat combiner the fill rectangles and the line "
+        "quad need to come out as their primitive colour"
+    )
+    assert re.search(r"\brdpq_attach_clear\s*\(", body) is None, (
+        "draw_horizon clears with rdpq_attach_clear instead of filling the "
+        "below-line bands; the anti-pattern docs/specs/N64P-11-prd.yaml's US-2 "
+        "names (fail()'s error screen keeps its own clear, outside this stage)"
+    )
+
+
+def test_the_horizon_line_is_the_n64p5_thin_quad_in_the_stars_line_band() -> None:
+    """The horizon itself is drawn the way N64P-5 draws a segment -- the PRD's US-2
+    Decision: "draw the horizon itself with N64P-5's two-triangle thin quad at the
+    existing STARS_LINE_R/G/B band ... at 1 px width" -- so the horizon reads like a
+    constellation line rather than a new kind of stroke: the line pushed
+    STARS_LINE_HALF_WIDTH to either side of itself along its own normal, tiled from
+    its four corners by two TRIFMT_FILL triangles, in the existing dim band, and
+    queued after the ground fill's own primitive colour so the line reads on top of
+    the ground it bounds."""
+    body = _function_body("draw_horizon")
+
+    assert len(re.findall(r"rdpq_triangle\s*\(\s*&TRIFMT_FILL\s*,", body)) == 2, (
+        "draw_horizon does not queue the horizon as two TRIFMT_FILL triangles, the "
+        "thin quad N64P-5 builds for the line primitive rdpq does not have"
+    )
+    assert len(re.findall(r"rdpq_triangle\s*\(", body)) == 2, (
+        "draw_horizon queues more than the two triangles of one quad"
+    )
+    assert re.search(
+        r"rdpq_set_prim_color\s*\(\s*RGBA32\s*\(\s*STARS_LINE_R,\s*STARS_LINE_G,\s*"
+        r"STARS_LINE_B,\s*255\s*\)\s*\)\s*;",
+        body,
+    ), (
+        "draw_horizon does not draw the horizon line at the existing STARS_LINE_R/G/B "
+        "dim band the constellation lines use"
+    )
+    assert body.count("STARS_LINE_HALF_WIDTH") == 2, (
+        f"draw_horizon scales the line offset {body.count('STARS_LINE_HALF_WIDTH')} "
+        "times; the line is moved by the half width once in each of the two "
+        "perpendicular components, the 1 px width N64P-5 pins"
+    )
+    assert re.search(r"offset_x\s*=\s*\(\s*dy / length\s*\)\s*\*\s*STARS_LINE_HALF_WIDTH;",
+                     body) and re.search(
+        r"offset_y\s*=\s*\(\s*-dx / length\s*\)\s*\*\s*STARS_LINE_HALF_WIDTH;", body), (
+        "the horizon quad's edges are not the line moved by the half width along its "
+        "own normal, the way draw_constellations moves a segment"
+    )
+    assert re.search(r"if\s*\(\s*length <= 0\.0f\s*\)\s*\{\s*return;\s*\}", body), (
+        "draw_horizon divides the offset by a line length it never checks, so a "
+        "degenerate record is divided by zero"
+    )
+
+    ground_at = body.index("HORIZON_GROUND_R")
+    fills_at = body.index("rdpq_fill_rectangle")
+    line_at = body.index("STARS_LINE_R")
+    triangles_at = body.index("rdpq_triangle")
+    assert ground_at < fills_at < line_at < triangles_at, (
+        "draw_horizon does not queue the ground fill first, then the line's primitive "
+        "colour, then the line's triangles, so the horizon line is not queued over "
+        f"the ground it bounds: {ground_at} {fills_at} {line_at} {triangles_at}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The compass label cache and draw stage (docs/specs/N64P-11-prd.yaml EPIC-2 /
+# US-4: "Label N, NE, E, SE, S, SW, W and NW at their projected horizon
+# positions with the existing text drawing, hiding the ones off screen", the
+# whole pass "skipped wholly when the horizon is not visible").
+#
+# What the ticket's acceptance criteria turn into source rules:
+# * g_compass_screen is a file-scope static struct star_screen[8] declared
+#   before main(), one entry per 45-degree azimuth at altitude 0, like every
+#   other cached table, so the frame loop allocates nothing;
+# * the one rebuild is the starfield_compass_place loop inside
+#   view_cache_refresh behind the stamp's early exit and gated on the cached
+#   horizon's visible flag -- a compass point stands on the horizon, so a view
+#   that hides it hides all eight labels -- and the frame loop never reaches
+#   the placement entry point at all, so the pass costs eight projections per
+#   rebuilt view and zero per frame (the ticket's performance constraint);
+# * draw_compass_labels sits in the frame loop between draw_bodies() and the
+#   readout printfs, gates on g_horizon.visible before any printf, skips an
+#   entry whose cached placement is not visible or whose glyph rectangle
+#   reaches into the reserved readout rectangle (label_rectangle_over_readout,
+#   the clearance rule N64P-6 pinned), and prints each remaining entry with
+#   rdpq_text_printf under STARS_FONT_ID -- the 8x8 debug mono the labels are
+#   pinned to draw with, never the panel font, whose metrics would move the
+#   pinned placement maths -- with the name starfield_compass_direction's
+#   existing 45-degree buckets give for the slot's own azimuth, so no second
+#   name table exists (the PRD's US-3 rule).
+# ---------------------------------------------------------------------------
+
+def test_the_compass_cache_is_a_file_scope_static_declared_before_main() -> None:
+    """One compass placement slot per 45-degree azimuth at file scope, beside
+    the cached tables: the eight placements are frame-to-frame state like the
+    star and body screens, and a table that lived in a local of the frame loop
+    would be rebuilt empty every frame -- or, worse, not at all, since the
+    placement entry point writes through a caller-provided pointer."""
+    main_at = _MAIN_C.index("int main(void)")
+    declaration = re.search(
+        r"^static\s+struct\s+star_screen\s+g_compass_screen\s*\[\s*8\s*\]", _MAIN_C, re.M
+    )
+    assert declaration is not None, (
+        "rom/main.c declares no file-scope static struct star_screen "
+        "g_compass_screen[8], so it has no cached placement per compass azimuth "
+        "beside the star, body and segment tables"
+    )
+    assert declaration.start() < main_at, "g_compass_screen is declared inside main()"
+    assert re.search(r"\bstruct\s+star_screen\s+g_compass_screen\b", _MAIN_C[main_at:]) is None, (
+        "g_compass_screen is also a local of main(), which would reset the cached "
+        "placements every frame"
+    )
+
+
+def test_the_compass_table_is_rebuilt_in_view_cache_refresh_under_the_stamp_guard() -> None:
+    """The rebuild is the one behind the stamp's early exit: one
+    starfield_compass_place per 45-degree azimuth through the frame's basis
+    into the cached slot of the same index, after the reuse path has returned
+    and before the stamp records the view, with the character count the
+    placement's title-safe rule needs read from starfield_compass_direction's
+    buckets rather than a second table -- and gated on the cached horizon's
+    visible flag, because a compass point stands on the horizon: a view that
+    hides it hides all eight labels with it, and the stale slots the skip
+    leaves are never drawn, the draw stage gating on the same flag.  The
+    entry point is reached nowhere else: not a second time in the file, and
+    never in the frame loop, so the pass costs eight projections per rebuilt
+    view and zero per frame (docs/specs/N64P-11-prd.yaml's performance
+    constraint, the cached-view rule the other tables reuse)."""
+    body = _view_cache_body()
+
+    gate = re.search(r"if\s*\(\s*g_horizon\.visible\s*\)\s*\{", body)
+    assert gate is not None, (
+        "view_cache_refresh does not gate the compass rebuild on the cached "
+        "horizon's visible flag, so a view that hides the horizon still pays for "
+        "eight projections of labels it never draws"
+    )
+
+    walk = re.search(
+        r"for\s*\(\s*int i = 0;\s*i < 8;\s*i\+\+\s*\)\s*\{[^{}]*"
+        r"45\.0f\s*\*\s*\(float\)i",
+        body,
+    )
+    assert walk is not None, (
+        "view_cache_refresh does not walk the eight 45-degree azimuths from the "
+        "slot index, so the cached table is not one placement per compass point"
+    )
+
+    place = re.search(r"starfield_compass_place\([^;]*;", body)
+    assert place is not None, (
+        "view_cache_refresh does not call starfield_compass_place, so a cache "
+        "miss does not rebuild the compass placements from the frame's basis"
+    )
+    assert "&g_compass_screen[i]" in place.group(0), (
+        "the compass placement is not written into g_compass_screen[i], so the "
+        "cached slot the draw stage reads is never rebuilt"
+    )
+    assert "starfield_compass_direction" in place.group(0), (
+        "the compass placement's character count is not read from "
+        "starfield_compass_direction's buckets, so the ROM carries a second "
+        "name table or a guessed count (docs/specs/N64P-11-prd.yaml US-3)"
+    )
+
+    assert gate.start() < walk.start() < place.start(), (
+        "the compass rebuild is not inside the g_horizon.visible gate, so a "
+        "hidden horizon still projects all eight labels"
+    )
+    assert (body.index("return;") < body.index("starfield_build_basis")
+            < gate.start() < body.index("g_view_stamp = g_view;")), (
+        "the compass rebuild is not behind the stamp's early exit and before "
+        "the stamp moves, so a reused cache still rebuilds the placements or a "
+        "rebuilt one is not recorded for the view it was built from"
+    )
+
+    code = _strip_c_comments(_MAIN_C)
+    assert len(re.findall(r"\bstarfield_compass_place\s*\(", code)) == 1, (
+        "rom/main.c reaches starfield_compass_place more than once: the "
+        "cached-table rebuild path is view_cache_refresh alone, and a second "
+        "call site would be a rebuild path outside the stamp guard"
+    )
+
+    loop = _frame_loop()
+    assert re.search(r"\bstarfield_compass_place\s*\(", loop) is None, (
+        "the frame loop reaches starfield_compass_place at all, so the compass "
+        "placements are projected per frame instead of read from the cache "
+        "view_cache_refresh keeps"
+    )
+
+
+def test_draw_compass_labels_is_gated_on_the_horizon_and_prints_with_stars_font() -> None:
+    """docs/specs/N64P-11-prd.yaml US-4's criteria over the compass stage: the
+    whole pass is skipped when the cached horizon reports not visible, the gate
+    read before any printf of the stage; every printed label is one whose
+    cached placement the entry point reported visible -- behind the view, off
+    the screen, inside the reserved readout rectangle or past the title-safe
+    bounds, the cases the flag folds -- and whose own glyph rectangle the
+    clearance rule label_rectangle_over_readout keeps off the readout; and the
+    label prints through rdpq_text_printf with STARS_FONT_ID, the 8x8 debug
+    mono the labels are pinned to draw with (the PRD's Decision -- the panel
+    font's metrics would move the pinned placement maths), with the name
+    starfield_compass_direction's buckets give for the slot's own azimuth.
+    The stage projects nothing, does no trig, allocates nothing and changes no
+    RDP mode of its own."""
+    body = _function_body("draw_compass_labels")
+
+    gate = re.search(r"if\s*\(\s*!\s*g_horizon\.visible\s*\)\s*\{\s*return;\s*\}", body)
+    assert gate is not None, (
+        "draw_compass_labels does not gate on the cached horizon's visible "
+        "flag, so a view that hides the horizon still prints labels on it"
+    )
+    printf_at = body.index("rdpq_text_printf")
+    assert gate.start() < printf_at, (
+        "draw_compass_labels reaches rdpq_text_printf before the visible gate, "
+        "so the gate is not a gate on the pass"
+    )
+
+    walk = re.search(r"for\s*\(\s*int i = 0;\s*i < 8;\s*i\+\+\s*\)\s*\{", body)
+    assert walk is not None, (
+        "draw_compass_labels does not walk the eight compass slots, so the "
+        "labels are not drawn one per 45-degree azimuth"
+    )
+    stage = _brace_block(body, body.index("{", walk.start()))
+
+    assert re.search(r"const struct star_screen screen = g_compass_screen\[i\];", stage), (
+        "draw_compass_labels does not read the cached placement of "
+        "g_compass_screen[i], so the label is not drawn where "
+        "view_cache_refresh put it"
+    )
+    assert re.search(
+        r"starfield_compass_direction\(\s*45\.0f\s*\*\s*\(float\)i\s*\)", stage
+    ), (
+        "draw_compass_labels does not name the slot from "
+        "starfield_compass_direction's buckets at the slot's own azimuth, so "
+        "the label would carry a name of its own table or of another point"
+    )
+
+    visible_at = stage.index("if (!screen.visible)")
+    rectangle_at = stage.index("label_rectangle_over_readout")
+    stage_printf_at = stage.index("rdpq_text_printf")
+    assert visible_at < rectangle_at < stage_printf_at, (
+        "draw_compass_labels prints a label before the visible-flag skip or "
+        "before the label-rectangle skip, so a label can be drawn off screen, "
+        "over the reserved readout rectangle or over the frame-time readout"
+    )
+    assert stage.index("continue;", rectangle_at) < stage_printf_at, (
+        "draw_compass_labels does not skip the label when its rectangle "
+        "reaches into the reserved readout rectangle"
+    )
+
+    assert re.search(
+        r'rdpq_text_printf\(\s*NULL,\s*STARS_FONT_ID,\s*screen\.x,\s*screen\.y,\s*'
+        r'"%s",\s*name\s*\)\s*;',
+        stage,
+    ), (
+        "draw_compass_labels does not print the name through "
+        "rdpq_text_printf with STARS_FONT_ID at the cached placement, so the "
+        "label is not drawn with the one registered font"
+    )
+    assert "STARS_PANEL_FONT_ID" not in body, (
+        "draw_compass_labels draws with STARS_PANEL_FONT_ID: the panel font's "
+        "metrics move the pinned placement and clearance maths the PRD's "
+        "Decision keeps on the 8x8 debug mono"
+    )
+
+    for call in ("starfield_compass_place", "starfield_project", "starfield_project_vector",
+                 "starfield_project_segment_vector", "starfield_build_basis",
+                 "starfield_horizon_line", "starfield_label_place", "view_cache_refresh",
+                 "sinf", "cosf", "tanf", "atanf", "atan2f"):
+        assert re.search(rf"\b{call}\s*\(", body) is None, (
+            f"draw_compass_labels calls {call}: the compass stage re-does "
+            "projection or trigonometry the cached placements cover"
+        )
+    assert re.search(r"\bdouble\b", body) is None, (
+        "draw_compass_labels does label geometry in double precision, which "
+        "the AGENTS.md on-console rule and the single-precision render layers "
+        "rule out"
+    )
+    assert re.search(r"\b(malloc|calloc|realloc|alloca|free)\s*\(", body) is None, (
+        "draw_compass_labels allocates at draw time instead of reading the "
+        "static cache"
+    )
+    assert re.search(r"\brdpq_set_mode", body) is None, (
+        "draw_compass_labels changes the RDP mode itself: the fill mode the "
+        "text pass runs in is the frame loop's"
+    )
+
+
+def test_the_compass_stage_sits_between_the_bodies_and_the_readout() -> None:
+    """US-4's placement: the compass pass runs in the frame loop after
+    draw_bodies() and before the readout printfs -- beside the label stage,
+    inside the text stage's tick window -- so the readout is the last text
+    written and wins any residual collision with a compass label, and it runs
+    exactly once per frame."""
+    loop = _frame_loop()
+
+    positions = [loop.index("draw_bodies();"), loop.index("draw_compass_labels();"),
+                 loop.index("rdpq_text_printf")]
+    assert positions == sorted(positions), (
+        "draw_compass_labels is not called between draw_bodies() and the "
+        f"readout printfs: {positions}"
+    )
+    assert len(re.findall(r"draw_compass_labels\s*\(\s*\)\s*;", loop)) == 1, (
+        "the frame loop queues the compass stage more than once per frame"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The info panel's D-down toggle (docs/specs/N64P-11-prd.yaml EPIC-4 / US-7,
+# interview Q02): the hidden-by-default file-scope static, the UI_MODE_SKY-gated
+# pressed.d_down branch after the L/R time-rung branch in the pressed chain, the
+# transition edge joypad.h declares that makes one press one toggle, and the
+# set-time field step and tonight cursor step d_down branches the toggle leaves
+# untouched -- which is what makes D-down clash-free.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not JOYPAD_HEADER.is_file(), reason=f"{JOYPAD_HEADER} not installed")
+def test_the_info_panel_toggle_is_a_hidden_by_default_file_scope_static() -> None:
+    """US-7's first criterion at source level: the panel is hidden at boot, so
+    the default picture -- the one `make smoke` judges with no button pressed --
+    shows no extra text.  The state is frame-to-frame state like the other
+    toggles, so it is a file-scope static before main() carrying an explicit 0
+    initialiser, and no local of main() shadows it, which would reset the toggle
+    every frame and make D-down a button that does nothing."""
+    code = _strip_c_comments(_MAIN_C)
+    main_at = code.index("int main(void)")
+    found = re.search(r"^static\s+int\s+g_panel_on\s*=\s*0\s*;", code, re.M)
+    assert found is not None, (
+        "rom/main.c declares no file-scope int g_panel_on = 0, so the panel is "
+        "not hidden by default at boot"
+    )
+    assert found.start() < main_at, "g_panel_on is declared inside main()"
+    assert re.search(r"\bint\s+g_panel_on\b", code[main_at:]) is None, (
+        "g_panel_on is also a local of main(), which resets the toggle every frame"
+    )
+
+
+@pytest.mark.skipif(not JOYPAD_HEADER.is_file(), reason=f"{JOYPAD_HEADER} not installed")
+def test_d_down_toggles_the_panel_only_in_the_sky_view_after_the_ladder_branch() -> None:
+    """docs/specs/N64P-11-prd.yaml EPIC-4 / US-7 and interview Q02: D-down is
+    the info-panel toggle and is accepted only in UI_MODE_SKY, on the frame
+    loop's one joypad_get_buttons_pressed snapshot -- the transition edge the
+    header declares, so one press is one toggle and a held button does not
+    flicker.  The branch sits after the L/R time-rung branch in the pressed
+    chain and ahead of the mode blocks that follow it, and it leaves the D-pad's
+    two other jobs alone: the set-time field step (set_time_step_field(-1) under
+    UI_MODE_SET_TIME) and the tonight cursor walk (g_tonight_cursor++ plus
+    tonight_fit_cursor under UI_MODE_TONIGHT) keep their own d_down handling,
+    which is what makes D-down free in the sky view and clash-free overall."""
+    header = JOYPAD_HEADER.read_text(encoding="utf-8")
+    buttons = header[header.index("typedef union joypad_buttons_u"):]
+    buttons = buttons[:buttons.index("joypad_buttons_t;")]
+    assert re.search(r"unsigned\s+d_down\s*:\s*1\s*;", buttons), (
+        f"{JOYPAD_HEADER} no longer declares the d_down bit of joypad_buttons_t, "
+        "so the panel toggle has no pressed edge to condition on"
+    )
+
+    loop = _frame_loop()
+    assert len(re.findall(r"joypad_get_buttons_pressed\s*\(", loop)) == 1, (
+        "the frame loop reads the transition buttons more than once per frame, "
+        "so the panel toggle no longer shares the one snapshot the one-toggle-"
+        "per-press pattern is built on"
+    )
+    assert loop.index("joypad_get_buttons_pressed") < loop.index("if (pressed.d_down)"), (
+        "the panel toggle reads the pressed edge before the snapshot, so one "
+        "press would act on a frame that already reported the button as held"
+    )
+
+    shape = (r"if\s*\(\s*pressed\.d_down\s*\)\s*\{\s*"
+             r"if\s*\(\s*g_ui_mode\s*==\s*UI_MODE_SKY\s*\)\s*\{\s*"
+             r"g_panel_on\s*=\s*!\s*g_panel_on\s*;\s*\}\s*\}")
+    toggle = re.search(shape, loop)
+    assert toggle is not None, (
+        "the frame loop has no if (pressed.d_down) { if (g_ui_mode == "
+        "UI_MODE_SKY) { g_panel_on = !g_panel_on; } } branch, so D-down does "
+        "not toggle the panel in the sky view"
+    )
+    block = _brace_block(loop, loop.index("{", toggle.start()))
+    assert re.fullmatch(
+        r"\{\s*if\s*\(\s*g_ui_mode\s*==\s*UI_MODE_SKY\s*\)\s*\{\s*"
+        r"g_panel_on\s*=\s*!\s*g_panel_on\s*;\s*\}\s*\}",
+        block, re.S), (
+        f"the panel toggle branch is {block!r} rather than exactly the "
+        "UI_MODE_SKY-gated flip of g_panel_on, so one press does more or less "
+        "than toggle the panel"
+    )
+    assert len(re.findall(r"g_panel_on\s*=[^=]", loop)) == 1, (
+        "the frame loop writes g_panel_on more than once per frame, so one "
+        "press is not one toggle"
+    )
+
+    ladder_at = loop.index("if (pressed.l || pressed.r)")
+    ladder_brace = loop.index("{", ladder_at)
+    ladder_end = ladder_brace + len(_brace_block(loop, ladder_brace))
+    assert ladder_end <= toggle.start(), (
+        "the panel toggle branch does not sit after the L/R time-rung branch in "
+        "the pressed chain, where docs/specs/N64P-11-prd.yaml EPIC-4 places it"
+    )
+    assert loop[ladder_end:toggle.start()].strip() == "", (
+        "another statement sits between the L/R time-rung branch and the panel "
+        "toggle, so the toggle is not the branch the PRD places right after it"
+    )
+
+    set_time = re.search(
+        r"if\s*\(\s*g_ui_mode\s*==\s*UI_MODE_SET_TIME\s*\)\s*\{\s*"
+        r"if\s*\(\s*pressed\.d_left\s*\)", loop)
+    assert set_time is not None, (
+        "the frame loop has no set-time D-pad block at all, so the field step "
+        "the panel toggle must leave alone is gone"
+    )
+    set_time_block = _brace_block(loop, loop.index("{", set_time.start()))
+    assert re.search(
+        r"if\s*\(\s*pressed\.d_down\s*\)\s*\{\s*set_time_step_field\s*\(\s*-1\s*\)\s*;\s*\}",
+        set_time_block), (
+        "the set-time field step's d_down branch is no longer "
+        "set_time_step_field(-1): the panel toggle touched the editor it must "
+        "leave alone"
+    )
+    assert toggle.start() < set_time.start(), (
+        "the panel toggle branch does not sit ahead of the set-time D-pad block "
+        "in the pressed chain"
+    )
+
+    tonight_block = _tonight_dpad_block()
+    assert re.search(
+        r"if\s*\(\s*pressed\.d_down\s*\)\s*\{\s*g_tonight_cursor\+\+\s*;\s*"
+        r"tonight_fit_cursor\s*\(\s*\)\s*;\s*\}", tonight_block), (
+        "the tonight cursor step's d_down branch is no longer "
+        "g_tonight_cursor++ plus tonight_fit_cursor(): the panel toggle touched "
+        "the cursor walk it must leave alone"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The info panel's printfs (docs/specs/N64P-11-prd.yaml EPIC-4 / US-8): the
+# two lines the D-down state reveals -- the frame-time milliseconds line off
+# the existing stage tick windows and the render layer's direction line off
+# g_view -- gated on g_panel_on alone, printed with the panel font in the
+# band main() derives below the readouts, and the panel's timing held to the
+# stage windows and the formatter alone.
+# ---------------------------------------------------------------------------
+
+
+def test_the_info_panel_prints_the_frame_time_and_direction_when_shown() -> None:
+    """US-8's first two criteria at source level: when g_panel_on is set the
+    frame loop prints exactly two panel-font lines just below the readouts --
+    the frame-time milliseconds line and the direction line the render layer's
+    formatter writes -- and neither line reaches for a timing source beyond
+    the existing stage tick windows.  The ms line's value is the frame's total
+    window through TICKS_TO_MS, the tick-to-milliseconds the stage log's
+    total_ms and README's frame-time table use, cast to the float the existing
+    "%.1f" format takes: no new clock or timing API and no per-frame maths
+    beyond that cast, and no unit mark, because the panel charset is
+    uppercase-only and rdpq_text_printf skips a glyph the font does not carry
+    (the N64P-11-10 Decision keeps the units off every panel-font line).  The
+    direction line is starfield_view_readout of g_view written into a buffer
+    the formatter's own STARFIELD_READOUT_MAX_BYTES contract guards and
+    printed as one "%s" string -- the ticket's 'S 180 / 30' form the render
+    harness holds at exact-string equality -- so no formatting maths happens
+    in the frame loop at all.  The block sits inside the text stage's tick
+    window, after the compass pass and before the two screens and the readouts:
+    the screens' opaque panels cover the panel's text while either is open and
+    the readout stays the last text written."""
+    loop = _frame_loop()
+
+    gates = list(re.finditer(r"if\s*\(\s*g_panel_on\s*\)\s*\{", loop))
+    assert len(gates) == 1, (
+        f"the frame loop has {len(gates)} if (g_panel_on) branches: the panel's "
+        "two printfs hang off the one toggle state in one block, so the default "
+        "picture -- which presses no button -- shows no panel text"
+    )
+    gate = gates[0]
+    block = _brace_block(loop, loop.index("{", gate.start()))
+
+    printfs = re.findall(r"rdpq_text_printf\s*\(", block)
+    assert len(printfs) == 2, (
+        f"the g_panel_on block prints {len(printfs)} lines: the panel is the "
+        "milliseconds line and the formatter's direction line, and no third "
+        "text hangs off the toggle"
+    )
+    assert len(re.findall(
+        r"rdpq_text_printf\(\s*NULL,\s*STARS_PANEL_FONT_ID,", block)) == 2, (
+        "the panel does not print both lines with STARS_PANEL_FONT_ID: the "
+        "panel font's metrics are what the derived baselines and the "
+        "title-safe verification were built for"
+    )
+    assert "g_readout_local" not in block and "%04d" not in block, (
+        "the panel's block carries the applied-instant readout's fields: the "
+        "date and time stay the always-on line, never folded into the panel "
+        "(the interview's non-goal)"
+    )
+
+    assert re.search(
+        r'rdpq_text_printf\(\s*NULL,\s*STARS_PANEL_FONT_ID,\s*\(int\)readout_x,\s*'
+        r'\(int\)panel_ms_y,\s*"%\.1f",\s*'
+        r'\(float\)TICKS_TO_MS\(\s*g_ticks_total\s*\)\s*\)', block), (
+        "the panel has no frame-time line printing (float)TICKS_TO_MS of "
+        'g_ticks_total with the existing "%.1f" format: the milliseconds come '
+        "from the frame's total stage window through the project's "
+        "tick-to-milliseconds, at the format the old debug-font frame line "
+        "used, and without the unit mark the uppercase-only charset cannot "
+        "carry -- a format naming it would print a number with a hole where "
+        "the unit was"
+    )
+    windows = re.findall(r"g_ticks_\w+", block)
+    assert windows == ["g_ticks_total"], (
+        f"the panel's block reads {windows} as its timing: the existing stage "
+        "tick windows are the panel's only timing source, and the frame time "
+        "is the total window"
+    )
+    for api in ("TICKS_READ", "TICKS_SINCE", "TICKS_DISTANCE", "get_ticks",
+                "delta_time", "display_get"):
+        assert api not in block, (
+            f"the panel's block reaches for {api}: no new clock or timing API "
+            "and no wall-clock read feeds the panel, the stage windows alone do"
+        )
+
+    buffer_decl = re.search(
+        r"char\s+(?P<buf>\w+)\[\s*STARFIELD_READOUT_MAX_BYTES\s*\]\s*;", block)
+    assert buffer_decl is not None, (
+        "the panel's block declares no STARFIELD_READOUT_MAX_BYTES buffer for "
+        "the formatter: the direction line is written into a caller-provided "
+        "buffer the formatter's own size contract guards"
+    )
+    buf = buffer_decl.group("buf")
+    assert re.search(
+        rf"starfield_view_readout\(\s*&g_view,\s*{buf},\s*"
+        rf"sizeof\(\s*{buf}\s*\)\s*\)\s*;", block), (
+        "the panel does not feed the printf from starfield_view_readout of "
+        "g_view into the whole buffer: the direction line is the render "
+        "layer's formatter's output, not formatting maths in the frame loop"
+    )
+    assert re.search(
+        rf'rdpq_text_printf\(\s*NULL,\s*STARS_PANEL_FONT_ID,\s*\(int\)readout_x,\s*'
+        rf'\(int\)panel_dir_y,\s*"%s",\s*{buf}\s*\)', block), (
+        "the panel's direction line does not print the formatter's buffer as "
+        'one "%s" string at the derived direction baseline'
+    )
+
+    text_tick = loop.index("text_tick = TICKS_READ();")
+    text_end = loop.index("g_ticks_text = TICKS_SINCE(text_tick);")
+    gate_end = gate.start() + len(block)
+    assert text_tick < gate.start() < gate_end < text_end, (
+        "the panel's block does not sit inside the text stage's tick window, "
+        "so the panel's printfs and the formatter call fall outside the text "
+        "window the frame-time measurement reads"
+    )
+    assert loop.index("draw_compass_labels();") < gate.start(), (
+        "the panel prints before the compass pass, so a compass label can "
+        "land over the panel with no later text to win the collision"
+    )
+    for screen in ("draw_set_time_screen", "draw_tonight_panel"):
+        assert gate_end < loop.index(screen), (
+            f"the panel prints after {screen}: the screens' opaque panels "
+            "cover the panel's text while either is open, and the panel does "
+            "not fight the screens over the rows"
+        )
+    readout = re.search(
+        r'rdpq_text_printf\(\s*NULL,\s*STARS_PANEL_FONT_ID,\s*'
+        r'\(int\)readout_x,\s*\(int\)readout_instant_y,', loop)
+    assert readout is not None, "the frame loop prints no readout line at all"
+    assert gate_end < readout.start(), (
+        "the panel prints after the readout lines, so the readout is no "
+        "longer the last text written"
+    )
+
+
+def test_the_info_panel_baselines_are_derived_below_the_readouts_and_verified() -> None:
+    """US-8's third criterion at source level: the panel's two baselines are
+    derived in main() from the loaded metrics, never laid out by hand -- the
+    first at the reserved readout rectangle's bottom bound plus one glyph
+    height, so the panel's whole text rectangles start at STARFIELD_LABEL_
+    RESERVED_MAX_Y and never reach into the band the two readouts own, the
+    second one glyph height below the first, the pitch the readout pair
+    stacks at -- and both are verified at boot through starfield_text_inside_bounds
+    against the widest line each format prints (PANEL_MS_MAX_CHARS and
+    PANEL_DIR_MAX_CHARS, the formatter's longest line less its NUL), stopping
+    the ROM through fail() when a font's metrics would put a panel line out of
+    the title-safe area.  The band the derived baselines name is also the one
+    above the compass label band: the view's altitude stays within [0, 90], so
+    the horizon's image sits at or below the screen's middle row and every
+    compass label's rectangle starts a debug glyph height above it, rows this
+    panel never reaches."""
+    code = _strip_c_comments(_MAIN_C)
+    main_body = code[code.index("int main(void)"):]
+
+    assert re.search(
+        r"panel_ms_y\s*=\s*STARFIELD_LABEL_RESERVED_MAX_Y\s*\+\s*"
+        r"g_panel_glyph_height_px\s*;", main_body), (
+        "main() does not derive the panel's first baseline from the reserved "
+        "readout rectangle's bottom bound plus the loaded glyph height, so "
+        "the panel's rectangle top is not flush with the band the readouts own"
+    )
+    assert re.search(
+        r"panel_dir_y\s*=\s*panel_ms_y\s*\+\s*g_panel_glyph_height_px\s*;",
+        main_body), (
+        "main() does not stack the direction line one loaded glyph height "
+        "below the milliseconds line, so the two panel lines are not the "
+        "pitch the readout pair stacks at"
+    )
+    assert re.search(
+        r"if\s*\(\s*!\s*starfield_text_inside_bounds\(\s*readout_x,\s*"
+        r"panel_ms_y,\s*PANEL_MS_MAX_CHARS,\s*g_panel_glyph_advance_px,\s*"
+        r"g_panel_glyph_height_px\s*\)\s*\|\|\s*!\s*"
+        r"starfield_text_inside_bounds\(\s*readout_x,\s*panel_dir_y,\s*"
+        r"PANEL_DIR_MAX_CHARS,\s*g_panel_glyph_advance_px,\s*"
+        r"g_panel_glyph_height_px\s*\)\s*\)\s*\{\s*"
+        r'fail\(\s*"panel outside the title-safe bounds"', main_body, re.S), (
+        "main() does not verify both derived panel baselines through "
+        "starfield_text_inside_bounds against the widest lines and stop the "
+        "ROM through fail() when a font's metrics would put a panel line out "
+        "of the title-safe area"
+    )
+    assert _define_number(_MAIN_C, "PANEL_MS_MAX_CHARS", ROM_MAIN) == 8, (
+        "the frame-time line is not verified at 8 characters, the widest "
+        '"%.1f" prints for an int32_t tick distance through TICKS_TO_MS '
+        '("-45812.0", the signed range\'s negative bound)'
+    )
+    assert re.search(
+        r"#define\s+PANEL_DIR_MAX_CHARS\s+\(\s*STARFIELD_READOUT_MAX_BYTES\s*"
+        r"-\s*1\s*\)", _MAIN_C), (
+        "the direction line is not verified at the formatter's longest line "
+        'less its NUL, STARFIELD_READOUT_MAX_BYTES - 1 ("SW 359 / -90", 12 '
+        "characters), so the verification width and the formatter's buffer "
+        "contract can drift apart"
+    )
 

@@ -16,8 +16,10 @@
 #                      symbol nm -u still reports
 #   make rom           stage the packed star catalog and the packed constellation lines
 #                      into rom/filesystem/stars.bin and rom/filesystem/constellations.bin
-#                      with tools/pack_catalog.py and tools/pack_constellations.py, then
-#                      build the console ROM by delegating to rom/Makefile with $(MAKE) -C rom
+#                      with tools/pack_catalog.py and tools/pack_constellations.py, build
+#                      the panel font rom/filesystem/DejaVuSansMono.font64 with
+#                      $(N64_MKFONT), then build the console ROM by delegating to
+#                      rom/Makefile with $(MAKE) -C rom
 #   make clean         delete caches and build output; never touches tests/vectors/
 #
 # No target reaches the network: nothing here runs pip install, a skyfield data
@@ -44,8 +46,8 @@
 # repository that includes n64.mk: the ROM link inputs and the console compile
 # flags stay inside that sub-make, so nothing in this file links against them.
 # `make rom` is the delegation target that reaches it -- it stages the packed
-# catalog and the packed constellations the DragonFS image packs and then hands the
-# build over.
+# catalog, the packed constellations and the panel font the DragonFS image packs and
+# then hands the build over.
 #
 # `make cross` is the only host gate that touches the MIPS toolchain, and nothing
 # in `make test` depends on it: the host gates stay runnable on a machine with no
@@ -160,6 +162,32 @@ exit 2; fi
 VECTOR_PROBE := if [ ! -f $(VECTOR_GENERATOR) ]; then \
 echo "gate: $(VECTOR_GENERATOR) does not exist, so $(VECTOR_DIR) cannot be checked." >&2; \
 echo "gate: the vector gates fail rather than passing without vectors to check." >&2; \
+exit 2; fi
+
+# The panel font staging (docs/specs/N64P-11-prd.yaml EPIC-3's Decision): the `rom`
+# and `smoke` recipes build rom/filesystem/DejaVuSansMono.font64 from the committed
+# DejaVu Sans Mono TTF with $(N64_MKFONT) -- the mkfont n64.mk:73 names -- limited to
+# the glyphs the ROM prints by --charset data/fonts/panel-charset.txt, with the flag
+# set /opt/libdragon-src/src/rdpq/mkfontbuiltin.sh uses (-s point size, --outline,
+# --compress 0, -o output directory).  No build-time download and no whole-font build:
+# the glyph limit is what keeps the texture small, and the staged .font64 is build
+# output like the two packed binaries beside it -- rom/filesystem/ is gitignored and
+# `make clean` removes it.
+N64_MKFONT ?= $(N64_INST)/bin/mkfont
+
+# Shared guard for the font staging step: the TTF and the charset file are the two
+# committed inputs the panel font is built from, so a missing one is named by its path
+# and the step fails before mkfont runs -- the same present-or-named voice SMOKE_PROBE
+# and CC_PROBE use.
+FONT_PROBE := missing_font_sources=""; \
+for source in data/fonts/DejaVuSansMono.ttf data/fonts/panel-charset.txt; do \
+[ -f "$$source" ] || missing_font_sources="$$missing_font_sources $$source"; \
+done; \
+if [ -n "$$missing_font_sources" ]; then \
+echo "gate: the panel font build is missing its input$${missing_font_sources}." >&2; \
+echo "gate: data/fonts/DejaVuSansMono.ttf and data/fonts/panel-charset.txt are the committed inputs" >&2; \
+echo "gate: of the rom/filesystem/DejaVuSansMono.font64 staging step; this step fails rather than" >&2; \
+echo "gate: staging a missing or partial font." >&2; \
 exit 2; fi
 
 # The emulator smoke gate: build the ROM the way `rom` does, boot it in ares under
@@ -446,18 +474,22 @@ cross:
 	fi; \
 	echo "cross: $(CROSS_NM) -u $(CROSS_ELF) reports no undefined symbol."
 
-# The console build: stage the packed catalog and the packed constellation lines into
-# rom/filesystem/ first -- that directory is rom/Makefile's N64_MKDFS_ROOT, so mkdfs
-# packs stars.bin and constellations.bin into the DragonFS image rom/main.c opens --
-# and then hand the ROM build to rom/Makefile, the only Makefile here that includes
-# n64.mk.  The packers run from this file because the catalog and the stick figures
-# are inputs of the console build, never something rom/ can produce: rom/Makefile
-# stops with a message if stars.bin or constellations.bin is not staged.
+# The console build: stage the packed catalog, the packed constellation lines and the
+# panel font into rom/filesystem/ first -- that directory is rom/Makefile's
+# N64_MKDFS_ROOT, so mkdfs packs stars.bin, constellations.bin and
+# DejaVuSansMono.font64 into the DragonFS image rom/main.c opens -- and then hand the
+# ROM build to rom/Makefile, the only Makefile here that includes
+# n64.mk.  The packers and mkfont run from this file because the catalog, the stick
+# figures and the font are inputs of the console build, never something rom/ can
+# produce: rom/Makefile stops with a message if stars.bin, constellations.bin or
+# DejaVuSansMono.font64 is not staged.
 #
-# The staging recipe is the dependency: `set -e` makes a packer failure stop the
-# target before the sub-make runs, so rom/ is never built against a missing or
-# stale catalog or constellation binary.  --out-dir names the directory the same way
-# make vectors names the vector directory for tools/generate_vectors.py.
+# The staging recipe is the dependency: `set -e` makes a packer or mkfont failure stop
+# the target before the sub-make runs, so rom/ is never built against a missing or
+# stale catalog, constellation or font binary.  --out-dir names the directory the same
+# way make vectors names the vector directory for tools/generate_vectors.py, and
+# mkfont's -o names it for the font.  FONT_PROBE runs before mkfont and names the
+# committed font source that is missing when the TTF or the charset file is not there.
 #
 # `rom` is not a prerequisite of `test` and no recipe here repeats a ROM link
 # input: -ldragon, -ldragonsys and -Tn64.ld belong to n64.mk inside rom/, and the
@@ -470,9 +502,11 @@ cross:
 # it lives (rom/rom.z64) -- n64.mk's %.z64 rule builds it as
 # $(BUILD_DIR)/rom.z64.tmp and moves it out of $(BUILD_DIR).  The ROM outputs are
 # gitignored, `make clean` removes rom/build/, rom/filesystem/stars.bin,
-# rom/filesystem/constellations.bin and every *.z64 the find below names, and the
-# next `make rom` regenerates stars.bin from data/bsc5.dat.gz and
-# constellations.bin from data/constellations/constellations.lines.json byte for byte.
+# rom/filesystem/constellations.bin, rom/filesystem/DejaVuSansMono.font64 and every
+# *.z64 the find below names, and the next `make rom` regenerates stars.bin from
+# data/bsc5.dat.gz, constellations.bin from
+# data/constellations/constellations.lines.json byte for byte, and
+# DejaVuSansMono.font64 from data/fonts/ with $(N64_MKFONT).
 rom:
 	@set -e; \
 	mkdir -p rom/filesystem; \
@@ -480,13 +514,17 @@ rom:
 	$(PYTHON) tools/pack_catalog.py --out-dir rom/filesystem; \
 	echo "rom: $(PYTHON) tools/pack_constellations.py --out-dir rom/filesystem"; \
 	$(PYTHON) tools/pack_constellations.py --out-dir rom/filesystem; \
+	$(FONT_PROBE); \
+	echo "rom: $(N64_MKFONT) --charset data/fonts/panel-charset.txt -s 16 --outline 1 --compress 0 -o rom/filesystem data/fonts/DejaVuSansMono.ttf"; \
+	$(N64_MKFONT) --charset data/fonts/panel-charset.txt -s 16 --outline 1 --compress 0 -o rom/filesystem data/fonts/DejaVuSansMono.ttf; \
 	echo "rom: $(MAKE) -C rom"; \
 	$(MAKE) -C rom
 
 # The emulator smoke gate.  It reaches the console build exactly the way `rom` does
-# -- stage the packed catalog and the packed constellations, then $(MAKE) -C rom --
-# and adds the capture pipeline on top.  It is not a prerequisite of `test` and names no ROM link input; the only
-# thing it adds beyond `rom` is ares under Xvfb and the ImageMagick/xwininfo capture.
+# -- stage the packed catalog, the packed constellations and the panel font, then
+# $(MAKE) -C rom -- and adds the capture pipeline on top.  It is not a prerequisite of
+# `test` and names no ROM link input; the only thing it adds beyond `rom` is ares under
+# Xvfb and the ImageMagick/xwininfo capture.
 #
 # The whole pipeline runs in one shell so a single trap can kill ares and Xvfb on
 # every exit path (build failure, window-not-found, timeout, checker failure): the
@@ -517,10 +555,13 @@ smoke:
 	trap 'cleanup; exit 130' INT; \
 	trap 'cleanup; exit 143' TERM; \
 	start=$$(date +%s); \
-	echo "smoke: staging the catalog and the constellations and building the ROM the way rom: does"; \
+	echo "smoke: staging the catalog, the constellations and the panel font and building the ROM the way rom: does"; \
 	mkdir -p rom/filesystem; \
 	$(PYTHON) tools/pack_catalog.py --out-dir rom/filesystem; \
 	$(PYTHON) tools/pack_constellations.py --out-dir rom/filesystem; \
+	$(FONT_PROBE); \
+	echo "smoke: $(N64_MKFONT) --charset data/fonts/panel-charset.txt -s 16 --outline 1 --compress 0 -o rom/filesystem data/fonts/DejaVuSansMono.ttf"; \
+	$(N64_MKFONT) --charset data/fonts/panel-charset.txt -s 16 --outline 1 --compress 0 -o rom/filesystem data/fonts/DejaVuSansMono.ttf; \
 	$(MAKE) -C rom; \
 	echo "smoke: Xvfb $(SMOKE_DISPLAY) -screen 0 1280x960x24"; \
 	Xvfb $(SMOKE_DISPLAY) -screen 0 1280x960x24 > $(SMOKE_XVFB_LOG) 2>&1 & \
@@ -569,6 +610,7 @@ clean:
 	rm -rf rom/build
 	rm -f rom/filesystem/stars.bin
 	rm -f rom/filesystem/constellations.bin
+	rm -f rom/filesystem/DejaVuSansMono.font64
 	find . -type d -name '__pycache__' -prune -exec rm -rf '{}' +
 	find . -type f -name '*.pyc' -delete
 	find . -type f \( -name '*.o' -o -name '*.d' -o -name '*.z64' -o -name '*.v64' \
