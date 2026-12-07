@@ -1,0 +1,165 @@
+schema_version: 1
+ticket_id: N64P-11
+artifact: interview
+status: approved
+generated_by:
+  winner_model: local/strata-flashnext-b
+  generated_at: '2026-12-06T21:09:53.919Z'
+  canonicalization: server_normalized
+questions:
+  - id: Q01
+    phase: Foundation
+    prompt: >-
+      Should N64P-11 draw only the flat altitude-0 horizon line plus the eight compass labels, with the Mount Beacon
+      ridgeline silhouette deferred to a later ticket? Answer Yes for flat horizon only; No if terrain-profile data and
+      a ridgeline fill must be included in this ticket.
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: 'yes'
+        label: 'Yes'
+      - id: 'no'
+        label: 'No'
+    answer:
+      skipped: false
+      selected_option_ids:
+        - 'yes'
+      free_text: >-
+        Yes - flat altitude-0 horizon with dark ground fill plus the eight compass labels only. The Mount Beacon
+        ridgeline silhouette is deferred to a later ticket; terrain-profile data is out of scope here.
+      answered_by: user
+      answered_at: '2026-12-06T20:59:04.948Z'
+  - id: Q02
+    phase: Structure
+    prompt: For the info panel toggle, which behavior should this ticket implement?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: >-
+          Use D-down in normal sky view only; panel hidden by default; date/time remains always visible in the
+          title-safe area
+      - id: opt2
+        label: Use D-down in normal sky view only, but fold the date/time readout into the toggled info panel
+      - id: opt3
+        label: Use a different button or button combination for the info panel; specify in notes
+      - id: opt4
+        label: Do not implement the info panel in this ticket; defer it to a later ticket
+    answer:
+      skipped: false
+      selected_option_ids:
+        - opt1
+      free_text: >-
+        opt1: D-down in normal sky view only, panel hidden by default, date/time stays always visible in the title-safe
+        area - matches the ticket's title-safe requirement and keeps the time readout always on.
+      answered_by: user
+      answered_at: '2026-12-06T21:03:48.899Z'
+  - id: Q03
+    phase: Assembly
+    prompt: Which font source and licensing approach should be used for the larger readable on-screen font?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: >-
+          Commit DejaVu Sans Mono TTF under data/fonts/ with its Bitstream Vera license text, built with mkfont into a
+          glyph-limited .font64
+      - id: opt2
+        label: Use a libdragon example font instead, if a suitable permissive font is available locally
+      - id: opt3
+        label: Use another local permissive TTF; specify the font or licensing requirement in notes
+    answer:
+      skipped: false
+      selected_option_ids:
+        - opt1
+      free_text: >-
+        opt1: commit DejaVu Sans Mono under data/fonts/ with its Bitstream Vera licence text, built with mkfont into a
+        glyph-limited .font64 - the ticket asks for exactly this (permissive TTF committed with its licence), no
+        download needed.
+      answered_by: user
+      answered_at: '2026-12-06T21:03:48.899Z'
+  - id: FINAL_Q
+    phase: Assembly
+    prompt: >-
+      Anything else to add before PRD generation? The next step is interview coverage check; if gaps are found, targeted
+      follow-up questions may still be generated, and there is still an interview approval step before PRD drafting
+      begins.
+    source: final_free_form
+    follow_up_round: null
+    answer_type: free_text
+    options: []
+    answer:
+      skipped: false
+      selected_option_ids: []
+      free_text: >-
+        Nothing to add beyond the three answers; three guardrails to carry into the PRD: (1) Frame-cost discipline -
+        tests/test_n64p9_frame_cost.py has two pre-existing red gates from the ~930K-tick at-rest overrun that N64P-8
+        explicitly handed to a later optimisation ticket; N64P-11 must not worsen the added-tick budget, must not
+        re-derive those hard gates, and should report its own added frame time the way N64P-8's README speed-ladder
+        table does. (2) The glyph-limited .font64 must stay small (only glyphs the ROM prints) and stage cleanly into
+        rom/filesystem/; no font download at build time. (3) Keep all on-screen text inside the title-safe margin (about
+        32 px horizontally, 24 px vertically) and keep make test, make rom and make smoke green from a clean checkout,
+        as the ticket's Done-when states.
+      answered_by: user
+      answered_at: '2026-12-06T21:07:48.542Z'
+follow_up_rounds: []
+summary:
+  goals:
+    - Draw a flat altitude-0 horizon line across the view when on screen, with a dark ground fill below it.
+    - >-
+      Project and draw the eight compass labels N, NE, E, SE, S, SW, W, and NW at the horizon using the existing text
+      drawing, hiding labels that are off screen.
+    - Add an info panel in the normal sky view, hidden by default and toggled with D-down using pressed-edge semantics.
+    - Show frame time and the current view direction and altitude in the info panel.
+    - Keep the existing date/time readout always visible and move it into the title-safe area.
+    - >-
+      Use a larger readable approximately 2x font for on-screen text, built from DejaVu Sans Mono committed with its
+      license.
+    - >-
+      Build the font as a small glyph-limited .font64 with mkfont and stage it into rom/filesystem/ without build-time
+      downloads.
+    - Add host tests for compass-label placement and visibility maths.
+    - Keep make test, make rom, and make smoke green from a clean checkout.
+    - Measure the frame time and report it in README.md in the style of N64P-8's speed-ladder table.
+  constraints:
+    - >-
+      N64P-11 covers only the flat altitude-0 horizon line, dark ground fill, compass labels, info panel, readable font,
+      title-safe placement, frame-time reporting, and associated tests.
+    - Mount Beacon ridgeline silhouette, terrain-profile data, and ridgeline fill are out of scope for this ticket.
+    - >-
+      D-down is accepted only in UI_MODE_SKY with pressed-edge semantics; set-time and tonight-mode D-pad behavior must
+      not be displaced.
+    - The info panel is hidden by default and does not fold the date/time readout into the panel.
+    - Date/time remains always visible and must be repositioned into the title-safe area.
+    - DejaVu Sans Mono is the chosen font, committed under data/fonts/ with its Bitstream Vera license text.
+    - The generated .font64 must be glyph-limited to glyphs actually printed by the ROM and must remain small.
+    - No font download is allowed at build time.
+    - All on-screen text must stay inside the TV title-safe area, about 32 px horizontally and 24 px vertically.
+    - >-
+      N64P-11 must not worsen the existing added-tick frame-cost budget and must not re-derive the existing pre-existing
+      red frame-cost gates from tests/test_n64p9_frame_cost.py.
+    - >-
+      Frame-time reporting should follow N64P-8 README speed-ladder-table style rather than introducing a new or
+      stricter gate set.
+  non_goals:
+    - No Mount Beacon ridgeline silhouette in this ticket.
+    - No terrain-profile data or terrain silhouette rendering in this ticket.
+    - No new alternative D-pad or button mapping for the info panel beyond D-down in normal sky view.
+    - No folding of the always-on date/time readout into the toggled info panel.
+    - No build-time font download.
+    - No redefinition or hardening of existing N64P-9/N64P-8 red frame-cost gates as part of this ticket.
+  final_free_form_answer: >-
+    Nothing to add beyond the three answers; three guardrails to carry into the PRD: (1) Frame-cost discipline -
+    tests/test_n64p9_frame_cost.py has two pre-existing red gates from the ~930K-tick at-rest overrun that N64P-8
+    explicitly handed to a later optimisation ticket; N64P-11 must not worsen the added-tick budget, must not re-derive
+    those hard gates, and should report its own added frame time the way N64P-8's README speed-ladder table does. (2)
+    The glyph-limited .font64 must stay small (only glyphs the ROM prints) and stage cleanly into rom/filesystem/; no
+    font download at build time. (3) Keep all on-screen text inside the title-safe margin (about 32 px horizontally, 24
+    px vertically) and keep make test, make rom and make smoke green from a clean checkout, as the ticket's Done-when
+    states.
+approval:
+  approved_by: user
+  approved_at: '2026-12-06T21:27:21.593Z'

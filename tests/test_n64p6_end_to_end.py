@@ -730,14 +730,16 @@ def test_the_readout_and_fail_lines_sit_inside_the_reserved_rectangle_the_header
     None
 ):
     """US-6's readout clearance, held across the two files that own it: the
-    literal rdpq_text_printf positions rom/main.c prints -- the frame-time
-    readout at (8, 12) and the two fail() lines at (8, 12) and (8, 28), the
-    three the PRD names -- are all inside the reserved rectangle
-    src/render/starfield.h declares, the label stage's three printfs all take
-    their position from the cached placement rather than a literal, and the
-    collision rule the ROM computes from the header's glyph constants would
-    skip a label anchored at any of those very positions, for any label
-    width from one character up."""
+    literal rdpq_text_printf positions rom/main.c prints on the debug font --
+    the two fail() lines at (8, 12) and (8, 28), the only literals left now
+    docs/specs/N64P-11-prd.yaml US-6 moved the always-on readouts to the panel
+    font at the title-safe baselines their gates hold -- are all inside the
+    reserved rectangle src/render/starfield.h declares, the label printfs all
+    take their position from the cached placement rather than a literal -- the
+    label stage's three table printfs and the compass stage's, docs/specs/
+    N64P-11-prd.yaml EPIC-2 -- and the collision rule the ROM computes from
+    the header's glyph constants would skip a label anchored at any of those
+    very positions, for any label width from one character up."""
     header = _read(STARFIELD_H)
     reserved_x = _float_define(header, "STARFIELD_LABEL_RESERVED_MAX_X")
     reserved_y = _float_define(header, "STARFIELD_LABEL_RESERVED_MAX_Y")
@@ -757,9 +759,10 @@ def test_the_readout_and_fail_lines_sit_inside_the_reserved_rectangle_the_header
     )
     code = code.replace(screen, "", 1)
     positions = [(int(x), int(y)) for x, y in _LITERAL_TEXT_POSITION.findall(code)]
-    assert positions.count((8, 12)) == 2 and positions.count((8, 28)) == 1, (
-        f"rom/main.c prints literal text at {positions}, not the readout's (8, 12) "
-        "and the fail() lines' (8, 12) and (8, 28) the PRD names"
+    assert positions.count((8, 12)) == 1 and positions.count((8, 28)) == 1, (
+        f"rom/main.c prints literal text at {positions}, not the fail() lines' "
+        "(8, 12) and (8, 28) -- the always-on readouts moved to the panel font's "
+        "title-safe baselines docs/specs/N64P-11-prd.yaml US-6 names"
     )
     for x, y in positions:
         assert x < reserved_x and y < reserved_y, (
@@ -768,9 +771,10 @@ def test_the_readout_and_fail_lines_sit_inside_the_reserved_rectangle_the_header
             "rectangle could still land on that line"
         )
 
-    assert len(_CACHED_TEXT_POSITION.findall(code)) == 3, (
-        "draw_labels does not take all three of its table printfs from the "
-        "cached screen placement, so a label could print at a fixed position"
+    assert len(_CACHED_TEXT_POSITION.findall(code)) == 4, (
+        "the label printfs are not all four taken from the cached screen "
+        "placement -- the label stage's three table printfs and the compass "
+        "stage's -- so a label could print at a fixed position"
     )
 
     for x, y in positions:
