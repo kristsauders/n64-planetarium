@@ -6,8 +6,9 @@ exists in the Makefile, every target the Makefile has (the `test-c` and `cross` 
 included) is named, every module under `src/skymodel/` and every unit under `src/sky/`
 appears in the layout table with the `tests/c/` harnesses, the `## Running the ROM` section
 documents the console side on both gates — `make rom` for the build and the `### Emulator
-smoke test` gate `make smoke` for the screen, with its prerequisites, its fixed wait and its
-deliberate separation from `make test` — and no longer claims that the ROM is unchecked here,
+smoke test` gate `make smoke` for the screen, with its prerequisites, its fixed wait, its
+deliberate separation from `make test` and the four scenes' committed references, tolerance
+and diff image — and no longer claims that the ROM is unchecked here,
 the `## stars.bin format` section exists and carries the loader paths and the format numbers
 `tools/pack_catalog.py` and `struct star_entry` actually use, the C API section names entry
 points `src/sky/sky.h` actually declares and states the ranges it binds, and every number
@@ -167,8 +168,9 @@ RUNNING_CLAIMS = (
 )
 
 # The `### Emulator smoke test` subsection: the prerequisites the gate shells out to, the
-# named wait, the picture it checks, and the planned-vs-current line the PRD (US-7) asks
-# for so reference-image comparison is not read as an existing gate.
+# named wait, the picture it checks, and the N64P-17 reference-comparison phrases — the
+# committed reference directory, the pixel-budget tolerance ceiling and the diff image a
+# failing scene keeps — so the rewritten subsection cannot drop the current gate's claims.
 SMOKE_SUBSECTION = "### Emulator smoke test"
 SMOKE_CLAIMS = (
     "ares",
@@ -178,7 +180,9 @@ SMOKE_CLAIMS = (
     "timeout",
     "SMOKE_WAIT_SECONDS",
     "build/smoke.png",
-    "Planned, not current",
+    "tests/references",
+    "SMOKE_MAX_DIFF_PIXELS",
+    "diff image",
 )
 
 # What the format section has to state, per the data model
@@ -328,8 +332,8 @@ def _bullet(text: str, prefix: str) -> str:
 
 def test_plan_doc_makes_the_emulator_gate_a_done_gate():
     """docs/PLAN.md is what a later ticket reads for its done-gate: ares is installed and
-    driven by make smoke, every ROM-touching ticket has to pass make smoke, and the
-    reference-image comparison the old Done-means line promised is recorded as planned."""
+    driven by make smoke, any change under rom/ or src/render/ has to pass make smoke, and
+    the reference comparison the gate now runs is stated as current, not planned."""
     plan = PLAN_PATH.read_text(encoding="utf-8")
     ares_rows = [line for line in plan.splitlines() if line.startswith("| ares |")]
     assert ares_rows, "docs/PLAN.md has no ares toolchain row"
@@ -337,8 +341,15 @@ def test_plan_doc_makes_the_emulator_gate_a_done_gate():
     assert "make smoke" in ares_rows[0], "PLAN.md's ares row names no smoke gate"
     done = _bullet(plan, "- Done means:")
     assert "make smoke" in done, "Done-means does not require make smoke"
-    assert "matches a reference image" not in done
-    assert "planned" in done.lower(), "Done-means does not mark reference images as planned"
+    assert "rom/" in done and "src/render/" in done, (
+        "Done-means does not name rom/ and src/render/ as the changes that require the gate"
+    )
+    assert "tests/references" in done, (
+        "Done-means does not name the committed references the gate compares against"
+    )
+    assert "planned" not in done.lower(), (
+        "Done-means still marks the reference comparison as a planned addition"
+    )
     assert "make smoke" in _section(plan, "## Host-side gates inherited by every step")
 
 

@@ -161,6 +161,22 @@ MIN_BLUEWHITE_PIXELS = 100
 # MIN_BLUEWHITE_PIXELS rather than the two being one number.
 MIN_ORANGERED_PIXELS = 200
 
+# The horizon scene (smoke scene 3) opens at altitude 2 on the widest rung, so about half of
+# the frame sits below the horizon and draws no stars: its lit count and both hue counts come
+# out roughly half the full-sky view the minimums above were calibrated on.  Measured on that
+# view at make smoke: 97 blue-white and 164 orange-red of 2877 lit, against the global 100 and
+# 200 -- no altitude of the horizon view satisfies both the global hue minimums and
+# MAX_NONBLACK_FRACTION at once (measured at altitudes 2, 6, 7, 8 and 12).  The scene-3
+# minimums below follow the same half-the-measured-count convention the global minimums use,
+# rounded down to a multiple of 10: 50 is 52% and 80 is 49% of the measured counts.  Scenes
+# 0-2 open on the full-sky view and keep the global minimums above untouched; a scene with no
+# profile here is checked against them, so the flag only ever widens the horizon scene.
+SCENE_HORIZON_MIN_BLUEWHITE_PIXELS = 50
+SCENE_HORIZON_MIN_ORANGERED_PIXELS = 80
+SCENE_PROFILES: dict[int, tuple[int, int]] = {
+    3: (SCENE_HORIZON_MIN_BLUEWHITE_PIXELS, SCENE_HORIZON_MIN_ORANGERED_PIXELS),
+}
+
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _IHDR = struct.Struct("!IIBBBBB")
 _CHUNK_HEAD = struct.Struct("!I4s")
@@ -590,7 +606,7 @@ def classify_pixels(rgb: bytes, width: int, height: int) -> PixelCounts:
     )
 
 
-def check_image(path: Path) -> ImageCheck:
+def check_image(path: Path, *, scene: int | None = None) -> ImageCheck:
     """Return the verdict for the PNG *path*: every rule with its measured number.
 
     The rules are the three the PRD's US-5 states -- the picture is the 320x240 the ROM
@@ -605,6 +621,8 @@ def check_image(path: Path) -> ImageCheck:
     """
     width, height, rgb = load_rgb(path)
     counts = classify_pixels(rgb, width, height)
+    profile = SCENE_PROFILES.get(scene) if scene is not None else None
+    min_bluewhite, min_orangered = profile or (MIN_BLUEWHITE_PIXELS, MIN_ORANGERED_PIXELS)
     rules = (
         RuleCheck(
             name="size",
@@ -629,9 +647,9 @@ def check_image(path: Path) -> ImageCheck:
         ),
         RuleCheck(
             name="bluewhite_pixels",
-            passed=counts.bluewhite_pixels >= MIN_BLUEWHITE_PIXELS,
+            passed=counts.bluewhite_pixels >= min_bluewhite,
             measured=str(counts.bluewhite_pixels),
-            threshold=f">= {MIN_BLUEWHITE_PIXELS}",
+            threshold=f">= {min_bluewhite}",
             meaning=(
                 "lit pixels reach a blue channel more than "
                 f"{BLUEWHITE_BLUE_OVER_RED_MARGIN} over red: the tint's blue-white end is drawn"
@@ -639,9 +657,9 @@ def check_image(path: Path) -> ImageCheck:
         ),
         RuleCheck(
             name="orangered_pixels",
-            passed=counts.orangered_pixels >= MIN_ORANGERED_PIXELS,
+            passed=counts.orangered_pixels >= min_orangered,
             measured=str(counts.orangered_pixels),
-            threshold=f">= {MIN_ORANGERED_PIXELS}",
+            threshold=f">= {min_orangered}",
             meaning=(
                 "lit pixels reach a red channel more than "
                 f"{ORANGERED_RED_OVER_BLUE_MARGIN} over blue: the tint's orange-red end is drawn"
@@ -705,10 +723,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="print every rule, measured against threshold, not only the violated ones",
     )
+    parser.add_argument(
+        "--scene",
+        type=int,
+        default=None,
+        help=(
+            "the smoke scene id this capture came from; a scene named in SCENE_PROFILES "
+            "is checked against that profile's hue minimums (the horizon scene draws fewer "
+            "stars because half its frame is below the horizon), every other scene and no "
+            "--scene at all against the global minimums"
+        ),
+    )
     arguments = parser.parse_args(argv)
 
     try:
-        result = check_image(arguments.image)
+        result = check_image(arguments.image, scene=arguments.scene)
     except ScreenshotError as exc:
         print(f"UNUSABLE {exc}", file=sys.stderr)
         return 2

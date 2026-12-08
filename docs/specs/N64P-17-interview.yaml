@@ -1,0 +1,95 @@
+schema_version: 1
+ticket_id: N64P-17
+artifact: interview
+status: approved
+generated_by:
+  winner_model: local/strata-qwen4
+  generated_at: '2026-12-08T05:12:43.755Z'
+  canonicalization: server_normalized
+questions:
+  - id: Q01
+    phase: Foundation
+    prompt: >-
+      Are there any blockers or open points that would prevent proceeding with the ticket as written, deciding any
+      remaining open points (e.g., exact tolerance values, scene composition, comparison method details) during PRD
+      drafting?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: 'yes'
+        label: 'Yes'
+      - id: 'no'
+        label: 'No'
+    answer:
+      skipped: false
+      selected_option_ids: []
+      free_text: 'no'
+      answered_by: user
+      answered_at: '2026-12-08T05:12:01.497Z'
+  - id: FF1
+    phase: Assembly
+    prompt: >-
+      Anything else to add before PRD generation? Note: the next step is an interview coverage check — it may still
+      create targeted follow-up questions if gaps are found, and there is still an interview approval step before PRD
+      drafting begins.
+    source: final_free_form
+    follow_up_round: null
+    answer_type: free_text
+    options: []
+    answer:
+      skipped: false
+      selected_option_ids: []
+      free_text: >-
+        No blockers beyond what the ticket states. Two grounding notes for the PRD: (1) reference captures must be
+        deterministic - use the existing ares-under-Xvfb smoke path (root Makefile SMOKE_TOOLS,
+        tools/check_screenshot.py tolerance conventions) at fixed UTC instants and fixed view presets, never wall-clock
+        or random state; (2) keep the committed reference images small and few (a handful of PNGs under the repo, chosen
+        scene/zoom rungs) and gate comparison in a host test so `make test` stays runnable without a display beyond
+        Xvfb. Everything else is decided in the PRD.
+      answered_by: user
+      answered_at: '2026-12-08T05:12:33.352Z'
+follow_up_rounds: []
+summary:
+  goals:
+    - >-
+      Boot the ROM into fixed, reproducible scenes chosen at build time via a SMOKE_SCENE knob, with 3-4 scenes covering
+      the star field, constellation lines and labels, Sun/Moon/planets, and the horizon/compass.
+    - >-
+      make smoke renders each scene in ares under Xvfb and compares it with a committed small reference PNG per scene
+      using ImageMagick compare with a stated tolerance; on failure it writes a diff image to build/ and reports which
+      scene failed.
+    - >-
+      Generate references from the current ROM and record in docs/MEASUREMENTS.md how they were checked (by eye against
+      the Python reference model's positions for that scene).
+    - >-
+      Demonstrate once in the ticket's review record that a deliberate one-line change to a display path makes the gate
+      fail (not a permanent test).
+    - Keep the Vulkan environment check (exit 2) and the existing statistical lit-pixel checks.
+    - >-
+      Update AGENTS.md: make smoke is required for any change under rom/ or src/render/, and references are only
+      regenerated deliberately with the reason recorded in docs/DECISIONS.md.
+  constraints:
+    - >-
+      Reference captures must be deterministic: use the existing ares-under-Xvfb smoke path (root Makefile SMOKE_TOOLS,
+      tools/check_screenshot.py tolerance conventions) at fixed UTC instants and fixed view presets; never wall-clock or
+      random state.
+    - 'Keep committed reference images small and few: a handful of PNGs under the repo, chosen scene/zoom rungs.'
+    - Gate comparison in a host test so `make test` stays runnable without a display beyond Xvfb.
+  non_goals:
+    - >-
+      No permanent failing test from the deliberate one-line display change; it is demonstrated once in the review
+      record only.
+    - >-
+      No incidental reference regeneration; regeneration is deliberate only, with the reason recorded in
+      docs/DECISIONS.md.
+  final_free_form_answer: >-
+    No blockers beyond what the ticket states. Two grounding notes for the PRD: (1) reference captures must be
+    deterministic - use the existing ares-under-Xvfb smoke path (root Makefile SMOKE_TOOLS, tools/check_screenshot.py
+    tolerance conventions) at fixed UTC instants and fixed view presets, never wall-clock or random state; (2) keep the
+    committed reference images small and few (a handful of PNGs under the repo, chosen scene/zoom rungs) and gate
+    comparison in a host test so `make test` stays runnable without a display beyond Xvfb. Everything else is decided in
+    the PRD.
+approval:
+  approved_by: user
+  approved_at: '2026-12-08T05:31:32.256Z'

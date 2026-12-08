@@ -114,7 +114,7 @@ becomes available; the other gates do not change.
 | --- | --- |
 | `make rom` | `python3 tools/pack_catalog.py --out-dir rom/filesystem` and `python3 tools/pack_constellations.py --out-dir rom/filesystem` — stage the packed star catalog and the packed constellation lines into the directory `rom/Makefile` names as its DragonFS root — then `make -C rom`, which compiles `rom/main.c` plus the `src/sky/` and `src/render/` units with the libdragon flags, links `rom/build/rom.elf`, packs `rom/build/rom.dfs` from `rom/filesystem/` with `mkdfs`, and assembles `rom/rom.z64` with `n64tool` |
 | `make rom UTC_OFFSET=-8` | `make rom` with the session's default UTC offset set to `-8` hours instead of `rom/Makefile`'s own default `-5` (US Eastern standard time): the command-line variable travels down through `$(MAKE) -C rom` into `rom/Makefile`'s `CFLAGS` as `-DSKY_UTC_OFFSET_DEFAULT=-8`, and the `utc_offset.flags` stamp the console objects depend on forces the rebuild, so a `-8` build is never a relinked `-5` build. `make smoke UTC_OFFSET=-8` reaches the emulator gate the same way; the set-time screen overrides the session offset in RAM only, never this define (`tests/test_utc_offset_knob.py` gates the knob; `### Time source, controls and the UTC offset knob (N64P-7)` documents what the offset does) |
-| `make smoke` | `make rom`'s staging and build, then boot `rom/rom.z64` with `ares --setting Audio/Driver=None` under `Xvfb` (display `:99`, audio off) so `rom/main.c` logs its stages to `build/ares_stdout.log`; wait the fixed `SMOKE_WAIT_SECONDS` (`20`) for a presented frame, capture it with ImageMagick's `import`, derive the render-surface rectangle at runtime from `xwininfo` (the largest unnamed child, so the menu/status chrome is excluded), point-scale it to `build/smoke.png` at `320x240`, and run `python3 tools/check_screenshot.py --image build/smoke.png`. `ares` and `Xvfb` are trapped and reaped on every exit path. Needs `ares`, `Xvfb`, ImageMagick and `xwininfo` on `PATH`; a missing one is named and the gate stops before anything starts. `$(SMOKE_RDP_GUARD)` then reads `build/ares_stdout.log`: if ares reported no RDP renderer (`No RDP rendering support`, `Vulkan init failed`, `Failed to create Vulkan instance`, `Found no Vulkan GPU`), the gate names the Vulkan driver ares needs and exits 2 instead of capturing a picture no emulator drew |
+| `make smoke` | `make rom`'s staging and build, then once per scene of `SMOKE_SCENES` (`0 1 2 3`): rebuild the ROM in that scene (`$(MAKE) -C rom SMOKE_SCENE=n`), boot `rom/rom.z64` with `ares --setting Audio/Driver=None` under one `Xvfb` (display `:99`, audio off) so `rom/main.c` logs its stages to `build/ares_stdout.log`, poll for the ares window, wait the fixed `SMOKE_WAIT_SECONDS` (`20`) for a presented frame, capture it with ImageMagick's `import`, derive the render-surface rectangle at runtime from `xwininfo` (the largest unnamed child, so the menu/status chrome is excluded), point-scale it to `build/smoke_scene<n>.png` at `320x240` (`build/smoke.png` stays an alias for scene 0's capture), run `python3 tools/check_screenshot.py --image build/smoke_scene<n>.png --scene <n>`, then compare the capture against the scene's committed reference `tests/references/scene<n>.png` with `compare -metric AE -fuzz $(SMOKE_DIFF_FUZZ)%` and judge the differing-pixel count against the `SMOKE_MAX_DIFF_PIXELS` ceiling, keeping the diff image `build/smoke_scene<n>_diff.png` only when the scene fails. `ares` and `Xvfb` are trapped and reaped on every exit path. Needs `ares`, `Xvfb`, ImageMagick (`import`, `convert` and `compare`) and `xwininfo` on `PATH`; a missing one is named and the gate stops before anything starts. `$(SMOKE_RDP_GUARD)` then reads `build/ares_stdout.log`: if ares reported no RDP renderer (`No RDP rendering support`, `Vulkan init failed`, `Failed to create Vulkan instance`, `Found no Vulkan GPU`), the gate names the Vulkan driver ares needs and exits 2 instead of capturing a picture no emulator drew |
 
 `make rom` is the only target here that needs the N64 toolchain (`N64_INST`, default
 `/opt/libdragon`), because it is the one that reaches `rom/Makefile` — the only Makefile
@@ -134,8 +134,8 @@ into the ROM.
 
 `make test` and `make rom` together are the completion commands of this repository: the
 first is the host gate every change must pass, the second is the ROM build the console
-steps are done when they produce. Any change that touches the ROM has a third: it must also
-pass `make smoke`, the emulator gate over the screen that ROM draws.
+steps are done when they produce. Any change under `rom/` or `src/render/` has a third: it
+must also pass `make smoke`, the emulator gate over the screen that ROM draws.
 
 ### Running one test file
 
@@ -267,10 +267,11 @@ here. The code linked into it is gated by the host gates — `make test-c` over 
 and `src/render/`, `make cross` for the VR4300 compile and link — and the ROM itself is
 built by `make rom`, the only host target that needs `N64_INST`. What the ROM puts on the
 screen is gated by the emulator gate `make smoke`, which boots this same `rom/rom.z64` in
-ares under `Xvfb` and hands the captured frame to `tools/check_screenshot.py`. That gate is
-deliberately separate from `make test`: `smoke` is not a prerequisite of `test`, so the host
-gates stay runnable where an emulator cannot run while the screen is still checked where one
-can. It passes on the current ROM. No gate asserts how fast it runs; the frame-time tables in
+ares under `Xvfb` once per scene, hands each captured frame to `tools/check_screenshot.py`
+and compares it against the scene's committed reference under `tests/references/`. That gate
+is deliberately separate from `make test`: `smoke` is not a prerequisite of `test`, so the
+host gates stay runnable where an emulator cannot run while the screen is still checked
+where one can. It passes on the current ROM. No gate asserts how fast it runs; the frame-time tables in
 `### Frame time before and after (N64P-9)`, `### Frame time with the lines on and off (N64P-5)` and
 `### Frame time per speed rung (N64P-8)` are reported measurements, not a gate.
 
@@ -492,37 +493,51 @@ and column sits within a few thousand ticks of the other.
 
 ### Emulator smoke test
 
-`make smoke` is the emulator gate, and the only target that boots the ROM in an emulator:
+`make smoke` is the emulator gate, and the only target that boots the ROM in an emulator. It
+loops the four fixed scenes of `SMOKE_SCENES` (`0 1 2 3`) — one build and one boot per scene,
+scene data compile-time only — and judges every capture twice, statistically and against the
+scene's committed reference:
 
-- **Prerequisites:** `ares`, `Xvfb`, ImageMagick (`import` and `convert`), `xwininfo` and
-  coreutils `timeout` on `PATH` — exactly the launchers `SMOKE_TOOLS` names and the recipe
-  runs. Each is probed with `command -v`, so a missing one is named and the gate exits 2
-  before Xvfb or ares is started rather than starting a partial run.
-- **What it runs:** `make rom`'s staging and build, then `Xvfb :99`, then
-  `DISPLAY=:99 ares --setting Audio/Driver=None rom/rom.z64` (stdout to
-  `build/ares_stdout.log`), a poll for the ares window, then the fixed settle wait
+- **Prerequisites:** `ares`, `Xvfb`, ImageMagick (`import`, `convert` and `compare`),
+  `xwininfo` and coreutils `timeout` on `PATH` — exactly the launchers `SMOKE_TOOLS` names
+  and the recipe runs. Each is probed with `command -v`, so a missing one is named and the
+  gate exits 2 before Xvfb or ares is started rather than starting a partial run.
+- **What it runs:** `make rom`'s staging and build, then one `Xvfb :99` for the whole run,
+  then per scene: `$(MAKE) -C rom SMOKE_SCENE=n` rebuilds the ROM in that scene,
+  `DISPLAY=:99 ares --setting Audio/Driver=None rom/rom.z64` boots it (stdout to
+  `build/ares_stdout.log`), a poll for the ares window, the RDP guard, the fixed settle wait
   `SMOKE_WAIT_SECONDS` (`20` s), the render-surface rectangle read from `xwininfo`, and
-  `convert` cropping and point-resizing the capture to `build/smoke.png` for
-  `python3 tools/check_screenshot.py --image build/smoke.png`. `ares` and `Xvfb` are reaped
-  by a trap on every exit path, and an INT or TERM reaps them and ends the run (130, 143)
-  instead of carrying on with a dead emulator.
-- **Time bounds:** the settle wait is the fixed `SMOKE_WAIT_SECONDS`; ares runs uncapped, so
-  no frame count is asserted. `SMOKE_WINDOW_TIMEOUT_SECONDS` (`30`) bounds the window poll
-  and `SMOKE_TIMEOUT_SECONDS` (`90`) the whole run: the time left under it is recomputed
-  after every phase, and the steps that can block (`import`, the two `convert`s, the
-  checker) each run under `timeout -k 5 <seconds left>`, so a stalled one fails the gate
-  rather than hanging it.
+  `convert` cropping and point-resizing the capture to `build/smoke_scene<n>.png` —
+  `build/smoke.png` stays an alias for scene 0's capture — for
+  `python3 tools/check_screenshot.py --image build/smoke_scene<n>.png --scene <n>`. `ares`
+  and `Xvfb` are reaped by a trap on every exit path, and an INT or TERM reaps them and ends
+  the run (130, 143) instead of carrying on with a dead emulator.
+- **Reference comparison:** after the checker passes, the capture is compared against the
+  scene's committed reference `tests/references/scene<n>.png` with
+  `compare -metric AE -fuzz $(SMOKE_DIFF_FUZZ)%`, and the differing-pixel count is judged
+  against the per-scene ceiling `SMOKE_MAX_DIFF_PIXELS`. The tolerance is a pixel budget,
+  not a statistic: the frame-time readout is the one per-run variable a fixed-source boot
+  has, and the calibration that set the ceiling is recorded in docs/MEASUREMENTS.md. A
+  failing scene keeps its diff image `build/smoke_scene<n>_diff.png` under `build/` and
+  names the scene, the measured count and the ceiling; the run then evaluates the remaining
+  scenes before exiting 1. The references themselves are regenerated only deliberately, with
+  the reason recorded in docs/DECISIONS.md — the gate never writes them.
+- **Time bounds:** the settle wait is the fixed `SMOKE_WAIT_SECONDS` per scene; ares runs
+  uncapped, so no frame count is asserted. `SMOKE_WINDOW_TIMEOUT_SECONDS` (`30`) bounds the
+  window poll and `SMOKE_TIMEOUT_SECONDS` (`90`) bounds each scene's run: the time left
+  under it is recomputed after every phase, and the steps that can block (`import`, the two
+  `convert`s, the checker, the `compare`) each run under `timeout -k 5 <seconds left>`, so
+  a stalled one fails the gate rather than hanging it.
 - **Exit codes:** 0 on a pass; 2 for a missing tool, a window that never appeared, a step
-  that spent or was killed by its time bound, or an ares log reporting no RDP renderer
-  (which is an environment gap, not a ROM fault); 1 when the checker refuses the captured
-  picture.
+  that spent or was killed by its time bound, a missing reference file, or an ares log
+  reporting no RDP renderer (which is an environment gap, not a ROM fault); 1 when the
+  checker refuses the captured picture or a scene is over its reference budget.
 - **Separation from `make test`:** `smoke` is not a prerequisite of `test` and no host gate
   reaches it, so `make test` still passes on a machine that cannot run an emulator, while
-  `make smoke` is the gate that requires one. `build/smoke.png` is build output under the
-  gitignored `build/` tree, and no screenshot or PNG fixture is committed.
-- **Planned, not current:** comparing the captured picture against a committed reference
-  image is a later addition. Today the checker measures statistics only — the 320x240 size,
-  enough lit pixels outside the frame-time text box, and a black sky around them.
+  `make smoke` is the gate that requires one — and the gate any change under `rom/` or
+  `src/render/` must pass. Captures and diff images are build output under the gitignored
+  `build/` tree; the only committed PNGs the gate touches are the four references under
+  `tests/references/`.
 
 To see it on a real console or in an emulator, copy or load the one file it produces:
 

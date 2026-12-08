@@ -10,8 +10,11 @@ field, so the gate feeds it pictures it builds here rather than any committed sc
   under ``build/screenshot_fixtures/`` by the stdlib zlib/struct writer below (the
   PRD's data_model records fixtures as build output, never committed input; the
   ``build/`` line of ``.gitignore`` keeps them out of git and
-  :func:`test_fixtures_stay_out_of_git` asserts that).  No PNG fixture exists in this
-  repository.
+  :func:`test_fixtures_stay_out_of_git` asserts that).  No PNG fixture is committed;
+  the only PNGs git tracks are the README's ``docs/screenshot.png`` and the four
+  smoke-scene references under ``tests/references/`` (committed test vectors, not
+  fixtures -- docs/DECISIONS.md's N64P-17 entry records their regeneration policy),
+  and the same test pins that set.
 * the passing fixture is the frame the ROM would draw for the stars the host pipeline
   harness reports: the ``pipeline star <x>,<y>,<size>`` lines tests/c/pipeline_main.c
   prints for the fixed instant and the opening view, rasterized with the ROM's own
@@ -376,10 +379,16 @@ def test_lit_threshold_sits_below_the_roms_dimmest_star_grey() -> None:
 
 
 def test_cli_exposes_no_threshold_tuning() -> None:
-    """docs/specs/N64P-4-interview.yaml Q04: thresholds are constants, not flags."""
+    """docs/specs/N64P-4-interview.yaml Q04: thresholds are constants, not flags.
+
+    The only flag beyond ``--image``/``--report`` is ``--scene``, which names a smoke scene
+    so the checker can pick a named profile from :data:`SCENE_PROFILES`; it takes no number
+    and cannot tune a threshold, so a caller still cannot move any threshold from the command
+    line.  Every threshold stays a module constant.
+    """
     source = (TOOLS / "check_screenshot.py").read_text()
     flags = [flag for flag in _grep_add_argument(source) if flag.startswith("--")]
-    assert sorted(flags) == ["--image", "--report"], flags
+    assert sorted(flags) == ["--image", "--report", "--scene"], flags
 
 
 def _grep_define(source: str, name: str) -> str:
@@ -677,6 +686,59 @@ def test_dim_hue_only_field_is_lit_counted_and_clears_both_minima(fixture_dir: P
     assert result.counts.orangered_pixels >= checker.MIN_ORANGERED_PIXELS, result.counts
     assert result.passed is True
     assert checker.main(["--image", str(path)]) == 0
+
+
+def test_the_horizon_scene_profile_clears_what_the_global_minima_reject(
+    fixture_dir: Path,
+) -> None:
+    """A field drawn between the two profiles: the global hue minima reject it, the scene-3
+    horizon profile -- about half the counts the near-horizon view measured -- accepts it.
+
+    This is smoke scene 3's picture in miniature: its altitude-2 view puts about half the
+    frame below the horizon, so it draws roughly half the full-sky star field and clears the
+    horizon profile while failing the full-sky minima.  A scene with no profile (and no
+    --scene at all) keeps the global minima, so the flag only ever widens the horizon scene.
+    """
+    grey_min, _grey_max = _rom_grey_bounds()
+    bluewhite = _tinted(HUE_BLUEWHITE_BV, grey_min)
+    orangered = _tinted(HUE_ORANGERED_BV, grey_min)
+    neutral = (grey_min, grey_min, grey_min)
+    assert _luma(bytes(neutral), 0) >= checker.LIT_LUMINANCE_MIN, neutral
+    margin = checker.BLUEWHITE_BLUE_OVER_RED_MARGIN
+    assert abs(neutral[2] - neutral[0]) <= margin, neutral
+
+    rgb = _canvas(320, 240, 0)
+    cursor = [1, checker.TEXT_REGION_EXCLUDE[3] + 1]
+
+    def place(count: int, colour: tuple[int, int, int]) -> None:
+        left = count
+        while left > 0:
+            x, y = cursor
+            if x + 2 >= 320 - 1:
+                x = 1
+                y += 2
+            for dy in (0, 1):
+                for dx in (0, 1):
+                    _put_colour(rgb, 320, x + dx, y + dy, colour)
+            cursor[0] = x + 2
+            left -= 4
+
+    place(60, bluewhite)
+    place(92, orangered)
+    place(452, neutral)
+
+    path = _write_fixture(fixture_dir, "horizon_profile", rgb)
+    result = checker.check_image(path)
+    assert result.counts.lit_pixels == 604, result.counts
+    assert result.counts.bluewhite_pixels == 60, result.counts
+    assert result.counts.orangered_pixels == 92, result.counts
+    assert result.passed is False, "the global hue minima should reject a between-profiles field"
+
+    horizon = checker.check_image(path, scene=3)
+    assert horizon.passed is True, "the scene-3 horizon profile should accept it"
+    assert checker.check_image(path, scene=0).passed is False, "scene 0 keeps the global minima"
+    assert checker.main(["--image", str(path)]) == 1
+    assert checker.main(["--image", str(path), "--scene", "3"]) == 0
 
 
 def test_a_one_hue_field_fails_the_other_hue_rule(fixture_dir: Path) -> None:
@@ -1160,8 +1222,10 @@ def test_fixtures_stay_out_of_git(fixture_dir: Path, known_good_png: Path) -> No
     """Every fixture PNG the gate writes is build output the .gitignore already ignores.
 
     The PRD's data_model records fixtures as generated, never committed: none of the
-    files written here can be committed without a .gitignore change. The single PNG
-    the repository may track is the README's hand-picked docs/screenshot.png; every
+    files written here can be committed without a .gitignore change.  The PNGs the
+    repository may track are the README's hand-picked docs/screenshot.png and the four
+    committed 320x240 smoke-scene references under tests/references/ -- committed test
+    vectors, not fixtures, whose regeneration policy docs/DECISIONS.md records; every
     other tracked PNG is a violation of this rule.
     """
     probe = fixture_dir / "probe.png"
@@ -1182,10 +1246,14 @@ def test_fixtures_stay_out_of_git(fixture_dir: Path, known_good_png: Path) -> No
         ["git", "ls-files", "*.png"], cwd=ROOT, capture_output=True, text=True, check=False
     )
     assert tracked.returncode == 0, tracked.stderr
-    # The one PNG this repository may track is the README's hand-picked screenshot of
-    # the current ROM (docs/screenshot.png, documentation, not a fixture): every PNG
-    # the gates write is still build output and must stay untracked.
-    assert tracked.stdout.strip() in ("", "docs/screenshot.png"), (
-        f"a PNG other than docs/screenshot.png is tracked in git: {tracked.stdout}"
+    # The PNGs this repository may track: the README's hand-picked screenshot of the
+    # current ROM (docs/screenshot.png, documentation, not a fixture) and the four
+    # committed smoke-scene references (test vectors the N64P-17 gate compares against,
+    # docs/DECISIONS.md's N64P-17 entry).  Every PNG the gates write is still build
+    # output and must stay untracked.
+    allowed = {"docs/screenshot.png", *(f"tests/references/scene{n}.png" for n in range(4))}
+    assert set(tracked.stdout.split()) == allowed, (
+        "the tracked PNGs are not the README screenshot plus the four committed smoke "
+        f"references: {tracked.stdout}"
     )
 
