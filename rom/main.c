@@ -406,6 +406,20 @@ static int g_label_tier = LABEL_TIER_ALL;
 #define SKY_TIME_SPEED_DEFAULT 0
 #endif
 
+/* The starting rung of the zoom ladder, for measurement only
+ * (docs/specs/N64P-12-prd.yaml EPIC-1's ladder): the build knob rom/Makefile names
+ * ZOOM_STEP (its own default 0, the widest rung -- today's 90-degree view), fed to
+ * the console build as -DZOOM_STEP and read once at boot below, where it writes
+ * g_view.fov_degrees through starfield_fov_degrees -- the ladder's own lookup,
+ * which clamps an out-of-range step onto the rung it is past -- so
+ * `make smoke ZOOM_STEP=4` opens the 10-degree rung and measures a frame at it
+ * deterministically.  The #ifndef fallback is for a compile that never saw
+ * rom/Makefile, exactly like SKY_TIME_SPEED_DEFAULT's above, so the default build
+ * carries rung 0 either way. */
+#ifndef ZOOM_STEP
+#define ZOOM_STEP 0
+#endif
+
 /* The ladder rung the session is at: the build knob's value the session opens
  * on, and the rung the R/L shoulder control in the frame loop steps with
  * skytime_speed_index_step (src/sky/sky.h) -- one press is one rung, clamped
@@ -834,7 +848,12 @@ static struct star_basis g_basis;
  * and 30 degrees up (azimuth 180, altitude 30), the opening view docs/specs/
  * N64P-3-prd.yaml names for this ROM, which is inside the ranges
  * src/render/starfield.h states for struct star_view; starfield_apply_view keeps
- * it there as the stick pans. */
+ * it there as the stick pans.  fov_degrees is left at its zero initialiser here
+ * and written once at boot through starfield_fov_degrees(ZOOM_STEP), then stepped
+ * one rung at a time from there by the C-left/C-right zoom branches through
+ * starfield_zoom -- the zero initialiser is the rung-0 fallback the projection path
+ * takes either way, so the field the basis is built from is the ladder's rung,
+ * never a second literal. */
 static struct star_view g_view = {
     .azimuth_degrees = 180.0f,
     .altitude_degrees = 30.0f,
@@ -850,14 +869,17 @@ static struct star_view g_view = {
  * single one of them: the night never moves while you pan, so a star's screen place
  * depends on nothing but the look direction it was seen through.
  *
- * The stamp is the pair starfield_apply_view writes -- the azimuth it wrapped into
- * [0, 360) and the altitude it clamped into [0, 90] -- which is what makes the
- * comparison in view_cache_refresh exact float equality rather than a tolerance: for
- * a stick inside the deadzone both deltas are 0.0f, and adding 0.0f to a value that
- * is already inside those ranges leaves every bit of it alone through
- * skytime_normalize_deg and the two clamps.  A stick outside the deadzone, a wrap at
- * 360 or a clamp at 0 or 90 all change at least one of the two numbers, and that is
- * what invalidates the cache.
+ * The stamp is the triple the frame's writers leave in g_view -- the azimuth
+ * starfield_apply_view wrapped into [0, 360), the altitude it clamped into [0, 90]
+ * and the fov_degrees the C-left/C-right zoom branches step through the render
+ * layer's ladder -- which is what makes the comparison in view_cache_refresh exact
+ * float equality rather than a tolerance: for a stick inside the deadzone both
+ * deltas are 0.0f, and adding 0.0f to a value that is already inside those ranges
+ * leaves every bit of it alone through skytime_normalize_deg and the two clamps,
+ * while a rung's field always comes from the ladder table, bit-identical to the rung
+ * it steps to.  A stick outside the deadzone, a wrap at 360, a clamp at 0 or 90 or a
+ * real zoom rung step all change at least one of the three numbers, and that is what
+ * invalidates the cache; a press at either end of the ladder changes none of them.
  *
  * g_view_cache_valid says whether the cache holds a view at all: 0 until a frame has
  * projected the field into it, 1 from then on.  Without it the first frame of a run
@@ -1118,16 +1140,20 @@ static int32_t g_ticks_added;
  * degrees, whatever ares' wall clock (or lavapipe's shader compiles) made of each
  * frame, so two runs over the same N frames are directly comparable.  The altitude
  * step is the smaller one so that 120 frames lift the opening view from altitude 30 to
- * 42 and stay inside the [0, 90] altitude starfield_apply_view clamps to.
+ * 42 and stay inside the [0, 90] altitude starfield_apply_view clamps to.  The steps
+ * below are the rung-0 numbers: stick_delta_degrees carries the rung's
+ * starfield_pan_scale factor on every step it returns, so a run at a narrower rung
+ * pans at that rung's slower rate and the rung-0 sequence is unchanged.
  * ------------------------------------------------------------------------- */
 
 #ifndef SIMULATED_PAN_FRAMES
 #define SIMULATED_PAN_FRAMES 0
 #endif
 
-/* The step the pan moves one axis by in one frame, and the stage name the pan line
- * carries, in the same "stage: ..." shape as the startup and timing names, with its
- * documented shape:
+/* The rung-0 base step the pan moves one axis by in one frame -- the step
+ * stick_delta_degrees returns carries the rung's pan-scale factor on top -- and
+ * the stage name the pan line carries, in the same "stage: ..." shape as the
+ * startup and timing names, with its documented shape:
  *
  *   stage: simulated pan: frames=<int> az_delta_deg=<float> alt_delta_deg=<float>
  *            az_deg=<float> alt_deg=<float>
@@ -2121,12 +2147,24 @@ static void label_precompute(void)
  * ------------------------------------------------------------------------- */
 
 /* The degrees the look direction moves this frame from one stick axis: the
- * deflection as a fraction of a full push, times the pan rate, for the time this
- * frame is worth.  An axis inside the deadzone contributes nothing.  With
- * SIMULATED_PAN_FRAMES > 0 the first N frames take the fixed simulated step instead,
- * which is the only way this function returns something the stick did not ask for. */
+ * deflection as a fraction of a full push, times the pan rate scaled to the
+ * field of view the view is at -- starfield_pan_scale(g_view.fov_degrees), the
+ * rung's fraction of the 90-degree opening field, read once per call, one
+ * division and no trig -- for the time this frame is worth.  The scale is
+ * exactly 1.0 at rung 0, so the pinned 60 deg/s opening rate is bit-identical
+ * there and is about 6.7 deg/s at rung 4: a full-deflection pan crosses the
+ * same fraction of the visible field at every rung.  An axis inside the
+ * deadzone contributes nothing.  With SIMULATED_PAN_FRAMES > 0 the first N
+ * frames take the fixed simulated step, carrying the same scale, instead,
+ * which is the only way this function returns something the stick did not ask
+ * for. */
 static float stick_delta_degrees(int8_t stick, float delta_time)
 {
+    /* The rung's pan-rate factor, read from the render layer's accessor off the
+     * view's own field: the one source of the rung, and the fov/90 ratio no
+     * caller restates. */
+    float pan_scale = starfield_pan_scale(g_view.fov_degrees);
+
 #if SIMULATED_PAN_FRAMES > 0
     /* The simulated pan, and the only place it exists: for the first
      * SIMULATED_PAN_FRAMES frames the axis gets its fixed step instead of anything the
@@ -2134,14 +2172,19 @@ static float stick_delta_degrees(int8_t stick, float delta_time)
      * runtime control.  main calls this once per axis per frame in sequenced statements,
      * stick_x as azimuth first and stick_y as altitude second, so the parity of the call
      * count names the axis, and 2 * SIMULATED_PAN_FRAMES calls is SIMULATED_PAN_FRAMES
-     * frames.  The deadzone and the stick-scaled rate below are what every frame outside
-     * that window gets, and what every frame of a SIMULATED_PAN_FRAMES=0 build gets. */
+     * frames.  The step carries the rung's factor as the stick-scaled rate below does,
+     * so a measurement run pans at the rate of the rung under test and the logged
+     * deltas are the degrees the view actually moved; at rung 0 the scale is exactly
+     * 1.0 and the step is bit-identical to the unscaled one.  The deadzone and the
+     * stick-scaled rate below are what every frame outside that window gets, and what
+     * every frame of a SIMULATED_PAN_FRAMES=0 build gets. */
     if (g_sim_pan_calls < 2 * SIMULATED_PAN_FRAMES) {
         int azimuth_axis = (g_sim_pan_calls % 2) == 0;
         float step = azimuth_axis ? SIMULATED_PAN_AZIMUTH_DEGREES
                                   : SIMULATED_PAN_ALTITUDE_DEGREES;
 
         g_sim_pan_calls++;
+        step *= pan_scale;
         if (azimuth_axis) {
             g_sim_pan_frames++;
             g_sim_pan_azimuth_delta += step;
@@ -2158,7 +2201,7 @@ static float stick_delta_degrees(int8_t stick, float delta_time)
     }
 
     return (float)stick * (STARS_PAN_DEGREES_PER_SECOND
-                           / (float)STARS_STICK_MAX) * delta_time;
+                           / (float)STARS_STICK_MAX) * pan_scale * delta_time;
 }
 
 #if SIMULATED_PAN_FRAMES > 0
@@ -3065,6 +3108,16 @@ static void draw_tonight_panel(void)
  * land on the right answer: same stamp means the same field, any other stamp means
  * the field is re-projected this frame.
  *
+ * The stamp carries the field of view beside the look direction
+ * (docs/specs/N64P-12-prd.yaml EPIC-2): the C-left/C-right branches step
+ * g_view.fov_degrees through the render layer's ladder, so a real rung step fails
+ * this comparison and the one rebuild below re-projects every cached table --
+ * stars, bodies, segments, horizon and compass -- through the single basis the
+ * frame builds, with no second cache and no second stamp.  The equality stays
+ * exact: a rung's field always comes from the ladder table, so the stepped value
+ * is bit-identical to the rung it steps to, and a press at either end of the
+ * ladder leaves the rung, the view and the cache untouched.
+ *
  * A rebuild is the cached path of the previous bead -- one starfield_build_basis for
  * the frame and starfield_project_vector per kept star, no trig -- and it writes the
  * same star_screen values the uncached starfield_project would (the parity of the two
@@ -3111,7 +3164,8 @@ static void view_cache_refresh(void)
     }
 
     if (g_view_cache_valid && g_view.azimuth_degrees == g_view_stamp.azimuth_degrees &&
-        g_view.altitude_degrees == g_view_stamp.altitude_degrees) {
+        g_view.altitude_degrees == g_view_stamp.altitude_degrees &&
+        g_view.fov_degrees == g_view_stamp.fov_degrees) {
         return;
     }
 
@@ -4050,6 +4104,18 @@ int main(void)
                             rdpq_font_load_builtin(FONT_BUILTIN_DEBUG_MONO));
     joypad_init();
 
+    /* The zoom ladder rung the session opens at, written once here at boot into
+     * g_view.fov_degrees (docs/specs/N64P-12-prd.yaml EPIC-1's ladder): the build
+     * knob rom/Makefile names ZOOM_STEP, carried by the fallback above, through
+     * starfield_fov_degrees -- the ladder's own lookup, which clamps an
+     * out-of-range step onto the rung it is past -- so no rung of the ladder is
+     * restated here and the boot rung is never a raw literal.  The default build
+     * sits at rung 0, the widest rung, which is the fixed 90 x 67.5 degree view
+     * the projection path already fell back to, so `make rom` builds the ROM it
+     * always built and `make smoke ZOOM_STEP=4` opens the 10-degree rung; the
+     * azimuth and the altitude above are untouched. */
+    g_view.fov_degrees = starfield_fov_degrees(ZOOM_STEP);
+
     /* dfs_init returns DFS_ESUCCESS (0) and a negative status on failure
      * (/opt/libdragon-src/include/dragonfs.h); a catalog that cannot be mounted
      * is an error the screen has to report, not an ignored return value. */
@@ -4332,6 +4398,43 @@ int main(void)
                 starfield_view_aim(entry->altitude_degrees,
                                    entry->azimuth_degrees, &g_view);
                 g_view_cache_valid = 0;
+            }
+        }
+
+        /* C-left and C-right step the field of view one rung of the zoom ladder
+         * (docs/specs/N64P-12-prd.yaml EPIC-2 / US-2): C-left zooms in one rung
+         * (+1, toward the narrower rungs) and C-right zooms out one rung (-1),
+         * on the same pressed-edge snapshot every branch above reads -- one press
+         * is one rung and a button held through several frames steps once,
+         * because the later frames report the button as held rather than as
+         * pressed.  The step is the render layer's own starfield_zoom
+         * (src/render/starfield.h): it moves g_view.fov_degrees one rung through
+         * the ladder table, clamps silently at both ends and returns 1 only when
+         * the rung actually changed -- so a press at rung 0 or rung 4 is a no-op
+         * that leaves g_view_cache_valid alone and the cache keeps serving the
+         * frame.  A real step invalidates the cache and nothing else: this
+         * frame's view_cache_refresh sees the fov_degrees comparison against the
+         * stamp fail and rebuilds every cached table -- stars, bodies, segments,
+         * horizon and compass -- through the one basis, the single-stamp rule
+         * docs/specs/N64P-12-prd.yaml EPIC-2 names.  The branches write no
+         * toggle and no sky state: not g_lines_on, not the label tier, not the
+         * sky stamp or the dirty flag -- zoom moves the view, never the sky --
+         * and they wear the same UI_MODE_SKY guard as the L/R and D-down
+         * branches below, so the set-time screen and the tonight panel are
+         * unaffected by the C buttons. */
+        if (pressed.c_left) {
+            if (g_ui_mode == UI_MODE_SKY) {
+                if (starfield_zoom(&g_view, +1)) {
+                    g_view_cache_valid = 0;
+                }
+            }
+        }
+
+        if (pressed.c_right) {
+            if (g_ui_mode == UI_MODE_SKY) {
+                if (starfield_zoom(&g_view, -1)) {
+                    g_view_cache_valid = 0;
+                }
             }
         }
 

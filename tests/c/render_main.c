@@ -253,8 +253,54 @@
   *      wrapped azimuth's own -- and the buffer guard is held with a
   *      buffer one byte short of the maximum (left untouched) and the
   *      maximum-sized buffer (receives the full line).
-  *
-  * Everything but the body, labelstar, tonight, siderealpar and moonphase
+  *  23. the zoom ladder (starfield_fov_degrees, starfield_zoom and
+  *      starfield_pan_scale, docs/specs/N64P-12-prd.yaml EPIC-1): every rung's
+  *      horizontal field of view is held to the ladder the PRD names (90, 60,
+  *      40, 25 and 10 degrees, rung 0 the fixed default), a +1 step from rung
+  *      0 lands on 60 degrees and reports a change, a -1 step at rung 0 and a
+  *      +1 step at rung 4 clamp silently and report no change with the field
+  *      left untouched, and the pan-rate factor is exactly 1.0 at rung 0 and
+  *      about 0.111 at rung 4.
+  *  24. the per-rung projection rows (docs/specs/N64P-12-prd.yaml EPIC-4 /
+  *      US-5): one row set per rung of the zoom ladder -- the centre star,
+  *      the rung-edge star, the beyond-cull star, the horizon row and the
+  *      compass row -- driven by starfield_fov_degrees so the harness never
+  *      restates the ladder: the centre star lands at (160, 120) at every
+  *      rung, the direction half the rung's horizontal field from the look
+  *      direction lands on the screen-edge column (the boundary one past the
+  *      last drawn column 319, reported invisible) at every rung, a direction
+  *      91 degrees from the look direction is invisible and zeroed at every
+  *      rung (the cull bound is angular separation and the field of view
+  *      never reaches it), the horizon row moves strictly down and off the
+  *      bottom of the screen as the rung narrows, and the S compass point is
+  *      visible one glyph height above the horizon row at rung 0 and culled
+  *      at the narrower rungs.  The rung-4-subset-of-rung-0 relation is the
+  *      visibility pair: a direction a quarter of the two end rungs' fields
+  *      added off the look direction -- inside the 90 degree field, outside
+  *      the 10 degree one -- is visible at rung 0 and invisible at rung 4.
+   *      Each row is printed as a `zoomrow case=... rung=... az=... alt=...
+   *      x=... y=... visible=...` data row the render gate parses.
+   *  25. the narrow-rung edge rows (docs/specs/N64P-12-prd.yaml EPIC-3 /
+   *      US-4): the edge rules the narrow rungs put under test, held at every
+   *      rung -- a segment with both endpoints inside the field is drawable at
+   *      every rung, while a segment with a below-horizon endpoint, a
+   *      behind-view endpoint or an endpoint the narrowest rung pushes past the
+   *      unwidened guard band is skipped whole with every coordinate zeroed
+   *      (nothing is partially clipped, and an off-screen endpoint inside the
+   *      band is kept at its projected column for the RDP scissor to clip);
+   *      a label anchor that lands inside the reserved readout rectangle at a
+   *      narrow rung is skipped with the zeroed record and placed at the wider
+   *      rungs, a compass mark whose text rectangle crosses the title-safe
+   *      bottom bound at the narrowest rung is skipped there and placed at the
+   *      rungs above it, and the near-zenith alt 85 horizon is rejected with
+   *      zeroed coordinates at every rung.  The segment rows print as
+   *      `segrow rung=... kind=... aaz=... aalt=... baz=... balt=... sx=...
+   *      sy=... ex=... ey=... drawable=...`, the label rows as `labrow
+   *      rung=... anchor=... az=... alt=... x=... y=... visible=...` and the
+   *      compass rows as `cmprow rung=... az=... x=... y=... visible=...`
+   *      data rows the render gate parses.
+   *
+   * Everything but the body, labelstar, tonight, siderealpar and moonphase
  * rows is pure geometry; the body, labelstar, tonight, siderealpar and
  * moonphase rows are the places that call sky_time_build (and sky_precess
  * for the body and labelstar places), and they build committed instants
@@ -300,7 +346,7 @@ static void project(float view_az, float view_alt, float star_az, float star_alt
                     struct star_screen *out)
 {
     struct sky_altaz star;
-    struct star_view view;
+    struct star_view view = {0};
 
     star.altitude_degrees = star_alt;
     star.azimuth_degrees = star_az;
@@ -469,6 +515,926 @@ static void test_fov_span(void)
           high_alt_y < low_alt_y
               && float_close(high_alt_y - 120.0f, 120.0f - low_alt_y, SYM_EPS),
           detail);
+}
+
+/* The zoom ladder of docs/specs/N64P-12-prd.yaml EPIC-1: the five rungs, the
+ * one-rung step with both ends clamped silently, and the pan-rate factor.  The
+ * projection rows of the ladder are driven by starfield_fov_degrees so the
+ * harness never restates the rungs there; this group holds the ladder's own
+ * contract -- every rung's field, the real step from rung 0, the two no-op
+ * clamps at the ends, and the factor the stick rate is scaled by. */
+static void test_zoom_ladder(void)
+{
+    struct star_view view = {0};
+    char detail[256];
+    static const float want_fov[STARFIELD_ZOOM_STEP_COUNT] = {
+        90.0f, 60.0f, 40.0f, 25.0f, 10.0f,
+    };
+    int step;
+    int rung;
+    int ladder_ok = 1;
+    float pan_at_rung_0;
+    float pan_at_rung_4;
+
+    /* The ladder itself: each rung's horizontal field of view, rung 0 the
+     * fixed 90-degree default the projection path falls back to. */
+    for (step = 0; step < STARFIELD_ZOOM_STEP_COUNT; ++step) {
+        if (starfield_fov_degrees(step) != want_fov[step]) {
+            ladder_ok = 0;
+        }
+    }
+    snprintf(detail, sizeof(detail), "ladder_ok=%d over the %d rungs",
+             ladder_ok, STARFIELD_ZOOM_STEP_COUNT);
+    check("zoom: starfield_fov_degrees returns every ladder value",
+          ladder_ok == 1, detail);
+
+    /* A real step: from rung 0, +1 moves one rung narrower -- 60 degrees --
+     * and reports the change. */
+    view.fov_degrees = starfield_fov_degrees(0);
+    rung = starfield_zoom(&view, +1);
+    snprintf(detail, sizeof(detail), "got fov=%.6f return=%d",
+             (double)view.fov_degrees, rung);
+    check("zoom: a step from rung 0 moves to 60 degrees and reports a change",
+          rung == 1 && view.fov_degrees == want_fov[1], detail);
+
+    /* The no-op at the wide end: from rung 0, -1 would step past the ladder,
+     * clamps back onto rung 0, leaves the field untouched and reports no
+     * change. */
+    view.fov_degrees = starfield_fov_degrees(0);
+    rung = starfield_zoom(&view, -1);
+    snprintf(detail, sizeof(detail), "got fov=%.6f return=%d",
+             (double)view.fov_degrees, rung);
+    check("zoom: a step past rung 0 is a no-op that leaves the field unchanged",
+          rung == 0 && view.fov_degrees == starfield_fov_degrees(0), detail);
+
+    /* The no-op at the narrow end: from rung 4, +1 clamps back onto rung 4
+     * and reports no change. */
+    view.fov_degrees = starfield_fov_degrees(STARFIELD_ZOOM_STEP_COUNT - 1);
+    rung = starfield_zoom(&view, +1);
+    snprintf(detail, sizeof(detail), "got fov=%.6f return=%d",
+             (double)view.fov_degrees, rung);
+    check("zoom: a step past rung 4 clamps and is a no-op",
+          rung == 0
+              && view.fov_degrees
+                     == starfield_fov_degrees(STARFIELD_ZOOM_STEP_COUNT - 1),
+          detail);
+
+    /* The pan-rate factor: exactly 1.0 at rung 0, the field the pinned pan
+     * behaviour was measured at. */
+    pan_at_rung_0 = starfield_pan_scale(starfield_fov_degrees(0));
+    snprintf(detail, sizeof(detail), "got %.6f", (double)pan_at_rung_0);
+    check("zoom: pan scale is exactly 1.0 at rung 0",
+          pan_at_rung_0 == 1.0f, detail);
+
+    /* ... and about 0.111 at rung 4, the narrowest rung's fraction of the
+     * widest: 10 / 90. */
+    pan_at_rung_4 =
+        starfield_pan_scale(starfield_fov_degrees(STARFIELD_ZOOM_STEP_COUNT - 1));
+    snprintf(detail, sizeof(detail), "got %.6f", (double)pan_at_rung_4);
+    check("zoom: pan scale is about 0.111 at rung 4",
+          float_close(pan_at_rung_4, 10.0f / 90.0f, 1e-4f), detail);
+}
+
+/* ---- the per-rung projection rows (docs/specs/N64P-12-prd.yaml EPIC-4) ------- */
+
+/* The view every rung row projects through: the opening view az 180 alt 30 the
+ * projection rows of step 3 part 1 use.  The rung's own horizontal field is
+ * read from starfield_fov_degrees per rung, so the harness never restates the
+ * ladder; the five rows of one rung, in row order, are the centre star, the
+ * rung-edge star, the beyond-cull star, the horizon point nearest the view and
+ * the S compass point. */
+#define ZOOM_ROW_VIEW_AZIMUTH_DEGREES 180.0f
+#define ZOOM_ROW_VIEW_ALTITUDE_DEGREES 30.0f
+
+/* The beyond-cull direction: 91 degrees from the look direction, straight
+ * below it -- past the 90 degree cull bound (STARFIELD_CULL_DEGREES inside
+ * src/render/starfield.c) at every rung, the cull being angular separation and
+ * never reached by the field of view. */
+#define ZOOM_ROW_CULL_SEPARATION_DEGREES 91.0f
+
+/* The compass point the rung's compass row places: S at azimuth 180, the one
+ * compass point the opening view's horizon shows, one character of text. */
+#define ZOOM_ROW_COMPASS_AZIMUTH_DEGREES 180.0f
+#define ZOOM_ROW_COMPASS_CHARS 1
+
+static int zoom_row_case_index;
+
+/* Prints one `zoomrow case=... rung=... az=... alt=... x=... y=...
+ * visible=...` data row: the rung the row was projected at, the direction fed
+ * to the projection and the screen placement it landed at. */
+static void print_zoom_row(int rung, float azimuth, float altitude,
+                           const struct star_screen *screen)
+{
+    printf("zoomrow case=%d rung=%d az=%.6f alt=%.6f x=%.6f y=%.6f visible=%d\n",
+           zoom_row_case_index, rung, (double)azimuth, (double)altitude,
+           (double)screen->x, (double)screen->y, screen->visible);
+    ++zoom_row_case_index;
+}
+
+/* The unit vector `offset_degrees` away from the look direction towards screen
+ * right in the screen x plane: forward turned towards right by the offset.
+ * The gnomonic mapping divides the right component by the forward one, so this
+ * direction's tangent-plane offset is exactly the offset itself at any field
+ * of view -- an offset of half the rung's field lands on the screen-edge
+ * column, and the subset pair's offset lands inside the wide rungs' field and
+ * outside the narrow ones'. */
+static struct star_unit_vector zoom_row_direction(const struct star_basis *basis,
+                                                  float offset_degrees)
+{
+    const float offset_radians = sky_deg_to_rad(offset_degrees);
+    const float cos_offset = sky_cosf(offset_radians);
+    const float sin_offset = sky_sinf(offset_radians);
+    struct star_unit_vector direction;
+
+    direction.north = basis->forward.north * cos_offset
+                    + basis->right.north * sin_offset;
+    direction.east = basis->forward.east * cos_offset
+                   + basis->right.east * sin_offset;
+    direction.up = basis->forward.up * cos_offset
+                 + basis->right.up * sin_offset;
+    return direction;
+}
+
+/* The alt/az of a site-frame direction -- the round trip back through the
+ * horizon convention starfield_unit_vector builds the direction in, the same
+ * one the labelstar rows print their anchors' at -- so the row can carry the
+ * direction it projected and the reference path can take it back. */
+static void zoom_row_altaz(const struct star_unit_vector *direction,
+                           float *altitude_degrees, float *azimuth_degrees)
+{
+    *altitude_degrees = sky_rad_to_deg(sky_asinf(direction->up));
+    *azimuth_degrees = skytime_normalize_deg(
+        sky_rad_to_deg(sky_atan2f(direction->east, direction->north)));
+}
+
+static void test_zoom_rows(void)
+{
+    struct star_screen centre[STARFIELD_ZOOM_STEP_COUNT];
+    struct star_screen edge[STARFIELD_ZOOM_STEP_COUNT];
+    struct star_screen cull[STARFIELD_ZOOM_STEP_COUNT];
+    struct star_screen horizon[STARFIELD_ZOOM_STEP_COUNT];
+    struct star_screen compass[STARFIELD_ZOOM_STEP_COUNT];
+    struct star_screen pair_wide;
+    struct star_screen pair_narrow;
+    char detail[256];
+    int rung;
+    int bad;
+    int centre_ok;
+    int edge_ok;
+    int cull_ok;
+    int horizon_ok;
+    int compass_ok;
+    int pair_ok;
+
+    for (rung = 0; rung < STARFIELD_ZOOM_STEP_COUNT; ++rung) {
+        struct star_view view = {0};
+        struct star_basis basis;
+        struct star_unit_vector direction;
+        struct sky_altaz star;
+        const float fov = starfield_fov_degrees(rung);
+
+        view.azimuth_degrees = ZOOM_ROW_VIEW_AZIMUTH_DEGREES;
+        view.altitude_degrees = ZOOM_ROW_VIEW_ALTITUDE_DEGREES;
+        view.fov_degrees = fov;
+        starfield_build_basis(&view, &basis);
+
+        /* The centre star: the look direction itself, which the projection
+         * lands at the screen centre at every field of view. */
+        star.altitude_degrees = ZOOM_ROW_VIEW_ALTITUDE_DEGREES;
+        star.azimuth_degrees = ZOOM_ROW_VIEW_AZIMUTH_DEGREES;
+        starfield_project(&star, &view, &centre[rung]);
+        print_zoom_row(rung, star.azimuth_degrees, star.altitude_degrees,
+                       &centre[rung]);
+
+        /* The rung-edge star: the direction half the rung's horizontal field
+         * from the look direction in the screen x plane, which the gnomonic
+         * mapping puts on the screen-edge column -- the boundary one past the
+         * last drawn column 319, reported invisible -- at every rung. */
+        direction = zoom_row_direction(&basis, fov * 0.5f);
+        zoom_row_altaz(&direction, &star.altitude_degrees, &star.azimuth_degrees);
+        starfield_project(&star, &view, &edge[rung]);
+        print_zoom_row(rung, star.azimuth_degrees, star.altitude_degrees,
+                       &edge[rung]);
+
+        /* The beyond-cull star: past the cull bound at every rung, the cull
+         * being angular separation and never the field of view. */
+        star.altitude_degrees =
+            ZOOM_ROW_VIEW_ALTITUDE_DEGREES - ZOOM_ROW_CULL_SEPARATION_DEGREES;
+        star.azimuth_degrees = ZOOM_ROW_VIEW_AZIMUTH_DEGREES;
+        starfield_project(&star, &view, &cull[rung]);
+        print_zoom_row(rung, star.azimuth_degrees, star.altitude_degrees,
+                       &cull[rung]);
+
+        /* The horizon row: the horizon point nearest the view -- altitude 0
+         * at the view's own azimuth -- the point whose row the horizon line
+         * passes at this rung, projected through the rung's own field. */
+        star.altitude_degrees = 0.0f;
+        star.azimuth_degrees = ZOOM_ROW_VIEW_AZIMUTH_DEGREES;
+        starfield_project(&star, &view, &horizon[rung]);
+        print_zoom_row(rung, star.azimuth_degrees, star.altitude_degrees,
+                       &horizon[rung]);
+
+        /* The compass row: the S point placed through the rung's basis, at
+         * the horizon point's column and one glyph height above its row. */
+        starfield_compass_place(ZOOM_ROW_COMPASS_AZIMUTH_DEGREES,
+                                ZOOM_ROW_COMPASS_CHARS, &basis, &compass[rung]);
+        print_zoom_row(rung, ZOOM_ROW_COMPASS_AZIMUTH_DEGREES, 0.0f,
+                       &compass[rung]);
+    }
+
+    /* The rung-4-subset-of-rung-0 pair: one direction a quarter of the two
+     * end rungs' fields added off the look direction in the screen x plane --
+     * halfway between the two half-fields, inside the widest rung's field and
+     * outside the narrowest one's, derived from the ladder rather than
+     * restated against it -- projected at both ends of the ladder. */
+    {
+        struct star_view view = {0};
+        struct star_basis basis;
+        struct star_unit_vector direction;
+        struct sky_altaz star;
+
+        view.azimuth_degrees = ZOOM_ROW_VIEW_AZIMUTH_DEGREES;
+        view.altitude_degrees = ZOOM_ROW_VIEW_ALTITUDE_DEGREES;
+        view.fov_degrees = starfield_fov_degrees(0);
+        starfield_build_basis(&view, &basis);
+        direction = zoom_row_direction(
+            &basis,
+            0.25f * (starfield_fov_degrees(0)
+                     + starfield_fov_degrees(STARFIELD_ZOOM_STEP_COUNT - 1)));
+        zoom_row_altaz(&direction, &star.altitude_degrees, &star.azimuth_degrees);
+        starfield_project(&star, &view, &pair_wide);
+        print_zoom_row(0, star.azimuth_degrees, star.altitude_degrees,
+                       &pair_wide);
+        view.fov_degrees = starfield_fov_degrees(STARFIELD_ZOOM_STEP_COUNT - 1);
+        starfield_project(&star, &view, &pair_narrow);
+        print_zoom_row(STARFIELD_ZOOM_STEP_COUNT - 1, star.azimuth_degrees,
+                       star.altitude_degrees, &pair_narrow);
+    }
+
+    /* The centre star: (160, 120), visible, at every rung. */
+    bad = -1;
+    for (rung = 0; rung < STARFIELD_ZOOM_STEP_COUNT; ++rung) {
+        if (bad < 0
+            && !(centre[rung].visible == 1
+                 && float_close(centre[rung].x, 160.0f, CENTRE_EPS)
+                 && float_close(centre[rung].y, 120.0f, CENTRE_EPS))) {
+            bad = rung;
+        }
+    }
+    centre_ok = bad < 0;
+    if (bad >= 0) {
+        snprintf(detail, sizeof(detail),
+                 "rung %d got x=%.6f y=%.6f visible=%d", bad,
+                 (double)centre[bad].x, (double)centre[bad].y,
+                 centre[bad].visible);
+    } else {
+        snprintf(detail, sizeof(detail), "all %d rungs land at the centre",
+                 STARFIELD_ZOOM_STEP_COUNT);
+    }
+    check("zoom rows: the centre star lands at (160, 120) at every rung",
+          centre_ok, detail);
+
+    /* The rung-edge star: the screen-edge column at every rung -- x one past
+     * the last drawn column 319, the band the fixed-FOV edge rows are held
+     * in -- reported invisible, on the centre row. */
+    bad = -1;
+    for (rung = 0; rung < STARFIELD_ZOOM_STEP_COUNT; ++rung) {
+        if (bad < 0
+            && !(edge[rung].visible == 0
+                 && float_close(edge[rung].x, 320.0f, FOV_EDGE_EPS)
+                 && float_close(edge[rung].y, 120.0f, FOV_EDGE_EPS))) {
+            bad = rung;
+        }
+    }
+    edge_ok = bad < 0;
+    if (bad >= 0) {
+        snprintf(detail, sizeof(detail),
+                 "rung %d got x=%.6f y=%.6f visible=%d", bad,
+                 (double)edge[bad].x, (double)edge[bad].y, edge[bad].visible);
+    } else {
+        snprintf(detail, sizeof(detail),
+                 "all %d rungs land on the screen-edge column",
+                 STARFIELD_ZOOM_STEP_COUNT);
+    }
+    check("zoom rows: the rung-edge star lands on the screen-edge column at "
+          "every rung", edge_ok, detail);
+
+    /* The beyond-cull star: invisible and zeroed at every rung -- the cull
+     * bound is angular separation and the field of view never reaches it. */
+    bad = -1;
+    for (rung = 0; rung < STARFIELD_ZOOM_STEP_COUNT; ++rung) {
+        if (bad < 0
+            && !(cull[rung].visible == 0 && cull[rung].x == 0.0f
+                 && cull[rung].y == 0.0f)) {
+            bad = rung;
+        }
+    }
+    cull_ok = bad < 0;
+    if (bad >= 0) {
+        snprintf(detail, sizeof(detail),
+                 "rung %d got x=%.6f y=%.6f visible=%d", bad,
+                 (double)cull[bad].x, (double)cull[bad].y, cull[bad].visible);
+    } else {
+        snprintf(detail, sizeof(detail),
+                 "all %d rungs cull the direction past the bound",
+                 STARFIELD_ZOOM_STEP_COUNT);
+    }
+    check("zoom rows: a direction past the 90 degree cull is invisible at "
+          "every rung", cull_ok, detail);
+
+    /* The horizon row: the point's row moves down as the rung narrows -- the
+     * vertical field shrinks while the point's tangent-plane offset stays --
+     * on the screen below the centre at rung 0 and past the bottom edge at
+     * every narrower rung, strictly moving down across the ladder. */
+    bad = -1;
+    for (rung = 0; rung < STARFIELD_ZOOM_STEP_COUNT; ++rung) {
+        int ok;
+
+        if (rung == 0) {
+            ok = horizon[0].visible == 1 && horizon[0].y > 120.0f
+                 && horizon[0].y <= 239.0f;
+        } else {
+            ok = horizon[rung].visible == 0 && horizon[rung].y > 239.0f
+                 && horizon[rung].y > horizon[rung - 1].y;
+        }
+        if (bad < 0 && !ok) {
+            bad = rung;
+        }
+    }
+    horizon_ok = bad < 0;
+    if (bad >= 0) {
+        snprintf(detail, sizeof(detail),
+                 "rung %d got y=%.6f visible=%d", bad,
+                 (double)horizon[bad].y, horizon[bad].visible);
+    } else {
+        snprintf(detail, sizeof(detail),
+                 "the row moves down from %.3f at rung 0 to %.3f at rung %d",
+                 (double)horizon[0].y,
+                 (double)horizon[STARFIELD_ZOOM_STEP_COUNT - 1].y,
+                 STARFIELD_ZOOM_STEP_COUNT - 1);
+    }
+    check("zoom rows: the horizon row moves down and off the screen as the "
+          "rung narrows", horizon_ok, detail);
+
+    /* The compass row: S visible at rung 0 at the horizon point's column and
+     * one glyph height above its row -- the anchor offset the placement
+     * carries -- and culled with x and y at 0 at every narrower rung, where
+     * the horizon point falls off the screen. */
+    bad = -1;
+    for (rung = 0; rung < STARFIELD_ZOOM_STEP_COUNT; ++rung) {
+        int ok;
+
+        if (rung == 0) {
+            ok = compass[0].visible == 1
+                 && float_close(compass[0].x, 160.0f, 0.01f)
+                 && float_close(compass[0].y,
+                                horizon[0].y - STARFIELD_GLYPH_HEIGHT_PX,
+                                0.01f);
+        } else {
+            ok = compass[rung].visible == 0 && compass[rung].x == 0.0f
+                 && compass[rung].y == 0.0f;
+        }
+        if (bad < 0 && !ok) {
+            bad = rung;
+        }
+    }
+    compass_ok = bad < 0;
+    if (bad >= 0) {
+        snprintf(detail, sizeof(detail),
+                 "rung %d got x=%.6f y=%.6f visible=%d", bad,
+                 (double)compass[bad].x, (double)compass[bad].y,
+                 compass[bad].visible);
+    } else {
+        snprintf(detail, sizeof(detail),
+                 "S is visible at rung 0 and culled at the %d narrower rungs",
+                 STARFIELD_ZOOM_STEP_COUNT - 1);
+    }
+    check("zoom rows: the S compass point is visible at rung 0 and culled at "
+          "the narrower rungs", compass_ok, detail);
+
+    /* The subset pair: the direction is inside the widest rung's field and
+     * outside the narrowest one's, so it is visible at rung 0 -- on screen,
+     * right of centre on the centre row -- and invisible at rung 4, past the
+     * right edge: the rung-4-subset-of-rung-0 relation the PRD's US-4 names. */
+    pair_ok = pair_wide.visible == 1
+              && float_band(pair_wide.x, 160.0f, 319.0f)
+              && float_close(pair_wide.y, 120.0f, CENTRE_EPS)
+              && pair_narrow.visible == 0 && pair_narrow.x > 319.0f;
+    snprintf(detail, sizeof(detail),
+             "rung 0 got x=%.6f y=%.6f visible=%d, rung %d got x=%.6f"
+             " visible=%d",
+             (double)pair_wide.x, (double)pair_wide.y, pair_wide.visible,
+             STARFIELD_ZOOM_STEP_COUNT - 1, (double)pair_narrow.x,
+             pair_narrow.visible);
+    check("zoom rows: a direction inside the 90 degree field but outside the "
+          "10 degree field is visible at rung 0 and culled at rung 4",
+          pair_ok, detail);
+}
+
+/* ---- the narrow-rung edge rows (docs/specs/N64P-12-prd.yaml EPIC-3 / US-4) --- */
+
+/* The edge rules the narrow rungs put under test, held at every rung of the
+ * ladder: the whole-segment skip of the constellation lines (an endpoint culled
+ * behind the view, below the horizon or past the guard band skips the whole
+ * segment, nothing is partially clipped, and the band is not widened for a
+ * narrow rung), the label and compass skips at the bounds (a placement the
+ * reserved readout rectangle or the title-safe text rectangle rejects is
+ * skipped with the zeroed record, never clipped onto a bound), and the
+ * near-zenith horizon rejection.  The segment and label rows project through
+ * the opening view az 180 alt 30 the per-rung projection rows use; the compass
+ * rows project through the near-horizon view below, whose horizon point is
+ * still on screen at the narrowest rung -- the one placement where a compass
+ * mark's text rectangle, not the horizon point itself, is what fails the
+ * title-safe bound. */
+
+/* The near-horizon view the compass edge rows place through: the same azimuth
+ * as the opening view, altitude 3.5 degrees -- low enough that the view's own
+ * horizon point (S, one character of text one glyph height above it) is still
+ * on screen inside the narrowest rung's 7.5 degree vertical field, high enough
+ * that the text rectangle drawn over it crosses the title-safe bottom bound
+ * there and the mark is skipped at that rung alone. */
+#define ZOOM_EDGE_COMPASS_VIEW_AZIMUTH_DEGREES 180.0f
+#define ZOOM_EDGE_COMPASS_VIEW_ALTITUDE_DEGREES 3.5f
+
+/* The compass point the edge rows place: S at azimuth 180, one character of
+ * text -- the same point the per-rung compass rows place. */
+#define ZOOM_EDGE_COMPASS_AZIMUTH_DEGREES 180.0f
+#define ZOOM_EDGE_COMPASS_CHARS 1
+
+/* The two label anchors the reserved-rectangle edge rows place, as
+ * tangent-plane weights: the direction forward + right_weight * right +
+ * up_weight * up, normalized, has right/forward = right_weight and
+ * up/forward = up_weight exactly, so its placement is
+ * 160 + right_weight * (160 / tan_half_fov_x) by
+ * 120 - up_weight * (120 / tan_half_fov_y) at every field of view.  Anchor A
+ * (weights -0.05, +0.05) is placed at every rung wider than the narrowest and
+ * lands inside the reserved readout rectangle at rung 4; anchor B (weights
+ * -0.10, +0.12) is placed at every rung wider than rung 3, lands inside the
+ * reserved rectangle at rung 3 and off the screen's left edge at rung 4, so
+ * the two anchors witness the reserved-rectangle skip at both narrow rungs. */
+#define ZOOM_EDGE_ANCHOR_A_RIGHT_WEIGHT (-0.05f)
+#define ZOOM_EDGE_ANCHOR_A_UP_WEIGHT 0.05f
+#define ZOOM_EDGE_ANCHOR_B_RIGHT_WEIGHT (-0.10f)
+#define ZOOM_EDGE_ANCHOR_B_UP_WEIGHT 0.12f
+
+/* The segment endpoint offsets, in degrees from the look direction: the
+ * in-field pair sits +/-2 degrees off the look direction in the screen x
+ * plane, inside every rung's field; the below-horizon endpoint 60 degrees
+ * below it, in front of the view but under the horizon; the behind-view
+ * endpoint 95 degrees off it, past the 90 degree cull; and the off-band
+ * endpoint 35 degrees off it in the screen x plane -- in front and above the
+ * horizon at every rung, but pushed past the guard band's right bound at the
+ * narrowest rung, where the 10 degree field's tangent mapping scales the
+ * offset by 160 / tan(5 degrees) and the unwidened band (STARFIELD_GUARD_BAND_*
+ * in src/render/starfield.h) ends at column 1320. */
+#define ZOOM_EDGE_SEG_IN_FIELD_OFFSET_DEGREES 2.0f
+#define ZOOM_EDGE_SEG_BELOW_HORIZON_OFFSET_DEGREES 60.0f
+#define ZOOM_EDGE_SEG_BEHIND_VIEW_OFFSET_DEGREES 95.0f
+#define ZOOM_EDGE_SEG_OFF_BAND_OFFSET_DEGREES 35.0f
+
+/* The near-zenith view the horizon rejection is held at: altitude 85 degrees,
+ * the same near-zenith witness the fixed-FOV horizon rows use, at every rung
+ * of the ladder -- the rejection is the guard band on the line's row, and the
+ * row only moves further out as the rung narrows. */
+#define ZOOM_EDGE_NEAR_ZENITH_ALTITUDE_DEGREES 85.0f
+
+/* The number of segment kinds the rows hold: both endpoints inside the field,
+ * one endpoint below the horizon, one endpoint behind the view, and one
+ * endpoint the narrow rungs push past the guard band. */
+#define ZOOM_EDGE_SEG_KIND_COUNT 4
+
+/* The unit direction the look direction turned `offset_degrees` towards
+ * `axis`, `sign` +1 towards the axis and -1 away from it: forward rotated in
+ * the plane it spans with `axis`, the construction zoom_row_direction builds
+ * the rung-edge rows with for the right axis.  The up axis with sign -1 is
+ * the below-horizon endpoint, straight down from the look direction; an
+ * offset past 90 degrees puts the direction behind the view. */
+static struct star_unit_vector zoom_edge_rotated(const struct star_unit_vector *forward,
+                                                 const struct star_unit_vector *axis,
+                                                 float offset_degrees, float sign)
+{
+    const float offset_radians = sky_deg_to_rad(offset_degrees);
+    const float cos_offset = sky_cosf(offset_radians);
+    const float sin_offset = sign * sky_sinf(offset_radians);
+    struct star_unit_vector direction;
+
+    direction.north = forward->north * cos_offset + axis->north * sin_offset;
+    direction.east = forward->east * cos_offset + axis->east * sin_offset;
+    direction.up = forward->up * cos_offset + axis->up * sin_offset;
+    return direction;
+}
+
+/* The unit direction with the tangent-plane weights right_weight and
+ * up_weight: forward + right_weight * right + up_weight * up, normalized --
+ * the inverse of the gnomonic mapping the label anchors are placed through,
+ * so the direction's placement is set by its weights alone and not by the
+ * rung's field. */
+static struct star_unit_vector zoom_edge_anchor(const struct star_basis *basis,
+                                                float right_weight, float up_weight)
+{
+    const float norm = sky_sqrtf(1.0f + right_weight * right_weight
+                                 + up_weight * up_weight);
+    struct star_unit_vector direction;
+
+    direction.north = (basis->forward.north + right_weight * basis->right.north
+                       + up_weight * basis->up.north) / norm;
+    direction.east = (basis->forward.east + right_weight * basis->right.east
+                      + up_weight * basis->up.east) / norm;
+    direction.up = (basis->forward.up + right_weight * basis->right.up
+                    + up_weight * basis->up.up) / norm;
+    return direction;
+}
+
+/* Prints one `segrow rung=... kind=... aaz=... aalt=... baz=... balt=...
+ * sx=... sy=... ex=... ey=... drawable=...` data row: the rung and kind the
+ * segment was projected at, the two endpoint directions as alt/az pairs the
+ * oracle can recompute from, and the four endpoint coordinates and drawable
+ * flag starfield_project_segment_vector wrote. */
+static void print_seg_row(int rung, int kind,
+                          const struct star_unit_vector *start,
+                          const struct star_unit_vector *end,
+                          const struct star_segment_screen *segment)
+{
+    float start_altitude;
+    float start_azimuth;
+    float end_altitude;
+    float end_azimuth;
+
+    zoom_row_altaz(start, &start_altitude, &start_azimuth);
+    zoom_row_altaz(end, &end_altitude, &end_azimuth);
+    printf("segrow rung=%d kind=%d aaz=%.6f aalt=%.6f baz=%.6f balt=%.6f"
+           " sx=%.6f sy=%.6f ex=%.6f ey=%.6f drawable=%d\n",
+           rung, kind, (double)start_azimuth, (double)start_altitude,
+           (double)end_azimuth, (double)end_altitude,
+           (double)segment->start_x, (double)segment->start_y,
+           (double)segment->end_x, (double)segment->end_y,
+           segment->drawable);
+}
+
+/* Prints one `labrow rung=... anchor=... az=... alt=... x=... y=...
+ * visible=...` data row: the rung and anchor the placement was made at, the
+ * anchor direction as an alt/az pair, and the placement starfield_label_place
+ * wrote. */
+static void print_lab_row(int rung, int anchor,
+                          const struct star_unit_vector *direction,
+                          const struct star_screen *place)
+{
+    float altitude;
+    float azimuth;
+
+    zoom_row_altaz(direction, &altitude, &azimuth);
+    printf("labrow rung=%d anchor=%d az=%.6f alt=%.6f x=%.6f y=%.6f"
+           " visible=%d\n",
+           rung, anchor, (double)azimuth, (double)altitude,
+           (double)place->x, (double)place->y, place->visible);
+}
+
+/* Prints one `cmprow rung=... az=... x=... y=... visible=...` data row: the
+ * rung the placement was made at, the compass point's azimuth, and the
+ * placement starfield_compass_place wrote -- the offset baseline the draw
+ * stage reads, not the horizon point under it. */
+static void print_cmp_row(int rung, float azimuth, const struct star_screen *place)
+{
+    printf("cmprow rung=%d az=%.6f x=%.6f y=%.6f visible=%d\n",
+           rung, (double)azimuth, (double)place->x, (double)place->y,
+           place->visible);
+}
+
+/* 1 when every coordinate of the segment record is exactly 0: the zeroed
+ * record a skipped segment leaves, so no caller can hand the rasteriser a
+ * coordinate the whole-segment rule never kept. */
+static int segment_zeroed(const struct star_segment_screen *segment)
+{
+    return segment->start_x == 0.0f && segment->start_y == 0.0f
+           && segment->end_x == 0.0f && segment->end_y == 0.0f;
+}
+
+static void test_zoom_edge_rows(void)
+{
+    struct star_segment_screen
+        segments[ZOOM_EDGE_SEG_KIND_COUNT][STARFIELD_ZOOM_STEP_COUNT];
+    struct star_screen labels[2][STARFIELD_ZOOM_STEP_COUNT];
+    struct star_screen compass[STARFIELD_ZOOM_STEP_COUNT];
+    struct star_horizon zenith_horizons[STARFIELD_ZOOM_STEP_COUNT];
+    char detail[256];
+    int rung;
+    int bad;
+    int in_field_ok;
+    int below_horizon_ok;
+    int behind_view_ok;
+    int off_band_ok;
+    int anchor_ok;
+    int compass_ok;
+    int zenith_ok;
+
+    for (rung = 0; rung < STARFIELD_ZOOM_STEP_COUNT; ++rung) {
+        struct star_view view = {0};
+        struct star_view edge_view = {0};
+        struct star_view zenith_view = {0};
+        struct star_basis basis;
+        struct star_basis edge_basis;
+        struct star_basis zenith_basis;
+        struct star_unit_vector start;
+        struct star_unit_vector end;
+        struct star_unit_vector anchor;
+        const float fov = starfield_fov_degrees(rung);
+
+        view.azimuth_degrees = ZOOM_ROW_VIEW_AZIMUTH_DEGREES;
+        view.altitude_degrees = ZOOM_ROW_VIEW_ALTITUDE_DEGREES;
+        view.fov_degrees = fov;
+        starfield_build_basis(&view, &basis);
+
+        /* The in-field segment: both endpoints +/-2 degrees off the look
+         * direction in the screen x plane, inside every rung's field, above
+         * the horizon and in front of the view at every rung. */
+        start = zoom_edge_rotated(&basis.forward, &basis.right,
+                                  ZOOM_EDGE_SEG_IN_FIELD_OFFSET_DEGREES, 1.0f);
+        end = zoom_edge_rotated(&basis.forward, &basis.right,
+                                ZOOM_EDGE_SEG_IN_FIELD_OFFSET_DEGREES, -1.0f);
+        starfield_project_segment_vector(&start, &end, &basis, &segments[0][rung]);
+        print_seg_row(rung, 0, &start, &end, &segments[0][rung]);
+
+        /* The below-horizon segment: the start endpoint the in-field one,
+         * the end endpoint 60 degrees straight down from the look direction --
+         * in front of the view (its forward component is cos(60 degrees)) but
+         * under the horizon (its site-up component is negative), the one
+         * endpoint the whole-segment rule rejects at every rung. */
+        start = zoom_edge_rotated(&basis.forward, &basis.right,
+                                  ZOOM_EDGE_SEG_IN_FIELD_OFFSET_DEGREES, 1.0f);
+        end = zoom_edge_rotated(&basis.forward, &basis.up,
+                                ZOOM_EDGE_SEG_BELOW_HORIZON_OFFSET_DEGREES, -1.0f);
+        starfield_project_segment_vector(&start, &end, &basis, &segments[1][rung]);
+        print_seg_row(rung, 1, &start, &end, &segments[1][rung]);
+
+        /* The behind-view segment: the end endpoint 95 degrees off the look
+         * direction, past the 90 degree cull -- its forward component is
+         * cos(95 degrees), not clearly positive, at every rung. */
+        start = zoom_edge_rotated(&basis.forward, &basis.right,
+                                  ZOOM_EDGE_SEG_IN_FIELD_OFFSET_DEGREES, 1.0f);
+        end = zoom_edge_rotated(&basis.forward, &basis.right,
+                                ZOOM_EDGE_SEG_BEHIND_VIEW_OFFSET_DEGREES, 1.0f);
+        starfield_project_segment_vector(&start, &end, &basis, &segments[2][rung]);
+        print_seg_row(rung, 2, &start, &end, &segments[2][rung]);
+
+        /* The off-band segment: the start endpoint 2 degrees left of the look
+         * direction, the end endpoint 35 degrees right of it -- in front and
+         * above the horizon at every rung, on screen at rung 0, off screen but
+         * inside the guard band at the rungs in between, and past the band's
+         * right bound at the narrowest rung, where the tangent mapping scales
+         * the offset past column 1320. */
+        start = zoom_edge_rotated(&basis.forward, &basis.right,
+                                  ZOOM_EDGE_SEG_IN_FIELD_OFFSET_DEGREES, -1.0f);
+        end = zoom_edge_rotated(&basis.forward, &basis.right,
+                                ZOOM_EDGE_SEG_OFF_BAND_OFFSET_DEGREES, 1.0f);
+        starfield_project_segment_vector(&start, &end, &basis, &segments[3][rung]);
+        print_seg_row(rung, 3, &start, &end, &segments[3][rung]);
+
+        /* The two label anchors through the rung's own placement: anchor A
+         * lands inside the reserved readout rectangle at the narrowest rung,
+         * anchor B at rung 3 (and off the screen's left edge at the
+         * narrowest), each placed at every wider rung. */
+        anchor = zoom_edge_anchor(&basis, ZOOM_EDGE_ANCHOR_A_RIGHT_WEIGHT,
+                                  ZOOM_EDGE_ANCHOR_A_UP_WEIGHT);
+        starfield_label_place(&anchor, &basis, &labels[0][rung]);
+        print_lab_row(rung, 0, &anchor, &labels[0][rung]);
+
+        anchor = zoom_edge_anchor(&basis, ZOOM_EDGE_ANCHOR_B_RIGHT_WEIGHT,
+                                  ZOOM_EDGE_ANCHOR_B_UP_WEIGHT);
+        starfield_label_place(&anchor, &basis, &labels[1][rung]);
+        print_lab_row(rung, 1, &anchor, &labels[1][rung]);
+
+        /* The S compass point through the near-horizon view: on screen at
+         * every rung, but its text rectangle crosses the title-safe bottom
+         * bound at the narrowest rung, where the mark is skipped there alone. */
+        edge_view.azimuth_degrees = ZOOM_EDGE_COMPASS_VIEW_AZIMUTH_DEGREES;
+        edge_view.altitude_degrees = ZOOM_EDGE_COMPASS_VIEW_ALTITUDE_DEGREES;
+        edge_view.fov_degrees = fov;
+        starfield_build_basis(&edge_view, &edge_basis);
+        starfield_compass_place(ZOOM_EDGE_COMPASS_AZIMUTH_DEGREES,
+                                ZOOM_EDGE_COMPASS_CHARS, &edge_basis, &compass[rung]);
+        print_cmp_row(rung, ZOOM_EDGE_COMPASS_AZIMUTH_DEGREES, &compass[rung]);
+
+        /* The near-zenith horizon at this rung: the alt 85 view whose line
+         * row passes the guard band, at every field of view. */
+        zenith_view.azimuth_degrees = ZOOM_ROW_VIEW_AZIMUTH_DEGREES;
+        zenith_view.altitude_degrees = ZOOM_EDGE_NEAR_ZENITH_ALTITUDE_DEGREES;
+        zenith_view.fov_degrees = fov;
+        starfield_build_basis(&zenith_view, &zenith_basis);
+        starfield_horizon_line(&zenith_basis, &zenith_horizons[rung]);
+    }
+
+    /* The in-field segment: drawable at every rung -- the control the three
+     * skipped kinds are read against. */
+    bad = -1;
+    for (rung = 0; rung < STARFIELD_ZOOM_STEP_COUNT; ++rung) {
+        if (bad < 0 && segments[0][rung].drawable != 1) {
+            bad = rung;
+        }
+    }
+    in_field_ok = bad < 0;
+    if (bad >= 0) {
+        snprintf(detail, sizeof(detail), "rung %d got drawable=%d",
+                 bad, segments[0][bad].drawable);
+    } else {
+        snprintf(detail, sizeof(detail), "drawable at all %d rungs",
+                 STARFIELD_ZOOM_STEP_COUNT);
+    }
+    check("zoom edge rows: a segment with both endpoints inside the field is "
+          "drawable at every rung", in_field_ok, detail);
+
+    /* The below-horizon segment: skipped whole and zeroed at every rung --
+     * the in-front endpoint under the horizon rejects the whole segment, and
+     * no coordinate of it survives. */
+    bad = -1;
+    for (rung = 0; rung < STARFIELD_ZOOM_STEP_COUNT; ++rung) {
+        if (bad < 0
+            && !(segments[1][rung].drawable == 0 && segment_zeroed(&segments[1][rung]))) {
+            bad = rung;
+        }
+    }
+    below_horizon_ok = bad < 0;
+    if (bad >= 0) {
+        snprintf(detail, sizeof(detail),
+                 "rung %d got drawable=%d ex=%.6f ey=%.6f", bad,
+                 segments[1][bad].drawable, (double)segments[1][bad].end_x,
+                 (double)segments[1][bad].end_y);
+    } else {
+        snprintf(detail, sizeof(detail),
+                 "skipped whole and zeroed at all %d rungs",
+                 STARFIELD_ZOOM_STEP_COUNT);
+    }
+    check("zoom edge rows: a segment with a below-horizon endpoint is skipped "
+          "whole and zeroed at every rung", below_horizon_ok, detail);
+
+    /* The behind-view segment: skipped whole and zeroed at every rung -- the
+     * endpoint past the cull rejects the whole segment. */
+    bad = -1;
+    for (rung = 0; rung < STARFIELD_ZOOM_STEP_COUNT; ++rung) {
+        if (bad < 0
+            && !(segments[2][rung].drawable == 0 && segment_zeroed(&segments[2][rung]))) {
+            bad = rung;
+        }
+    }
+    behind_view_ok = bad < 0;
+    if (bad >= 0) {
+        snprintf(detail, sizeof(detail),
+                 "rung %d got drawable=%d ex=%.6f ey=%.6f", bad,
+                 segments[2][bad].drawable, (double)segments[2][bad].end_x,
+                 (double)segments[2][bad].end_y);
+    } else {
+        snprintf(detail, sizeof(detail),
+                 "skipped whole and zeroed at all %d rungs",
+                 STARFIELD_ZOOM_STEP_COUNT);
+    }
+    check("zoom edge rows: a segment with a behind-view endpoint is skipped "
+          "whole and zeroed at every rung", behind_view_ok, detail);
+
+    /* The off-band segment: drawable at rung 0 with both endpoints on screen;
+     * drawable at the rungs in between with the off-screen end endpoint kept
+     * at its projected column past 319 -- the RDP scissor clips the line at
+     * the screen edge, the render layer does not clip it away; and skipped
+     * whole and zeroed at the narrowest rung, where the endpoint is past the
+     * unwidened guard band's right bound. */
+    bad = -1;
+    for (rung = 0; rung < STARFIELD_ZOOM_STEP_COUNT; ++rung) {
+        int ok;
+
+        if (rung == STARFIELD_ZOOM_STEP_COUNT - 1) {
+            ok = segments[3][rung].drawable == 0
+                 && segment_zeroed(&segments[3][rung]);
+        } else if (rung == 0) {
+            ok = segments[3][rung].drawable == 1;
+        } else {
+            ok = segments[3][rung].drawable == 1
+                 && segments[3][rung].end_x > 319.0f;
+        }
+        if (bad < 0 && !ok) {
+            bad = rung;
+        }
+    }
+    off_band_ok = bad < 0;
+    if (bad >= 0) {
+        snprintf(detail, sizeof(detail),
+                 "rung %d got drawable=%d ex=%.6f", bad,
+                 segments[3][bad].drawable, (double)segments[3][bad].end_x);
+    } else {
+        snprintf(detail, sizeof(detail),
+                 "drawable at rungs 0..%d, skipped at rung %d",
+                 STARFIELD_ZOOM_STEP_COUNT - 2,
+                 STARFIELD_ZOOM_STEP_COUNT - 1);
+    }
+    check("zoom edge rows: a segment endpoint past the guard band skips the "
+          "whole segment at the narrow rung and keeps its off-screen endpoints "
+          "at the rungs in between", off_band_ok, detail);
+
+    /* The label anchors: anchor A placed at every rung wider than the
+     * narrowest and skipped with the zeroed record at the narrowest, where it
+     * lands inside the reserved readout rectangle; anchor B placed at every
+     * rung wider than rung 3 and skipped at rungs 3 and 4 -- the reserved
+     * rectangle at rung 3, the off-screen cull at rung 4.  A skipped record
+     * is zeroed, never clamped onto a rectangle bound: the skip is whole. */
+    bad = -1;
+    for (rung = 0; rung < STARFIELD_ZOOM_STEP_COUNT; ++rung) {
+        int anchor_a_ok;
+        int anchor_b_ok;
+
+        if (rung <= STARFIELD_ZOOM_STEP_COUNT - 2) {
+            anchor_a_ok = labels[0][rung].visible == 1;
+        } else {
+            anchor_a_ok = labels[0][rung].visible == 0
+                          && labels[0][rung].x == 0.0f
+                          && labels[0][rung].y == 0.0f;
+        }
+        if (rung <= STARFIELD_ZOOM_STEP_COUNT - 3) {
+            anchor_b_ok = labels[1][rung].visible == 1;
+        } else {
+            anchor_b_ok = labels[1][rung].visible == 0
+                          && labels[1][rung].x == 0.0f
+                          && labels[1][rung].y == 0.0f;
+        }
+        if (bad < 0 && !(anchor_a_ok && anchor_b_ok)) {
+            bad = rung;
+        }
+    }
+    anchor_ok = bad < 0;
+    if (bad >= 0) {
+        snprintf(detail, sizeof(detail),
+                 "rung %d got A visible=%d x=%.6f y=%.6f, B visible=%d"
+                 " x=%.6f y=%.6f", bad, labels[0][bad].visible,
+                 (double)labels[0][bad].x, (double)labels[0][bad].y,
+                 labels[1][bad].visible, (double)labels[1][bad].x,
+                 (double)labels[1][bad].y);
+    } else {
+        snprintf(detail, sizeof(detail),
+                 "A placed at rungs 0..%d and skipped at rung %d, B placed at "
+                 "rungs 0..%d and skipped at rungs %d..%d",
+                 STARFIELD_ZOOM_STEP_COUNT - 2, STARFIELD_ZOOM_STEP_COUNT - 1,
+                 STARFIELD_ZOOM_STEP_COUNT - 3, STARFIELD_ZOOM_STEP_COUNT - 2,
+                 STARFIELD_ZOOM_STEP_COUNT - 1);
+    }
+    check("zoom edge rows: an anchor inside the reserved readout rectangle is "
+          "skipped with a zeroed record at the narrow rung and placed at rung "
+          "0", anchor_ok, detail);
+
+    /* The compass mark: placed at every rung wider than the narrowest, one
+     * glyph height above its horizon point, and skipped with the zeroed
+     * record at the narrowest rung, where its text rectangle crosses the
+     * title-safe bottom bound. */
+    bad = -1;
+    for (rung = 0; rung < STARFIELD_ZOOM_STEP_COUNT; ++rung) {
+        int ok;
+
+        if (rung == STARFIELD_ZOOM_STEP_COUNT - 1) {
+            ok = compass[rung].visible == 0
+                 && compass[rung].x == 0.0f && compass[rung].y == 0.0f;
+        } else {
+            ok = compass[rung].visible == 1;
+        }
+        if (bad < 0 && !ok) {
+            bad = rung;
+        }
+    }
+    compass_ok = bad < 0;
+    if (bad >= 0) {
+        snprintf(detail, sizeof(detail), "rung %d got visible=%d x=%.6f y=%.6f",
+                 bad, compass[bad].visible, (double)compass[bad].x,
+                 (double)compass[bad].y);
+    } else {
+        snprintf(detail, sizeof(detail),
+                 "placed at rungs 0..%d, skipped at rung %d",
+                 STARFIELD_ZOOM_STEP_COUNT - 2, STARFIELD_ZOOM_STEP_COUNT - 1);
+    }
+    check("zoom edge rows: a compass mark past a title-safe bound is skipped "
+          "at the narrow rung and placed at the wide rungs", compass_ok, detail);
+
+    /* The near-zenith horizon: visible 0 with every coordinate zeroed at
+     * every rung -- the alt 85 view's line row passes the guard band at the
+     * widest rung and only moves further out as the rung narrows, so the
+     * rejection holds at all five fields of view. */
+    bad = -1;
+    for (rung = 0; rung < STARFIELD_ZOOM_STEP_COUNT; ++rung) {
+        if (bad < 0
+            && !(zenith_horizons[rung].visible == 0
+                 && zenith_horizons[rung].x0 == 0.0f
+                 && zenith_horizons[rung].y0 == 0.0f
+                 && zenith_horizons[rung].x1 == 0.0f
+                 && zenith_horizons[rung].y1 == 0.0f)) {
+            bad = rung;
+        }
+    }
+    zenith_ok = bad < 0;
+    if (bad >= 0) {
+        snprintf(detail, sizeof(detail),
+                 "rung %d got visible=%d y0=%.6f y1=%.6f", bad,
+                 zenith_horizons[bad].visible,
+                 (double)zenith_horizons[bad].y0,
+                 (double)zenith_horizons[bad].y1);
+    } else {
+        snprintf(detail, sizeof(detail),
+                 "rejected at all %d rungs", STARFIELD_ZOOM_STEP_COUNT);
+    }
+    check("zoom edge rows: the near-zenith horizon rejection holds at every "
+          "rung", zenith_ok, detail);
 }
 
 static void test_cull(void)
@@ -1317,7 +2283,7 @@ static void test_luma_order(void)
 static void test_apply_view(void)
 
 {
-    struct star_view view;
+    struct star_view view = {0};
     char detail[192];
 
     /* Wrapping azimuth past 360: 350 + 20 = 370 -> 10, altitude untouched. */
@@ -1507,7 +2473,7 @@ static struct star_screen place_label_case(int case_index,
 static void test_label_placement(void)
 {
     struct sky_time time;
-    struct star_view view;
+    struct star_view view = {0};
     struct star_basis basis;
     struct star_screen screens[7];
     char detail[192];
@@ -2192,7 +3158,7 @@ static void test_sidereal_projection_parity(void)
 {
     struct sky_time time0;
     struct sky_time time1;
-    struct star_view view;
+    struct star_view view = {0};
     struct star_basis basis;
     struct star_unit_vector pole;
     float delta_hours;
@@ -3031,7 +3997,7 @@ static void test_horizon(void)
     int level_ok = 1;
 
     for (i = 0; i < HORIZON_CASE_COUNT; i++) {
-        struct star_view view;
+        struct star_view view = {0};
         struct star_basis basis;
         struct star_unit_vector horizon_place;
 
@@ -3278,7 +4244,7 @@ static void test_compass(void)
     int zero_ok = 1;
 
     for (i = 0; i < COMPASS_CASE_COUNT; i++) {
-        struct star_view view;
+        struct star_view view = {0};
         struct star_basis basis;
         struct star_unit_vector direction;
         float azimuth = (float)(45 * cases[i].bucket);
@@ -3483,7 +4449,7 @@ static void test_readout(void)
     char detail[192];
     char exact[STARFIELD_READOUT_MAX_BYTES];
     char small[STARFIELD_READOUT_MAX_BYTES - 1];
-    struct star_view view;
+    struct star_view view = {0};
     int i;
     int lines_ok = 1;
     int wrap_ok = 1;
@@ -3580,6 +4546,9 @@ int main(void)
 {
     test_centre();
     test_fov_span();
+    test_zoom_ladder();
+    test_zoom_rows();
+    test_zoom_edge_rows();
     test_cull();
     test_off_screen();
     test_magnitude();

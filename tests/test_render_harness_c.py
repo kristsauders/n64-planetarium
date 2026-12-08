@@ -52,6 +52,40 @@ without paying for the whole sky library:
   builds that prove each culling rule load-bearing, lives in
   tests/test_label_harness_c.py.
 
+* the per-rung projection rows of docs/specs/N64P-12-prd.yaml EPIC-4 print one
+  `zoomrow` data row per rung per kind -- centre, rung-edge, beyond-cull,
+  horizon and compass -- plus the rung-4-subset-of-rung-0 visibility pair, and
+  this file holds the row set, the contract the harness's own checks state, and
+  the rung oracle the EPIC-4 Decision extends this file with (not a per-ticket
+  copy): the oracle's constants are read out of the sources rather than
+  restated, it recomputes every row's x/y in double from the row's own az/alt
+  and its rung's gnomonic half-field tangents, holds the visible flags exactly
+  -- the beyond-cull row visible 0 at every rung, the rung-4 pair against the
+  oracle's recomputed screen-bounds test -- and holds the positions to the
+  1e-3 px band stated next to each test, with the perturbation builds (a wrong
+   rung tangent, a widened guard band) proving the oracle rejects rows the
+   committed rules would not print.
+
+* the narrow-rung edge rows of docs/specs/N64P-12-prd.yaml EPIC-3 / US-4
+  print one `segrow` data row per segment kind per rung (four kinds: both
+  endpoints inside the field, a below-horizon endpoint, a behind-view
+  endpoint, an endpoint the narrowest rung pushes past the unwidened guard
+  band), one `labrow` row per label anchor per rung (two anchors that land
+  inside the reserved readout rectangle at the narrow rungs) and one
+  `cmprow` row per rung (the S compass point through a near-horizon view,
+  whose text rectangle crosses the title-safe bottom bound at the narrowest
+  rung).  This file holds the row set and the verdict contract, recomputes
+  every row with the same double oracle extended with the whole-segment,
+  label and compass rules -- the guard band, the reserved rectangle and the
+  title-safe bounds read out of the sources, not restated -- and proves the
+  skips are the rules they name: the off-band segment's endpoint is in front
+  and above the horizon and past the band alone, the skipped label anchor is
+  on screen and inside the reserved rectangle alone, the skipped compass
+  mark's horizon point is on screen and its text rectangle past the
+  title-safe bound alone.  A scratch build that widens the segment guard
+  band turns the rung-4 off-band segment drawable, fails exactly the
+  off-band check and is reproduced by the widened-band oracle.
+
 Run with `python3 -m pytest -q tests/test_render_harness_c.py` or as part of `make test`.
 The harness itself is built and run with only the host C compiler; the body placement
 oracle additionally asks Skyfield, with the committed ephemeris and no network.
@@ -246,6 +280,61 @@ READOUT_ROW_RE = re.compile(
     re.MULTILINE,
 )
 
+# A per-rung projection row the harness printed, printed as a data row next to
+# the check rows: `zoomrow case=... rung=... az=... alt=... x=... y=...
+# visible=...`.  The rows are rung-major: cases 0..24 are the five rows of
+# each of the five rungs in the order centre, rung-edge, beyond-cull, horizon,
+# compass (case 5*rung + kind), and cases 25 and 26 are the subset pair -- the
+# same direction projected at rung 0 and at the last rung.  The az and alt
+# name the direction the row projected, so the rung oracle can recompute the
+# row's x/y from the rung tangents without restating the harness's own case
+# table.  The row regex only matches finite decimal numbers, so a non-finite
+# coordinate fails the row-count check below rather than parsing.
+ZOOMROW_ROW_RE = re.compile(
+    r"^zoomrow case=(?P<case>\d+) rung=(?P<rung>\d+) az=(?P<az>-?[0-9.]+) "
+    r"alt=(?P<alt>-?[0-9.]+) x=(?P<x>-?[0-9.]+) y=(?P<y>-?[0-9.]+) "
+    r"visible=(?P<visible>[01])$",
+    re.MULTILINE,
+)
+
+# The narrow-rung edge rows of docs/specs/N64P-12-prd.yaml EPIC-3 / US-4,
+# printed as data rows next to the check rows.  A `segrow` row carries the
+# rung and kind it was projected at, the two endpoint directions as alt/az
+# pairs (so the oracle can recompute them without restating the harness's
+# case table) and the four endpoint coordinates plus the drawable flag
+# starfield_project_segment_vector wrote:
+# `segrow rung=... kind=... aaz=... aalt=... baz=... balt=... sx=... sy=...
+# ex=... ey=... drawable=...`.  The rows are rung-major, the four kinds of
+# each rung in the order tests/c/render_main.c prints them.
+SEGROW_ROW_RE = re.compile(
+    r"^segrow rung=(?P<rung>\d+) kind=(?P<kind>\d+) aaz=(?P<aaz>-?[0-9.]+) "
+    r"aalt=(?P<aalt>-?[0-9.]+) baz=(?P<baz>-?[0-9.]+) balt=(?P<balt>-?[0-9.]+) "
+    r"sx=(?P<sx>-?[0-9.]+) sy=(?P<sy>-?[0-9.]+) ex=(?P<ex>-?[0-9.]+) "
+    r"ey=(?P<ey>-?[0-9.]+) drawable=(?P<drawable>[01])$",
+    re.MULTILINE,
+)
+
+# A `labrow` row carries the rung and anchor a starfield_label_place wrote at,
+# the anchor direction as an alt/az pair and the placement's x, y and visible
+# flag: `labrow rung=... anchor=... az=... alt=... x=... y=... visible=...`,
+# rung-major, the two anchors of each rung in print order.
+LABROW_ROW_RE = re.compile(
+    r"^labrow rung=(?P<rung>\d+) anchor=(?P<anchor>\d+) az=(?P<az>-?[0-9.]+) "
+    r"alt=(?P<alt>-?[0-9.]+) x=(?P<x>-?[0-9.]+) y=(?P<y>-?[0-9.]+) "
+    r"visible=(?P<visible>[01])$",
+    re.MULTILINE,
+)
+
+# A `cmprow` row carries the rung a starfield_compass_place wrote at, the
+# compass point's azimuth and the placement's x, y and visible flag -- the
+# offset baseline the draw stage reads, not the horizon point under it:
+# `cmprow rung=... az=... x=... y=... visible=...`, one row per rung.
+CMPROW_ROW_RE = re.compile(
+    r"^cmprow rung=(?P<rung>\d+) az=(?P<az>-?[0-9.]+) x=(?P<x>-?[0-9.]+) "
+    r"y=(?P<y>-?[0-9.]+) visible=(?P<visible>[01])$",
+    re.MULTILINE,
+)
+
 CENTRE_CHECKS = ("centre: look direction projects to (160, 120)",)
 FOV_CHECKS = (
     "fov span: az +45 at alt 30 lands on the right half, visible",
@@ -262,6 +351,85 @@ FOV_CHECKS = (
     "fov direction: alt 15 at az 180 is drawn below the centre row",
     "fov direction: higher altitude means a smaller screen row",
 )
+# The zoom ladder of docs/specs/N64P-12-prd.yaml EPIC-1: the five rungs, the
+# one-rung step with both ends clamped silently, and the pan-rate factor the
+# stick rate is scaled by.
+ZOOM_CHECKS = (
+    "zoom: starfield_fov_degrees returns every ladder value",
+    "zoom: a step from rung 0 moves to 60 degrees and reports a change",
+    "zoom: a step past rung 0 is a no-op that leaves the field unchanged",
+    "zoom: a step past rung 4 clamps and is a no-op",
+    "zoom: pan scale is exactly 1.0 at rung 0",
+    "zoom: pan scale is about 0.111 at rung 4",
+)
+
+# The per-rung projection rows of docs/specs/N64P-12-prd.yaml EPIC-4 / US-5:
+# one row set per rung of the zoom ladder -- the centre star, the rung-edge
+# star, the beyond-cull star, the horizon row and the compass row -- driven by
+# starfield_fov_degrees so the harness never restates the ladder, plus the
+# rung-4-subset-of-rung-0 visibility pair.  The rows are the `zoomrow` data
+# rows parsed below; the oracle that recomputes their x/y from the rung's own
+# tangents is the rung-oracle section at the foot of this file (the EPIC-4
+# Decision).
+#
+# The ladder's rung count and the rows-per-rung count, restated here so the
+# row set can be held rung by rung: five rungs, and the five rows each rung
+# holds in print order -- centre, rung-edge, beyond-cull, horizon, compass --
+# with the two subset-pair rows after them.
+ZOOM_STEP_COUNT = 5
+ZOOM_ROW_KIND_COUNT = 5
+ZOOM_ROW_CHECKS = (
+    "zoom rows: the centre star lands at (160, 120) at every rung",
+    "zoom rows: the rung-edge star lands on the screen-edge column at every rung",
+    "zoom rows: a direction past the 90 degree cull is invisible at every rung",
+    "zoom rows: the horizon row moves down and off the screen as the rung narrows",
+    "zoom rows: the S compass point is visible at rung 0 and culled at the narrower rungs",
+    "zoom rows: a direction inside the 90 degree field but outside the 10 degree "
+    "field is visible at rung 0 and culled at rung 4",
+)
+
+# The number of `zoomrow` data rows the harness prints: the five rows of each
+# of the five rungs and the two subset-pair rows.
+ZOOMROW_ROW_COUNT = ZOOM_STEP_COUNT * ZOOM_ROW_KIND_COUNT + 2
+
+# The narrow-rung edge rows of docs/specs/N64P-12-prd.yaml EPIC-3 / US-4:
+# the whole-segment skip of the constellation lines, the label and compass
+# skips at the bounds and the near-zenith horizon rejection, held at every
+# rung.  The segment kinds and label anchors, restated here so the row set
+# can be held kind by kind: four segment kinds -- both endpoints inside the
+# field, a below-horizon endpoint, a behind-view endpoint, an endpoint the
+# narrowest rung pushes past the unwidened guard band -- and two label
+# anchors that land inside the reserved readout rectangle at the narrow
+# rungs, one at rung 3 and one at rung 4.  The near-zenith horizon rejection
+# is a check with no data rows of its own (the fixed-FOV horizon rows and
+# their oracle live in tests/test_horizon_harness_c.py); the harness holds
+# it at every rung, and the rung-major row sets below carry the rest.
+ZOOM_EDGE_SEG_KIND_COUNT = 4
+ZOOM_EDGE_ANCHOR_COUNT = 2
+ZOOM_EDGE_ROW_CHECKS = (
+    "zoom edge rows: a segment with both endpoints inside the field is "
+    "drawable at every rung",
+    "zoom edge rows: a segment with a below-horizon endpoint is skipped whole "
+    "and zeroed at every rung",
+    "zoom edge rows: a segment with a behind-view endpoint is skipped whole "
+    "and zeroed at every rung",
+    "zoom edge rows: a segment endpoint past the guard band skips the whole "
+    "segment at the narrow rung and keeps its off-screen endpoints at the "
+    "rungs in between",
+    "zoom edge rows: an anchor inside the reserved readout rectangle is "
+    "skipped with a zeroed record at the narrow rung and placed at rung 0",
+    "zoom edge rows: a compass mark past a title-safe bound is skipped at the "
+    "narrow rung and placed at the wide rungs",
+    "zoom edge rows: the near-zenith horizon rejection holds at every rung",
+)
+
+# The number of edge data rows the harness prints: the four segment kinds of
+# each of the five rungs, the two label anchors of each of the five rungs and
+# one compass row per rung.
+SEGROW_ROW_COUNT = ZOOM_STEP_COUNT * ZOOM_EDGE_SEG_KIND_COUNT
+LABROW_ROW_COUNT = ZOOM_STEP_COUNT * ZOOM_EDGE_ANCHOR_COUNT
+CMPROW_ROW_COUNT = ZOOM_STEP_COUNT
+
 CULL_CHECKS = (
     "cull: 91 deg from look direction is culled (visible 0)",
     "cull: 91 deg across the horizon is culled (visible 0)",
@@ -600,6 +768,9 @@ READOUT_ROW_COUNT = 10
 CHECK_GROUPS = (
     ("centre", CENTRE_CHECKS),
     ("fov", FOV_CHECKS),
+    ("zoom", ZOOM_CHECKS),
+    ("zoom rows", ZOOM_ROW_CHECKS),
+    ("zoom edge rows", ZOOM_EDGE_ROW_CHECKS),
     ("cull", CULL_CHECKS),
     ("off-screen", OFF_SCREEN_CHECKS),
     ("magnitude", MAGNITUDE_CHECKS),
@@ -634,10 +805,17 @@ def _compiler() -> str:
     return compiler
 
 
-def _compile(build: Path, source: Path, object_file: Path) -> Path:
-    """Compile one C file with the library's own flags and fail on any diagnostic."""
+def _compile(build: Path, source: Path, object_file: Path,
+             include_dir: Path | None = None) -> Path:
+    """Compile one C file with the library's own flags and fail on any diagnostic.
+
+    `include_dir`, when given, is searched before the repository root, so a
+    scratch copy of a header placed under it shadows the committed one for
+    this unit and every unit it links into the build."""
+    includes = ["-I", str(include_dir)] if include_dir is not None else []
     completed = subprocess.run(
-        [_compiler(), *HOST_CFLAGS, "-I", str(ROOT), "-c", str(source), "-o", str(object_file)],
+        [_compiler(), *HOST_CFLAGS, *includes, "-I", str(ROOT), "-c", str(source),
+         "-o", str(object_file)],
         capture_output=True,
         text=True,
         check=False,
@@ -655,12 +833,13 @@ def _build(
     *,
     starfield_source: Path = STARFIELD_C,
     main_source: Path = MAIN_C,
+    include_dir: Path | None = None,
 ) -> Path:
     """Compile the render unit, the src/sky/ units it links against and the harness
     main into one build directory, then link them into build/render_harness."""
     build.mkdir(parents=True, exist_ok=True)
     objects = [
-        _compile(build, source, build / f"{source.stem}.o")
+        _compile(build, source, build / f"{source.stem}.o", include_dir=include_dir)
         for source in (*SKY_LINK_SRCS, starfield_source, main_source)
     ]
     executable = build / "render_harness"
@@ -728,16 +907,39 @@ def _scratch(build: Path, source: Path, replacements: tuple[tuple[str, str], ...
     return scratch
 
 
+def _scratch_header(build: Path, replacements: tuple[tuple[str, str], ...]) -> Path:
+    """A copy of src/render/starfield.h with each `old` replaced by `new`,
+    written under `build`/include at the path its own includes resolve
+    through, so compiling with the returned directory first shadows the
+    committed header for every unit of the build.
+
+    Each replacement is asserted to have applied, so a scratch build can
+    never silently fall back to the committed header it was meant to
+    perturb."""
+    text = STARFIELD_H.read_text(encoding="utf-8")
+    for old, new in replacements:
+        assert old in text, f"{old!r} is not in starfield.h, so the scratch build is a no-op"
+        text = text.replace(old, new, 1)
+    scratch = build / "include" / "src" / "render" / "starfield.h"
+    scratch.parent.mkdir(parents=True, exist_ok=True)
+    scratch.write_text(text, encoding="utf-8")
+    return build / "include"
+
+
 def _run_scratch(
     tmp_path: Path,
     starfield_edits: tuple[tuple[str, str], ...] = (),
     main_edits: tuple[tuple[str, str], ...] = (),
+    header_edits: tuple[tuple[str, str], ...] = (),
 ) -> subprocess.CompletedProcess[str]:
-    """Build the harness with one of its two sources perturbed, and run it."""
+    """Build the harness with one of its sources or its header perturbed, and
+    run it."""
     build = tmp_path / "scratch"
     starfield = _scratch(build, STARFIELD_C, starfield_edits) if starfield_edits else STARFIELD_C
     main = _scratch(build, MAIN_C, main_edits) if main_edits else MAIN_C
-    executable = _build(build, starfield_source=starfield, main_source=main)
+    include_dir = _scratch_header(build, header_edits) if header_edits else None
+    executable = _build(build, starfield_source=starfield, main_source=main,
+                        include_dir=include_dir)
     return _run(executable)
 
 
@@ -1684,3 +1886,1261 @@ def test_readout_rows_cover_the_named_views(harness_output: str) -> None:
             f"case {row['case']} (az={row['az']} alt={row['alt']}) printed an "
             "empty direction line, as a formatter that wrote nothing would"
         )
+
+
+def test_zoom_rows_carry_the_rung_contract(harness_output: str) -> None:
+    """Every printed `zoomrow` data row of docs/specs/N64P-12-prd.yaml
+    EPIC-4 / US-5 against the contract the harness's own checks hold: the 27
+    rows in order -- the five rows of each of the five rungs (centre,
+    rung-edge, beyond-cull, horizon, compass, rung-major in cases 0..24) plus
+    the two subset-pair rows as cases 25 and 26 -- both verdicts witnessed, no
+    non-finite coordinate (the regex only matches finite decimals, so one
+    fails the row count first), the centre star visible at the screen centre
+    at every rung (the half-pixel band the harness's centre rows use), the
+    rung-edge star invisible on the screen-edge column one past the last drawn
+    column (the one-pixel band the fixed-FOV edge rows use), the beyond-cull
+    star invisible and zeroed at every rung, the horizon row visible below the
+    centre at rung 0 and strictly moving down past the bottom edge at every
+    narrower rung, the S compass point visible one glyph height above its
+    horizon row at rung 0 and culled and zeroed at the narrower rungs, and the
+    subset pair -- one direction projected at both ends of the ladder --
+    visible at rung 0 on screen right of centre and invisible past the right
+    edge at the last rung.  The x/y recomputation from the rung tangents
+    themselves is the rung oracle's job (the EPIC-4 Decision extends this
+    file); this test holds the row set and the contract that needs no
+    projection to restate."""
+    rows = [match.groupdict() for match in ZOOMROW_ROW_RE.finditer(harness_output)]
+    assert len(rows) == ZOOMROW_ROW_COUNT, (
+        f"{len(rows)} zoomrow rows, {ZOOMROW_ROW_COUNT} expected"
+    )
+    assert [int(row["case"]) for row in rows] == list(range(ZOOMROW_ROW_COUNT)), rows
+    assert {row["visible"] for row in rows} == {"0", "1"}, (
+        "the zoomrow cases are all visible="
+        f"{rows[0]['visible'] if rows else 'none'}: the set must witness both "
+        "the placed directions and the culled ones"
+    )
+    for row in rows:
+        numbers = {name: float(row[name]) for name in ("az", "alt", "x", "y")}
+        assert all(math.isfinite(value) for value in numbers.values()), (
+            f"case {row['case']} printed a non-finite number: {numbers}"
+        )
+        assert 0 <= int(row["rung"]) < ZOOM_STEP_COUNT, (
+            f"case {row['case']} carries rung {row['rung']}, outside the ladder"
+        )
+
+    for case in range(ZOOM_STEP_COUNT * ZOOM_ROW_KIND_COUNT):
+        row = rows[case]
+        rung = case // ZOOM_ROW_KIND_COUNT
+        kind = case % ZOOM_ROW_KIND_COUNT
+        assert int(row["rung"]) == rung, (
+            f"case {case} carries rung {row['rung']}, want {rung}: the rows "
+            "must be rung-major"
+        )
+        x = float(row["x"])
+        y = float(row["y"])
+        visible = row["visible"] == "1"
+        if kind == 0:  # the centre star
+            assert visible, f"case {case}: the centre star is invisible at rung {rung}"
+            assert abs(x - CENTRE_X) <= 0.5 and abs(y - CENTRE_Y) <= 0.5, (
+                f"case {case}: the centre star is at x={x} y={y}, want the "
+                f"({CENTRE_X}, {CENTRE_Y}) screen centre"
+            )
+        elif kind == 1:  # the rung-edge star
+            assert not visible, (
+                f"case {case}: the rung-edge star is visible at rung {rung}"
+            )
+            assert abs(x - SCREEN_WIDTH_PX) <= 1.0, (
+                f"case {case}: the rung-edge star is at x={x}, want the "
+                f"screen-edge column {SCREEN_WIDTH_PX}"
+            )
+        elif kind == 2:  # the beyond-cull star
+            assert not visible and x == 0.0 and y == 0.0, (
+                f"case {case}: a direction past the cull is visible={visible} "
+                f"at x={x} y={y}, want the zeroed invisible record"
+            )
+        elif kind == 3:  # the horizon row
+            if rung == 0:
+                assert visible and CENTRE_Y < y <= SCREEN_HEIGHT_PX - 1.0, (
+                    f"case {case}: the rung-0 horizon row is at y={y} "
+                    f"visible={visible}, want it on screen below the centre"
+                )
+            else:
+                assert not visible and y > SCREEN_HEIGHT_PX - 1.0, (
+                    f"case {case}: the rung-{rung} horizon row is at y={y} "
+                    f"visible={visible}, want it past the bottom edge"
+                )
+        else:  # kind == 4, the compass row
+            if rung == 0:
+                horizon_row = rows[case - 1]  # the rung's own horizon row
+                assert visible and abs(x - CENTRE_X) <= 0.01, (
+                    f"case {case}: the rung-0 S compass point is at x={x} "
+                    f"visible={visible}, want it at the centre column"
+                )
+                assert abs(y - (float(horizon_row["y"]) - GLYPH_HEIGHT_PX)) <= 0.01, (
+                    f"case {case}: the S compass point is at y={y}, want one "
+                    "glyph height above its horizon row"
+                )
+            else:
+                assert not visible and x == 0.0 and y == 0.0, (
+                    f"case {case}: the rung-{rung} S compass point is "
+                    f"visible={visible} at x={x} y={y}, want the zeroed "
+                    "culled record"
+                )
+
+    # The horizon rows move strictly down as the rung narrows.
+    horizon_ys = [
+        float(rows[case]["y"])
+        for case in range(3, ZOOM_STEP_COUNT * ZOOM_ROW_KIND_COUNT, ZOOM_ROW_KIND_COUNT)
+    ]
+    assert len(horizon_ys) == ZOOM_STEP_COUNT, horizon_ys
+    for index in range(1, len(horizon_ys)):
+        assert horizon_ys[index - 1] < horizon_ys[index], (
+            f"the horizon row does not move down the ladder: {horizon_ys}"
+        )
+
+    # The subset pair: one direction at both ends of the ladder, visible at
+    # the widest rung and culled at the narrowest -- the rung-4-subset-of-rung-0
+    # relation.
+    pair_wide = rows[ZOOM_STEP_COUNT * ZOOM_ROW_KIND_COUNT]
+    pair_narrow = rows[ZOOM_STEP_COUNT * ZOOM_ROW_KIND_COUNT + 1]
+    assert int(pair_wide["rung"]) == 0, pair_wide
+    assert int(pair_narrow["rung"]) == ZOOM_STEP_COUNT - 1, pair_narrow
+    assert (pair_wide["az"], pair_wide["alt"]) == (pair_narrow["az"], pair_narrow["alt"]), (
+        "the subset pair rows do not carry one direction: "
+        f"{pair_wide['az']}/{pair_wide['alt']} vs "
+        f"{pair_narrow['az']}/{pair_narrow['alt']}"
+    )
+    assert (
+        pair_wide["visible"] == "1"
+        and CENTRE_X <= float(pair_wide["x"]) <= SCREEN_WIDTH_PX - 1.0
+    ), f"the subset direction is not visible at rung 0: {pair_wide}"
+    assert (
+        pair_narrow["visible"] == "0" and float(pair_narrow["x"]) > SCREEN_WIDTH_PX - 1.0
+    ), f"the subset direction is visible at the last rung: {pair_narrow}"
+
+
+# ---- the rung oracle for the per-rung projection rows --------------------------
+
+# The rung oracle of docs/specs/N64P-12-prd.yaml EPIC-4 / US-5, modelled on
+# tests/test_horizon_harness_c.py: the constants are read out of the sources
+# that define them rather than restated -- the zoom ladder and the projection
+# bounds out of src/render/starfield.c, the step count, the glyph metrics and
+# the title-safe and reserved rectangles out of src/render/starfield.h, and
+# the view the rows project through out of tests/c/render_main.c's zoom-row
+# case table -- and the oracle recomputes every printed row's x/y in double
+# from the row's own az/alt and its rung's gnomonic half-field tangents, so it
+# holds the rows to the committed per-rung rules rather than to the fixed
+# 90 x 67.5 degree view or to whatever the harness last printed.  The visible
+# flags are compared exactly -- they are branch outcomes, not measurements --
+# and the positions to the 1e-3 px band stated next to the tests.
+# test_zoom_row_constants_are_the_committed_ones holds every read constant to
+# the numbers the PRD and the ticket fixed, so a moved constant moves the
+# oracle's input with it and the two cannot drift apart.
+
+
+def _source_define(source: Path, name: str) -> float:
+    """One `#define NAME <value>f` of a C source, read back as a float."""
+    text = source.read_text(encoding="utf-8")
+    match = re.search(
+        rf"^#define\s+{name}\s+\(?(?P<value>-?[0-9.eE+-]+)f\)?$", text, re.MULTILINE
+    )
+    assert match is not None, f"{name} is not a plain float #define of {source.name}"
+    return float(match["value"])
+
+
+def _source_int_define(source: Path, name: str) -> int:
+    """One `#define NAME <value>` integer of a C source, read back as an int."""
+    text = source.read_text(encoding="utf-8")
+    match = re.search(rf"^#define\s+{name}\s+(?P<value>\d+)$", text, re.MULTILINE)
+    assert match is not None, f"{name} is not a plain integer #define of {source.name}"
+    return int(match["value"])
+
+
+def _zoom_ladder() -> tuple[float, ...]:
+    """The starfield_zoom_ladder table of src/render/starfield.c, rung by rung.
+
+    Each entry is either a float literal or a macro reference -- rung 0 is
+    STARFIELD_FOV_X_DEGREES, the rung-0 default the projection path falls back
+    to -- so the reader resolves both, and the table it returns is the ladder
+    starfield_fov_degrees answers rather than a restated copy of it.
+    """
+    text = STARFIELD_C.read_text(encoding="utf-8")
+    match = re.search(
+        r"static const float starfield_zoom_ladder\[[^\]]*\]\s*=\s*\{(?P<body>[^}]*)\}",
+        text,
+    )
+    assert match is not None, (
+        "src/render/starfield.c holds no starfield_zoom_ladder table, so the "
+        "rung oracle cannot recompute per rung"
+    )
+    ladder = []
+    for entry in match["body"].split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        if re.fullmatch(r"-?[0-9.eE+-]+f", entry):
+            ladder.append(float(entry[:-1]))
+        else:
+            ladder.append(_source_define(STARFIELD_C, entry))
+    return tuple(ladder)
+
+
+# The ladder and the projection constants, read out of src/render/starfield.c.
+ZOOM_LADDER = _zoom_ladder()
+FOV_X_DEGREES = _source_define(STARFIELD_C, "STARFIELD_FOV_X_DEGREES")
+FOV_Y_DEGREES = _source_define(STARFIELD_C, "STARFIELD_FOV_Y_DEGREES")
+# The vertical field is 0.75x the horizontal at every rung -- the 4:3 ratio of
+# the 320x240 screen -- which is the source's own STARFIELD_FOV_Y_RATIO
+# expression (STARFIELD_FOV_Y_DEGREES / STARFIELD_FOV_X_DEGREES) read back out
+# of the two fields it divides, not restated.
+FOV_Y_RATIO = FOV_Y_DEGREES / FOV_X_DEGREES
+ORACLE_SCREEN_WIDTH = _source_define(STARFIELD_C, "STARFIELD_SCREEN_WIDTH")
+ORACLE_SCREEN_HEIGHT = _source_define(STARFIELD_C, "STARFIELD_SCREEN_HEIGHT")
+ORACLE_SCREEN_HALF_WIDTH = ORACLE_SCREEN_WIDTH / 2.0
+ORACLE_SCREEN_HALF_HEIGHT = ORACLE_SCREEN_HEIGHT / 2.0
+# The bounds a visible star's x and y are kept within: the last drawn column
+# and row, one inside the screen the half-extents are measured off.  This is
+# the band the projection's visible flag is decided by and the band the
+# oracle's recomputed screen-bounds test mirrors; the widened-guard-band
+# perturbation below moves this band and nothing else.
+SCREEN_MAX_X = _source_define(STARFIELD_C, "STARFIELD_SCREEN_MAX_X")
+SCREEN_MAX_Y = _source_define(STARFIELD_C, "STARFIELD_SCREEN_MAX_Y")
+# The cull bound: a direction at or past this angular separation from the look
+# direction is culled, the cull being separation and never the field of view.
+CULL_DEGREES = _source_define(STARFIELD_C, "STARFIELD_CULL_DEGREES")
+# The forward-component cull the vector path (compass points) uses: the dot
+# product at or below this is not in front of the view.
+CULL_FORWARD_EPSILON = _source_define(STARFIELD_C, "STARFIELD_CULL_FORWARD_EPSILON")
+
+# The view every rung row projects through, and the directions the rows feed
+# it, read out of tests/c/render_main.c's zoom-row case table.
+ZOOM_ROW_VIEW_AZIMUTH = _source_define(MAIN_C, "ZOOM_ROW_VIEW_AZIMUTH_DEGREES")
+ZOOM_ROW_VIEW_ALTITUDE = _source_define(MAIN_C, "ZOOM_ROW_VIEW_ALTITUDE_DEGREES")
+ZOOM_ROW_CULL_SEPARATION = _source_define(MAIN_C, "ZOOM_ROW_CULL_SEPARATION_DEGREES")
+ZOOM_ROW_COMPASS_AZIMUTH = _source_define(MAIN_C, "ZOOM_ROW_COMPASS_AZIMUTH_DEGREES")
+ZOOM_ROW_COMPASS_CHARS = _source_int_define(MAIN_C, "ZOOM_ROW_COMPASS_CHARS")
+
+# The step count, the glyph metrics and the two label rectangles, read out of
+# src/render/starfield.h -- the same header _header_define already reads, so
+# the oracle and the label tests name one set.
+ZOOM_LADDER_STEPS = _source_int_define(STARFIELD_H, "STARFIELD_ZOOM_STEP_COUNT")
+ORACLE_GLYPH_ADVANCE = _header_define("STARFIELD_GLYPH_ADVANCE_PX")
+ORACLE_GLYPH_HEIGHT = _header_define("STARFIELD_GLYPH_HEIGHT_PX")
+ORACLE_TITLE_SAFE_MARGIN_X = _header_define("STARFIELD_TITLE_SAFE_MARGIN_X")
+ORACLE_TITLE_SAFE_MARGIN_Y = _header_define("STARFIELD_TITLE_SAFE_MARGIN_Y")
+LABEL_RESERVED_MAX_X = _header_define("STARFIELD_LABEL_RESERVED_MAX_X")
+LABEL_RESERVED_MAX_Y = _header_define("STARFIELD_LABEL_RESERVED_MAX_Y")
+
+# The guard band the whole-segment rule and the horizon line's endpoint
+# rejection read, out of src/render/starfield.h -- the band the N64P-12 PRD
+# holds unwidened for narrow rungs, so the oracle's band test is the
+# committed band's and not a restated copy.
+GUARD_BAND_MIN_X = _header_define("STARFIELD_GUARD_BAND_MIN_X")
+GUARD_BAND_MAX_X = _header_define("STARFIELD_GUARD_BAND_MAX_X")
+GUARD_BAND_MIN_Y = _header_define("STARFIELD_GUARD_BAND_MIN_Y")
+GUARD_BAND_MAX_Y = _header_define("STARFIELD_GUARD_BAND_MAX_Y")
+
+# The near-horizon view the compass edge rows place through, and the compass
+# point they place, out of tests/c/render_main.c's edge-row case table.
+ZOOM_EDGE_COMPASS_VIEW_AZIMUTH = _source_define(
+    MAIN_C, "ZOOM_EDGE_COMPASS_VIEW_AZIMUTH_DEGREES")
+ZOOM_EDGE_COMPASS_VIEW_ALTITUDE = _source_define(
+    MAIN_C, "ZOOM_EDGE_COMPASS_VIEW_ALTITUDE_DEGREES")
+ZOOM_EDGE_COMPASS_AZIMUTH = _source_define(MAIN_C, "ZOOM_EDGE_COMPASS_AZIMUTH_DEGREES")
+ZOOM_EDGE_COMPASS_CHARS = _source_int_define(MAIN_C, "ZOOM_EDGE_COMPASS_CHARS")
+
+# The tolerance, stated as docs/specs/N64P-12-prd.yaml US-5 states it: the rows
+# are float32 projections printed with `%.6f` and the reference is the same
+# gnomonic chain in double, so the band is 1e-3 px -- about an order above the
+# widest float32 chain rounding the committed rows carry (the measured worst
+# is about 1.3e-4 px, case 26's rung-4 pair column) and four below the roughly
+# 21 px a wrong rung tangent or a swapped axis costs.
+TOL_ZOOM_ROW_PX = 1e-3
+
+
+def _unit_vector(altitude_degrees: float, azimuth_degrees: float) -> tuple[float, float, float]:
+    """starfield_unit_vector in double: the local north/east/up unit vector of an
+    alt/az place, the inverse of what src/sky/coords.c builds the alt/az out of."""
+    alt_radians = math.radians(altitude_degrees)
+    az_radians = math.radians(azimuth_degrees)
+    cos_alt = math.cos(alt_radians)
+    return (cos_alt * math.cos(az_radians), cos_alt * math.sin(az_radians), math.sin(alt_radians))
+
+
+def _look_basis(altitude_degrees: float,
+                azimuth_degrees: float) -> tuple[tuple[float, float, float], ...]:
+    """look_basis in double: the forward/right/up screen basis of the view, forward
+    into the field, right along the horizon 90 degrees of azimuth further east, up
+    the vertical great circle 90 degrees past forward."""
+    alt_radians = math.radians(altitude_degrees)
+    az_radians = math.radians(azimuth_degrees)
+    sin_alt, cos_alt = math.sin(alt_radians), math.cos(alt_radians)
+    sin_az, cos_az = math.sin(az_radians), math.cos(az_radians)
+    forward = (cos_alt * cos_az, cos_alt * sin_az, sin_alt)
+    right = (-sin_az, cos_az, 0.0)
+    up = (-sin_alt * cos_az, -sin_alt * sin_az, cos_alt)
+    return forward, right, up
+
+
+def _dot(first: tuple[float, float, float],
+         second: tuple[float, float, float]) -> float:
+    """enu_dot in double: the north/east/up dot product of two site-frame vectors."""
+    return sum(a * b for a, b in zip(first, second, strict=True))
+
+
+def _zoom_separation_degrees(azimuth: float, altitude: float) -> float:
+    """The angular separation of a direction from the view direction, in double, as
+    starfield_project computes it: atan2 of the transverse magnitude over the
+    forward component, valid across the whole 0..180 degree range."""
+    star = _unit_vector(altitude, azimuth)
+    forward, right, up = _look_basis(ZOOM_ROW_VIEW_ALTITUDE, ZOOM_ROW_VIEW_AZIMUTH)
+    transverse = math.hypot(_dot(star, right), _dot(star, up))
+    return math.degrees(math.atan2(transverse, _dot(star, forward)))
+
+
+def _project_reference(azimuth: float, altitude: float, fov_degrees: float, *,
+                       screen_max_x: float = SCREEN_MAX_X,
+                       screen_max_y: float = SCREEN_MAX_Y,
+                       view_altitude: float = ZOOM_ROW_VIEW_ALTITUDE,
+                       view_azimuth: float = ZOOM_ROW_VIEW_AZIMUTH,
+                       ) -> tuple[float, float, int, bool]:
+    """starfield_project in double: the separation cull, then the gnomonic
+    projection through the rung's own two half-field tangents, then the
+    screen-bounds test.
+
+    Returns (x, y, visible, zeroed).  A direction at or past CULL_DEGREES
+    separation is culled and leaves the zeroed record -- x, y at 0, visible 0,
+    as the C path's early return leaves it.  A direction inside the cull keeps
+    its projected coordinates even off the screen -- the C path folds only the
+    visible flag, not the coordinates, for an off-screen star -- so `zeroed`
+    tells the two apart and the matcher holds each to the rule it prints under.
+    The view defaults to the opening view the rung rows project through; the
+    edge-row witnesses pass the near-horizon compass view instead."""
+    star = _unit_vector(altitude, azimuth)
+    forward, right, up = _look_basis(view_altitude, view_azimuth)
+    forward_component = _dot(star, forward)
+    right_component = _dot(star, right)
+    up_component = _dot(star, up)
+    transverse = math.hypot(right_component, up_component)
+    separation_degrees = math.degrees(math.atan2(transverse, forward_component))
+    if separation_degrees >= CULL_DEGREES:
+        return (0.0, 0.0, 0, True)
+    assert forward_component > 0.0
+    tan_half_fov_x = math.tan(math.radians(fov_degrees * 0.5))
+    tan_half_fov_y = math.tan(math.radians(fov_degrees * FOV_Y_RATIO * 0.5))
+    x = ORACLE_SCREEN_HALF_WIDTH + (right_component / forward_component) * (
+        ORACLE_SCREEN_HALF_WIDTH / tan_half_fov_x)
+    # The vertical term is subtracted: screen rows grow downward, so a star
+    # above the look direction is drawn towards row 0.
+    y = ORACLE_SCREEN_HALF_HEIGHT - (up_component / forward_component) * (
+        ORACLE_SCREEN_HALF_HEIGHT / tan_half_fov_y)
+    visible = 1 if (0.0 <= x <= screen_max_x and 0.0 <= y <= screen_max_y) else 0
+    return (x, y, visible, False)
+
+
+def _compass_reference(azimuth: float, fov_degrees: float, *,
+                       screen_max_x: float = SCREEN_MAX_X,
+                       screen_max_y: float = SCREEN_MAX_Y,
+                       view_altitude: float = ZOOM_ROW_VIEW_ALTITUDE,
+                       view_azimuth: float = ZOOM_ROW_VIEW_AZIMUTH,
+                       chars: int = ZOOM_ROW_COMPASS_CHARS,
+                       ) -> tuple[float, float, int, bool]:
+    """starfield_compass_place in double: the horizon point at the azimuth
+    through the rung's basis, the forward-component cull, the screen-bounds
+    test, the one-glyph-height anchor offset, and the two label rules -- the
+    reserved readout rectangle and the title-safe text rectangle -- decided on
+    the offset placement.  Every rejection leaves the zeroed record, and the
+    offset is never applied to a placement that is not drawn, so the returned
+    `zeroed` is True on every not-visible branch.  The basis's tangents are
+    the rung's own -- the harness builds the basis with view.fov_degrees set
+    from starfield_fov_degrees(rung) -- so the caller hands the rung's field
+    in, the same field every other row of that rung projects through.  The
+    view defaults to the opening view the rung rows project through; the
+    edge-row witness passes the near-horizon view and its own character
+    count instead."""
+    direction = _unit_vector(0.0, azimuth)
+    forward, right, up = _look_basis(view_altitude, view_azimuth)
+    forward_component = _dot(direction, forward)
+    if forward_component <= CULL_FORWARD_EPSILON:
+        return (0.0, 0.0, 0, True)
+    right_component = _dot(direction, right)
+    up_component = _dot(direction, up)
+    tan_half_fov_x = math.tan(math.radians(fov_degrees * 0.5))
+    tan_half_fov_y = math.tan(math.radians(fov_degrees * FOV_Y_RATIO * 0.5))
+    x = ORACLE_SCREEN_HALF_WIDTH + (right_component / forward_component) * (
+        ORACLE_SCREEN_HALF_WIDTH / tan_half_fov_x)
+    y = ORACLE_SCREEN_HALF_HEIGHT - (up_component / forward_component) * (
+        ORACLE_SCREEN_HALF_HEIGHT / tan_half_fov_y)
+    if not (0.0 <= x <= screen_max_x and 0.0 <= y <= screen_max_y):
+        return (0.0, 0.0, 0, True)
+    # The anchor offset: the baseline one glyph height above the horizon point.
+    y -= ORACLE_GLYPH_HEIGHT
+    in_reserved = x < LABEL_RESERVED_MAX_X and y < LABEL_RESERVED_MAX_Y
+    safe_min_x = ORACLE_TITLE_SAFE_MARGIN_X
+    safe_max_x = ORACLE_SCREEN_WIDTH - ORACLE_TITLE_SAFE_MARGIN_X
+    safe_min_y = ORACLE_TITLE_SAFE_MARGIN_Y
+    safe_max_y = ORACLE_SCREEN_HEIGHT - ORACLE_TITLE_SAFE_MARGIN_Y
+    in_text = (x >= safe_min_x
+               and x + chars * ORACLE_GLYPH_ADVANCE <= safe_max_x
+               and y - ORACLE_GLYPH_HEIGHT >= safe_min_y
+               and y <= safe_max_y)
+    if in_reserved or not in_text:
+        return (0.0, 0.0, 0, True)
+    return (x, y, 1, False)
+
+
+def _endpoint_state(azimuth: float, altitude: float, fov_degrees: float, *,
+                    view_altitude: float = ZOOM_ROW_VIEW_ALTITUDE,
+                    view_azimuth: float = ZOOM_ROW_VIEW_AZIMUTH,
+                    ) -> tuple[float, float, bool, bool, bool]:
+    """The per-endpoint facts starfield_project_segment_vector's whole-segment
+    rule reads, in double: the gnomonic (x, y) of the direction, whether the
+    endpoint is in front of the view (its forward component clearly positive,
+    the cull band the vector path shares), whether it is above the horizon (its
+    site-frame up component positive -- the sine of its altitude), and whether
+    its record carries a projection at all.  An endpoint at or behind the
+    forward-cull band has no finite image, so the C path zeroes its record:
+    `projected` is False and x, y are the zeroed record's."""
+    direction = _unit_vector(altitude, azimuth)
+    forward, right, up = _look_basis(view_altitude, view_azimuth)
+    forward_component = _dot(direction, forward)
+    above_horizon = direction[2] > 0.0
+    if forward_component <= CULL_FORWARD_EPSILON:
+        return (0.0, 0.0, False, above_horizon, False)
+    right_component = _dot(direction, right)
+    up_component = _dot(direction, up)
+    tan_half_fov_x = math.tan(math.radians(fov_degrees * 0.5))
+    tan_half_fov_y = math.tan(math.radians(fov_degrees * FOV_Y_RATIO * 0.5))
+    x = ORACLE_SCREEN_HALF_WIDTH + (right_component / forward_component) * (
+        ORACLE_SCREEN_HALF_WIDTH / tan_half_fov_x)
+    # The vertical term is subtracted: screen rows grow downward, so an
+    # endpoint above the look direction is drawn towards row 0.
+    y = ORACLE_SCREEN_HALF_HEIGHT - (up_component / forward_component) * (
+        ORACLE_SCREEN_HALF_HEIGHT / tan_half_fov_y)
+    return (x, y, True, above_horizon, True)
+
+
+def _segment_reference(a_azimuth: float, a_altitude: float,
+                       b_azimuth: float, b_altitude: float,
+                       fov_degrees: float, *,
+                       view_altitude: float = ZOOM_ROW_VIEW_ALTITUDE,
+                       view_azimuth: float = ZOOM_ROW_VIEW_AZIMUTH,
+                       guard_min_x: float = GUARD_BAND_MIN_X,
+                       guard_max_x: float = GUARD_BAND_MAX_X,
+                       guard_min_y: float = GUARD_BAND_MIN_Y,
+                       guard_max_y: float = GUARD_BAND_MAX_Y,
+                       ) -> tuple[float, float, float, float, int]:
+    """starfield_project_segment_vector in double: both endpoints through the
+    vector projection, then the whole-segment rule -- both endpoints in front
+    of the view, both above the horizon, and all four coordinates inside the
+    guard band.  Returns (start_x, start_y, end_x, end_y, drawable): the kept
+    endpoint projections for a drawable segment, the zeroed record for a
+    skipped one, so the matcher holds each to the rule it prints under.  An
+    endpoint past the screen bounds but inside the band is kept at its
+    projected position -- the RDP scissor clips the line at the screen edge,
+    the render layer does not clip it away -- and one endpoint failing any
+    rule skips the whole segment: nothing is partially clipped."""
+    a_x, a_y, a_front, a_horizon, _ = _endpoint_state(
+        a_azimuth, a_altitude, fov_degrees,
+        view_altitude=view_altitude, view_azimuth=view_azimuth)
+    b_x, b_y, b_front, b_horizon, _ = _endpoint_state(
+        b_azimuth, b_altitude, fov_degrees,
+        view_altitude=view_altitude, view_azimuth=view_azimuth)
+    in_band = (guard_min_x <= a_x <= guard_max_x
+               and guard_min_y <= a_y <= guard_max_y
+               and guard_min_x <= b_x <= guard_max_x
+               and guard_min_y <= b_y <= guard_max_y)
+    drawable = a_front and b_front and a_horizon and b_horizon and in_band
+    if not drawable:
+        return (0.0, 0.0, 0.0, 0.0, 0)
+    return (a_x, a_y, b_x, b_y, 1)
+
+
+def _label_reference(azimuth: float, altitude: float, fov_degrees: float, *,
+                     screen_max_x: float = SCREEN_MAX_X,
+                     screen_max_y: float = SCREEN_MAX_Y,
+                     view_altitude: float = ZOOM_ROW_VIEW_ALTITUDE,
+                     view_azimuth: float = ZOOM_ROW_VIEW_AZIMUTH,
+                     ) -> tuple[float, float, int, bool]:
+    """starfield_label_place in double: the vector projection -- the
+    forward-component cull, the gnomonic mapping and the screen-bounds test --
+    plus the one rule the labels add, the reserved readout rectangle decided
+    on the visible placement.  Every not-visible outcome leaves the zeroed
+    record (x, y at 0), so `zeroed` is True on every not-visible branch and a
+    skipped label is held to the zeroed record exactly: it is never clipped
+    onto a rectangle bound."""
+    x, y, in_front, _, projected = _endpoint_state(
+        azimuth, altitude, fov_degrees,
+        view_altitude=view_altitude, view_azimuth=view_azimuth)
+    if not in_front or not projected:
+        return (0.0, 0.0, 0, True)
+    visible = 1 if (0.0 <= x <= screen_max_x and 0.0 <= y <= screen_max_y) else 0
+    if visible and x < LABEL_RESERVED_MAX_X and y < LABEL_RESERVED_MAX_Y:
+        visible = 0
+    if not visible:
+        return (0.0, 0.0, 0, True)
+    return (x, y, 1, False)
+
+
+def _zoom_row_reference(case: int, rung: int, azimuth: float, altitude: float, *,
+                        ladder: tuple[float, ...] = ZOOM_LADDER,
+                        screen_max_x: float = SCREEN_MAX_X,
+                        screen_max_y: float = SCREEN_MAX_Y) -> tuple[float, float, int, bool]:
+    """The oracle's placement of one printed row: the rung-major block's
+    compass kind goes through the compass rules, and every other row -- the
+    centre, the rung-edge, the beyond-cull, the horizon and both subset-pair
+    rows -- through the projection rules, each at the field the given ladder
+    answers for the row's own rung."""
+    assert 0 <= rung < len(ladder), (case, rung)
+    fov_degrees = ladder[rung]
+    if case < ZOOM_STEP_COUNT * ZOOM_ROW_KIND_COUNT and case % ZOOM_ROW_KIND_COUNT == 4:
+        return _compass_reference(azimuth, fov_degrees,
+                                  screen_max_x=screen_max_x, screen_max_y=screen_max_y)
+    return _project_reference(azimuth, altitude, fov_degrees,
+                              screen_max_x=screen_max_x, screen_max_y=screen_max_y)
+
+
+def _assert_zoom_rows_match(stdout: str, *,
+                            ladder: tuple[float, ...] = ZOOM_LADDER,
+                            screen_max_x: float = SCREEN_MAX_X,
+                            screen_max_y: float = SCREEN_MAX_Y) -> None:
+    """Every `zoomrow` row the harness printed against the rung oracle.
+
+    The row set is held rung-major and in order, each row's rung against the
+    rung its case names, the visible flags exactly -- they are branch outcomes,
+    not measurements -- the zeroed records exactly at x 0 y 0, and the carried
+    positions to TOL_ZOOM_ROW_PX.  The first disagreement fails the call with
+    the case, the rung, the field, the direction and both placements, so a
+    perturbation build's divergence reads off the assertion message."""
+    rows = [match.groupdict() for match in ZOOMROW_ROW_RE.finditer(stdout)]
+    assert len(rows) == ZOOMROW_ROW_COUNT, (
+        f"{len(rows)} zoomrow rows, {ZOOMROW_ROW_COUNT} expected"
+    )
+    for row in rows:
+        case = int(row["case"])
+        rung = int(row["rung"])
+        if case < ZOOM_STEP_COUNT * ZOOM_ROW_KIND_COUNT:
+            want_rung = case // ZOOM_ROW_KIND_COUNT
+        elif case == ZOOM_STEP_COUNT * ZOOM_ROW_KIND_COUNT:
+            want_rung = 0
+        else:
+            want_rung = ZOOM_STEP_COUNT - 1
+        assert rung == want_rung, (
+            f"case {case} carries rung {rung}, want {want_rung} -- the row set "
+            "must be rung-major and the pair rows must sit at the two ends of "
+            "the ladder"
+        )
+        azimuth = float(row["az"])
+        altitude = float(row["alt"])
+        printed_x = float(row["x"])
+        printed_y = float(row["y"])
+        printed_visible = int(row["visible"])
+        want_x, want_y, want_visible, zeroed = _zoom_row_reference(
+            case, rung, azimuth, altitude,
+            ladder=ladder, screen_max_x=screen_max_x, screen_max_y=screen_max_y)
+        assert printed_visible == want_visible, (
+            f"case {case}: visible={printed_visible}, the rung oracle computes "
+            f"{want_visible} at rung {rung} (field {ladder[rung]} deg) for the "
+            f"direction az={azimuth} alt={altitude}: a visible flag is a branch "
+            "outcome and is compared exactly"
+        )
+        if zeroed:
+            assert printed_x == 0.0 and printed_y == 0.0, (
+                f"case {case}: the oracle's record is the zeroed one, the row "
+                f"carries x={printed_x} y={printed_y}"
+            )
+        else:
+            assert printed_x == pytest.approx(want_x, abs=TOL_ZOOM_ROW_PX), (
+                f"case {case}: x={printed_x}, the rung oracle computes {want_x} "
+                f"at rung {rung} (field {ladder[rung]} deg), tolerance "
+                f"{TOL_ZOOM_ROW_PX} px"
+            )
+            assert printed_y == pytest.approx(want_y, abs=TOL_ZOOM_ROW_PX), (
+                f"case {case}: y={printed_y}, the rung oracle computes {want_y} "
+                f"at rung {rung} (field {ladder[rung]} deg), tolerance "
+                f"{TOL_ZOOM_ROW_PX} px"
+            )
+
+
+def test_zoom_row_constants_are_the_committed_ones() -> None:
+    """The oracle's constants are the committed ones: each is read out of the
+    source that defines it and held to the number docs/specs/N64P-12-prd.yaml
+    and the ticket fixed -- the EPIC-1 ladder, the rung-0 field, the 320x240
+    screen and its last drawn column and row, the 90 degree separation cull,
+    the opening view, the glyph metrics and the two label rectangles.
+
+    The oracle recomputes from these constants, so this is what keeps it
+    honest in both directions: a constant moved in a source moves the oracle's
+    input with it, and the rows then fail either here or at the comparison --
+    the two cannot silently drift apart."""
+    assert ZOOM_LADDER == (90.0, 60.0, 40.0, 25.0, 10.0), ZOOM_LADDER
+    assert len(ZOOM_LADDER) == ZOOM_LADDER_STEPS == ZOOM_STEP_COUNT, (
+        f"the ladder holds {len(ZOOM_LADDER)} rungs, the header declares "
+        f"{ZOOM_LADDER_STEPS}, this gate restates {ZOOM_STEP_COUNT}"
+    )
+    assert (FOV_X_DEGREES, FOV_Y_DEGREES) == (90.0, 67.5), (
+        f"the rung-0 field is {FOV_X_DEGREES} x {FOV_Y_DEGREES}, want 90 x 67.5"
+    )
+    assert FOV_Y_RATIO == 0.75, f"the vertical field ratio is {FOV_Y_RATIO}, want 0.75"
+    assert (ORACLE_SCREEN_WIDTH, ORACLE_SCREEN_HEIGHT) == (320.0, 240.0), (
+        f"the screen is {ORACLE_SCREEN_WIDTH} x {ORACLE_SCREEN_HEIGHT}, want 320 x 240"
+    )
+    assert (SCREEN_MAX_X, SCREEN_MAX_Y) == (319.0, 239.0), (
+        f"the last drawn column and row are {SCREEN_MAX_X} and {SCREEN_MAX_Y}, "
+        "want 319 and 239"
+    )
+    assert CULL_DEGREES == 90.0, f"the separation cull is {CULL_DEGREES}, want 90"
+    assert CULL_FORWARD_EPSILON == 1e-6, (
+        f"the forward cull is {CULL_FORWARD_EPSILON}, want 1e-6"
+    )
+    assert (ZOOM_ROW_VIEW_AZIMUTH, ZOOM_ROW_VIEW_ALTITUDE) == (180.0, 30.0), (
+        f"the row view is az {ZOOM_ROW_VIEW_AZIMUTH} alt {ZOOM_ROW_VIEW_ALTITUDE}, "
+        "want az 180 alt 30"
+    )
+    assert ZOOM_ROW_CULL_SEPARATION == 91.0, (
+        f"the beyond-cull separation is {ZOOM_ROW_CULL_SEPARATION}, want 91"
+    )
+    assert ZOOM_ROW_COMPASS_AZIMUTH == 180.0 and ZOOM_ROW_COMPASS_CHARS == 1, (
+        f"the compass row places az {ZOOM_ROW_COMPASS_AZIMUTH} with "
+        f"{ZOOM_ROW_COMPASS_CHARS} chars, want az 180 with 1"
+    )
+    assert (ORACLE_GLYPH_ADVANCE, ORACLE_GLYPH_HEIGHT) == (6.0, 8.0), (
+        f"the glyph metrics are {ORACLE_GLYPH_ADVANCE} x {ORACLE_GLYPH_HEIGHT}, "
+        "want 6 x 8"
+    )
+    assert (ORACLE_TITLE_SAFE_MARGIN_X, ORACLE_TITLE_SAFE_MARGIN_Y) == (32.0, 24.0), (
+        f"the title-safe margins are {ORACLE_TITLE_SAFE_MARGIN_X} and "
+        f"{ORACLE_TITLE_SAFE_MARGIN_Y}, want 32 and 24"
+    )
+    assert (LABEL_RESERVED_MAX_X, LABEL_RESERVED_MAX_Y) == (122.0, 53.0), (
+        f"the reserved readout rectangle is {LABEL_RESERVED_MAX_X} x "
+        f"{LABEL_RESERVED_MAX_Y}, want 122 x 53"
+    )
+
+
+def test_zoom_rows_match_the_rung_oracle(harness_output: str) -> None:
+    """Every committed `zoomrow` row against the double oracle: the visible
+    flags exactly, the zeroed records exactly, the carried positions within
+    TOL_ZOOM_ROW_PX = 1e-3 px -- the band docs/specs/N64P-12-prd.yaml US-5
+    states, about an order above the widest float32 chain rounding the rows
+    carry and four below the cost of a wrong rung tangent or a swapped axis."""
+    _assert_zoom_rows_match(harness_output)
+
+
+def test_zoom_row_beyond_cull_is_invisible_at_every_rung(harness_output: str) -> None:
+    """The beyond-cull row is past the cull bound at every rung, and the
+    oracle's separation cull -- not the screen bounds -- is the branch that
+    zeroes it.
+
+    Each row's separation, recomputed in double from the row's own az/alt, is
+    at or past CULL_DEGREES, the printed record is the zeroed one, and the
+    oracle's projection branch for the same direction agrees: the cull is
+    angular separation and is never reached by the field of view, so the row
+    is invisible at all five rungs alike."""
+    rows = {int(match["case"]): match.groupdict()
+            for match in ZOOMROW_ROW_RE.finditer(harness_output)}
+    for rung in range(ZOOM_STEP_COUNT):
+        case = rung * ZOOM_ROW_KIND_COUNT + 2
+        row = rows[case]
+        azimuth = float(row["az"])
+        altitude = float(row["alt"])
+        separation = _zoom_separation_degrees(azimuth, altitude)
+        assert separation >= CULL_DEGREES, (
+            f"case {case}: the beyond-cull direction is {separation} deg from "
+            f"the look direction, want at or past {CULL_DEGREES}"
+        )
+        assert row["visible"] == "0" and float(row["x"]) == 0.0 and float(row["y"]) == 0.0, (
+            f"case {case}: a direction past the cull is visible={row['visible']} "
+            f"at x={row['x']} y={row['y']}, want the zeroed invisible record"
+        )
+        want_x, want_y, want_visible, zeroed = _project_reference(
+            azimuth, altitude, ZOOM_LADDER[rung])
+        assert (want_x, want_y, want_visible, zeroed) == (0.0, 0.0, 0, True), (
+            f"case {case}: the oracle's projection branch computes "
+            f"({want_x}, {want_y}, visible {want_visible}), want the zeroed "
+            "culled record"
+        )
+
+
+def test_zoom_row_pair_agrees_with_the_screen_bounds_test(harness_output: str) -> None:
+    """The rung-4-subset-of-rung-0 pair through the oracle: one direction a
+    quarter of the two end rungs' fields added off the look direction, visible
+    at rung 0 and culled at rung 4 by the screen-bounds test -- the x bound
+    alone, the row's own row being inside the screen at both rungs.
+
+    The pair's two rows carry one direction and the oracle places it at both
+    ends of the ladder: inside the widest rung's field, outside the narrowest
+    one's, with the narrow row keeping its projected coordinates exactly as
+    the projection path keeps an off-screen star's."""
+    rows = {int(match["case"]): match.groupdict()
+            for match in ZOOMROW_ROW_RE.finditer(harness_output)}
+    wide = rows[ZOOM_STEP_COUNT * ZOOM_ROW_KIND_COUNT]
+    narrow = rows[ZOOM_STEP_COUNT * ZOOM_ROW_KIND_COUNT + 1]
+    assert (wide["az"], wide["alt"]) == (narrow["az"], narrow["alt"]), (
+        "the subset pair rows do not carry one direction"
+    )
+    azimuth = float(wide["az"])
+    altitude = float(wide["alt"])
+    wide_x, wide_y, wide_visible, wide_zeroed = _project_reference(
+        azimuth, altitude, ZOOM_LADDER[0])
+    narrow_x, narrow_y, narrow_visible, narrow_zeroed = _project_reference(
+        azimuth, altitude, ZOOM_LADDER[ZOOM_STEP_COUNT - 1])
+    assert wide_visible == 1 and not wide_zeroed, (wide_x, wide_y, wide_visible)
+    assert int(wide["visible"]) == wide_visible, wide
+    assert float(wide["x"]) == pytest.approx(wide_x, abs=TOL_ZOOM_ROW_PX), wide
+    assert float(wide["y"]) == pytest.approx(wide_y, abs=TOL_ZOOM_ROW_PX), wide
+    # The narrow row: culled by the screen bounds, not by the separation cull
+    # (the direction is well inside it at every rung), and the projected
+    # coordinates are kept -- the bounds rejection zeroes only the flag.
+    assert narrow_visible == 0 and not narrow_zeroed, (narrow_x, narrow_y, narrow_visible)
+    assert narrow_x > SCREEN_MAX_X and 0.0 <= narrow_y <= SCREEN_MAX_Y, (
+        f"the oracle's narrow placement x={narrow_x} y={narrow_y} is not past "
+        f"the x bound {SCREEN_MAX_X} alone"
+    )
+    assert int(narrow["visible"]) == narrow_visible, narrow
+    assert float(narrow["x"]) == pytest.approx(narrow_x, abs=TOL_ZOOM_ROW_PX), narrow
+    assert float(narrow["y"]) == pytest.approx(narrow_y, abs=TOL_ZOOM_ROW_PX), narrow
+
+
+# The wrong-rung-tangent perturbation: rung 2's ladder field moved from 40 to
+# 35 degrees.  The edit string carries the rung's neighbours so it can only
+# ever match the ladder entry -- a bare `40.0f` also occurs inside
+# STARFIELD_SCREEN_HEIGHT's 240.0f, which the scratch builder would replace
+# first.  The oracle with the perturbed ladder -- the same rules read with the
+# moved tangent -- is what a build of it must reproduce.
+WRONG_RUNG_TANGENT_EDITS = (
+    ("60.0f, 40.0f, 25.0f, 10.0f,", "60.0f, 35.0f, 25.0f, 10.0f,"),
+)
+WRONG_RUNG_TANGENT_LADDER = (90.0, 60.0, 35.0, 25.0, 10.0)
+
+
+def test_wrong_rung_tangent_breaks_the_oracle(tmp_path: Path) -> None:
+    """A wrong rung tangent is the oracle's first perturbation: rebuilding the
+    harness with rung 2's field moved to 35 degrees fails the committed ladder
+    row, and the committed oracle rejects the rung-2 rows it cannot reproduce.
+
+    The moved field changes no other rule -- the rung-edge row is built from
+    the same perturbed field, so it still lands on the screen-edge column, and
+    the cull, the centre and the other rungs are untouched -- so exactly one
+    check fails.  The first row the committed oracle rejects is case 11, the
+    rung-2 rung-edge row: the committed 40 degree tangent puts it near column
+    299 and visible, the compiled 35 degree one near column 320 and invisible.
+    The oracle with the perturbed ladder reproduces every printed row, which
+    is what proves the reference models the compiled mapping rather than being
+    tuned to one build."""
+    run = _run_scratch(tmp_path, starfield_edits=WRONG_RUNG_TANGENT_EDITS)
+    assert run.returncode == 1, f"a wrong rung tangent still passed:\n{run.stdout}"
+    assert not run.stderr.strip(), run.stderr
+    failed = [row["name"] for row in _rows(run.stdout) if row["state"] == "FAIL"]
+    assert failed == list(ZOOM_CHECKS[:1]), failed
+
+    with pytest.raises(AssertionError, match=r"case 11\b"):
+        _assert_zoom_rows_match(run.stdout)
+    _assert_zoom_rows_match(run.stdout, ladder=WRONG_RUNG_TANGENT_LADDER)
+
+
+# The widened-guard-band perturbation.  The literal STARFIELD_GUARD_BAND_*
+# constants of src/render/starfield.c gate the horizon segment path only and
+# no zoomrow row -- the horizon guard-band oracle lives in
+# tests/test_horizon_harness_c.py -- so the band this perturbation widens is
+# the one the projection's visible flag is decided by: STARFIELD_SCREEN_MAX_X,
+# the last drawn column, moved past the screen's right edge.  The widened
+# band's oracle -- the same rules read with the wider bound -- is what a build
+# of it must reproduce.
+GUARD_BAND_WIDEN_EDITS = (
+    ("#define STARFIELD_SCREEN_MAX_X 319.0f",
+     "#define STARFIELD_SCREEN_MAX_X 1024.0f"),
+)
+GUARD_BAND_WIDEN_MAX_X = 1024.0
+WIDENED_BAND_FAILED_CHECKS = (
+    "fov edge: +45 deg tangent-plane horizontal edge lands near x=319/320",
+    "fov edge: az 234 at alt 30 projects past column 319, invisible",
+    "zoom rows: the rung-edge star lands on the screen-edge column at every rung",
+    "zoom rows: a direction inside the 90 degree field but outside the 10 degree "
+    "field is visible at rung 0 and culled at rung 4",
+    "label: an anchor off the 320x240 screen is culled (visible 0, x and y at 0)",
+)
+
+
+def test_widened_guard_band_breaks_the_oracle(tmp_path: Path) -> None:
+    """A widened guard band is the oracle's second perturbation: rebuilding the
+    harness with the projection's screen-bound band widened to column 1024
+    makes every check that reads the band's verdict fail, and the committed
+    oracle rejects the rows whose visibility it changes.
+
+    The band decides visibility and nothing else -- no projected coordinate
+    moves -- so exactly the five checks that read the band's verdict fail, and
+    the first row the committed oracle rejects is case 1, the rung-0 rung-edge
+    row: past column 319 the committed band says invisible, the widened one
+    says visible at the same x.  The oracle with the widened band reproduces
+    every printed row, flags included, which is what proves the recomputed
+    screen-bounds test is the committed band's own and not a tuned copy."""
+    run = _run_scratch(tmp_path, starfield_edits=GUARD_BAND_WIDEN_EDITS)
+    assert run.returncode == 1, f"a widened guard band still passed:\n{run.stdout}"
+    assert not run.stderr.strip(), run.stderr
+    failed = [row["name"] for row in _rows(run.stdout) if row["state"] == "FAIL"]
+    assert failed == list(WIDENED_BAND_FAILED_CHECKS), failed
+
+    with pytest.raises(AssertionError, match=r"case 1\b"):
+        _assert_zoom_rows_match(run.stdout)
+    _assert_zoom_rows_match(run.stdout, screen_max_x=GUARD_BAND_WIDEN_MAX_X)
+
+
+# ---- the narrow-rung edge rows for the whole-segment, label and compass rules ---
+
+# The edge-row oracle of docs/specs/N64P-12-prd.yaml EPIC-3 / US-4, extending
+# the rung oracle above with the rules the narrow rungs put under test: the
+# whole-segment skip (both endpoints in front, both above the horizon, all
+# four coordinates inside the guard band the header names and the PRD holds
+# unwidened), the label placement's reserved readout rectangle, and the
+# compass placement's title-safe text rectangle.  The constants are read out
+# of the sources that define them -- the guard band out of
+# src/render/starfield.h, the near-horizon view out of tests/c/render_main.c's
+# edge-row case table -- and every printed row is recomputed in double from
+# the row's own endpoint or anchor directions at its rung's field, so the rows
+# are held to the committed rules rather than to whatever the harness printed.
+
+
+def _assert_zoom_edge_rows_match(stdout: str, *,
+                                 ladder: tuple[float, ...] = ZOOM_LADDER,
+                                 guard_max_x: float = GUARD_BAND_MAX_X) -> None:
+    """Every `segrow`, `labrow` and `cmprow` row against the double oracle.
+
+    The drawable and visible flags are compared exactly -- they are branch
+    outcomes, not measurements -- the zeroed records exactly at their zeroed
+    coordinates, and the carried positions to TOL_ZOOM_ROW_PX = 1e-3 px, the
+    band US-5 states and the rung oracle's rows are held to.  The first
+    disagreement fails the call with the case, the rung, the field and both
+    placements, so a perturbation build's divergence reads off the assertion
+    message."""
+    seg_rows = [match.groupdict() for match in SEGROW_ROW_RE.finditer(stdout)]
+    lab_rows = [match.groupdict() for match in LABROW_ROW_RE.finditer(stdout)]
+    cmp_rows = [match.groupdict() for match in CMPROW_ROW_RE.finditer(stdout)]
+    assert len(seg_rows) == SEGROW_ROW_COUNT, (
+        f"{len(seg_rows)} segrow rows, {SEGROW_ROW_COUNT} expected"
+    )
+    assert len(lab_rows) == LABROW_ROW_COUNT, (
+        f"{len(lab_rows)} labrow rows, {LABROW_ROW_COUNT} expected"
+    )
+    assert len(cmp_rows) == CMPROW_ROW_COUNT, (
+        f"{len(cmp_rows)} cmprow rows, {CMPROW_ROW_COUNT} expected"
+    )
+    for row in seg_rows:
+        rung = int(row["rung"])
+        assert 0 <= rung < ZOOM_STEP_COUNT, f"segrow carries rung {rung}: {row}"
+        want = _segment_reference(
+            float(row["aaz"]), float(row["aalt"]),
+            float(row["baz"]), float(row["balt"]),
+            ladder[rung], guard_max_x=guard_max_x)
+        got = (float(row["sx"]), float(row["sy"]),
+               float(row["ex"]), float(row["ey"]), int(row["drawable"]))
+        assert got[4] == want[4], (
+            f"segrow rung={rung} kind={row['kind']}: drawable={got[4]}, the "
+            f"oracle computes {want[4]} at rung {rung} (field {ladder[rung]} "
+            "deg) for the endpoints it carries: a drawable flag is a branch "
+            "outcome and is compared exactly"
+        )
+        if want[4]:
+            for index, name in enumerate(("sx", "sy", "ex", "ey")):
+                assert got[index] == pytest.approx(want[index], abs=TOL_ZOOM_ROW_PX), (
+                    f"segrow rung={rung} kind={row['kind']} {name}={got[index]}, "
+                    f"the oracle computes {want[index]} at rung {rung}, tolerance "
+                    f"{TOL_ZOOM_ROW_PX} px"
+                )
+        else:
+            assert got[:4] == (0.0, 0.0, 0.0, 0.0), (
+                f"segrow rung={rung} kind={row['kind']}: the oracle's record is "
+                f"the zeroed one, the row carries {got[:4]}"
+            )
+    for row in lab_rows:
+        rung = int(row["rung"])
+        assert 0 <= rung < ZOOM_STEP_COUNT, f"labrow carries rung {rung}: {row}"
+        want_x, want_y, want_visible, zeroed = _label_reference(
+            float(row["az"]), float(row["alt"]), ladder[rung])
+        assert int(row["visible"]) == want_visible, (
+            f"labrow rung={rung} anchor={row['anchor']}: "
+            f"visible={row['visible']}, the oracle computes {want_visible} at "
+            f"rung {rung} (field {ladder[rung]} deg) for the anchor it carries"
+        )
+        if zeroed:
+            assert float(row["x"]) == 0.0 and float(row["y"]) == 0.0, (
+                f"labrow rung={rung} anchor={row['anchor']}: the oracle's record "
+                f"is the zeroed one, the row carries x={row['x']} y={row['y']}"
+            )
+        else:
+            assert float(row["x"]) == pytest.approx(want_x, abs=TOL_ZOOM_ROW_PX), (
+                f"labrow rung={rung} anchor={row['anchor']}: x={row['x']}, the "
+                f"oracle computes {want_x} at rung {rung}, tolerance "
+                f"{TOL_ZOOM_ROW_PX} px"
+            )
+            assert float(row["y"]) == pytest.approx(want_y, abs=TOL_ZOOM_ROW_PX), (
+                f"labrow rung={rung} anchor={row['anchor']}: y={row['y']}, the "
+                f"oracle computes {want_y} at rung {rung}, tolerance "
+                f"{TOL_ZOOM_ROW_PX} px"
+            )
+    for row in cmp_rows:
+        rung = int(row["rung"])
+        assert 0 <= rung < ZOOM_STEP_COUNT, f"cmprow carries rung {rung}: {row}"
+        want_x, want_y, want_visible, zeroed = _compass_reference(
+            float(row["az"]), ladder[rung],
+            view_altitude=ZOOM_EDGE_COMPASS_VIEW_ALTITUDE,
+            view_azimuth=ZOOM_EDGE_COMPASS_VIEW_AZIMUTH,
+            chars=ZOOM_EDGE_COMPASS_CHARS)
+        assert int(row["visible"]) == want_visible, (
+            f"cmprow rung={rung}: visible={row['visible']}, the oracle computes "
+            f"{want_visible} at rung {rung} (field {ladder[rung]} deg) through "
+            "the near-horizon view"
+        )
+        if zeroed:
+            assert float(row["x"]) == 0.0 and float(row["y"]) == 0.0, (
+                f"cmprow rung={rung}: the oracle's record is the zeroed one, "
+                f"the row carries x={row['x']} y={row['y']}"
+            )
+        else:
+            assert float(row["x"]) == pytest.approx(want_x, abs=TOL_ZOOM_ROW_PX), (
+                f"cmprow rung={rung}: x={row['x']}, the oracle computes "
+                f"{want_x} at rung {rung}, tolerance {TOL_ZOOM_ROW_PX} px"
+            )
+            assert float(row["y"]) == pytest.approx(want_y, abs=TOL_ZOOM_ROW_PX), (
+                f"cmprow rung={rung}: y={row['y']}, the oracle computes "
+                f"{want_y} at rung {rung}, tolerance {TOL_ZOOM_ROW_PX} px"
+            )
+
+
+def test_zoom_edge_rows_carry_the_edge_contract(harness_output: str) -> None:
+    """Every printed edge data row of docs/specs/N64P-12-prd.yaml EPIC-3 /
+    US-4 against the contract the harness's own checks hold: the 20 `segrow`
+    rows rung-major with the four kinds in print order, the 10 `labrow` rows
+    rung-major with the two anchors, and the five `cmprow` rows one per rung;
+    both verdicts witnessed in each family; no non-finite coordinate (the row
+    regexes only match finite decimals, so one fails the row count first);
+    the in-field segment drawable at every rung; the below-horizon and
+    behind-view segments skipped whole and zeroed at every rung; the off-band
+    segment drawable at rungs 0..3 -- with its off-screen end endpoint kept
+    past column 319 at the rungs in between -- and skipped whole and zeroed
+    at rung 4; label anchor A placed at rungs 0..3 and skipped zeroed at rung
+    4, anchor B placed at rungs 0..2 and skipped zeroed at rungs 3 and 4; and
+    the S compass mark placed at rungs 0..3 and skipped zeroed at rung 4.
+    The recomputation of every row from the double oracle is
+    test_zoom_edge_rows_match_the_oracle's job; this test holds the row set
+    and the verdicts that need no projection to restate."""
+    seg_rows = [match.groupdict() for match in SEGROW_ROW_RE.finditer(harness_output)]
+    lab_rows = [match.groupdict() for match in LABROW_ROW_RE.finditer(harness_output)]
+    cmp_rows = [match.groupdict() for match in CMPROW_ROW_RE.finditer(harness_output)]
+    assert len(seg_rows) == SEGROW_ROW_COUNT, (
+        f"{len(seg_rows)} segrow rows, {SEGROW_ROW_COUNT} expected"
+    )
+    assert len(lab_rows) == LABROW_ROW_COUNT, (
+        f"{len(lab_rows)} labrow rows, {LABROW_ROW_COUNT} expected"
+    )
+    assert len(cmp_rows) == CMPROW_ROW_COUNT, (
+        f"{len(cmp_rows)} cmprow rows, {CMPROW_ROW_COUNT} expected"
+    )
+    assert [(int(row["rung"]), int(row["kind"])) for row in seg_rows] == [
+        (rung, kind)
+        for rung in range(ZOOM_STEP_COUNT)
+        for kind in range(ZOOM_EDGE_SEG_KIND_COUNT)
+    ], "the segrow rows must be rung-major with the four kinds in print order"
+    assert [(int(row["rung"]), int(row["anchor"])) for row in lab_rows] == [
+        (rung, anchor)
+        for rung in range(ZOOM_STEP_COUNT)
+        for anchor in range(ZOOM_EDGE_ANCHOR_COUNT)
+    ], "the labrow rows must be rung-major with the two anchors in print order"
+    assert [int(row["rung"]) for row in cmp_rows] == list(range(ZOOM_STEP_COUNT)), (
+        "the cmprow rows must be one per rung, in ladder order"
+    )
+    for row in (*seg_rows, *lab_rows, *cmp_rows):
+        numbers = {name: float(value)
+                   for name, value in row.items()
+                   if name not in ("rung", "kind", "anchor", "drawable", "visible")}
+        assert all(math.isfinite(value) for value in numbers.values()), (
+            f"a row printed a non-finite number: {row}"
+        )
+    assert {row["drawable"] for row in seg_rows} == {"0", "1"}, (
+        "the segrow cases are all drawable="
+        f"{seg_rows[0]['drawable'] if seg_rows else 'none'}: the set must "
+        "witness both the drawable and the skipped segments"
+    )
+    assert {row["visible"] for row in lab_rows} == {"0", "1"}, (
+        "the labrow cases are all visible="
+        f"{lab_rows[0]['visible'] if lab_rows else 'none'}"
+    )
+    assert {row["visible"] for row in cmp_rows} == {"0", "1"}, (
+        "the cmprow cases are all visible="
+        f"{cmp_rows[0]['visible'] if cmp_rows else 'none'}"
+    )
+
+    last = ZOOM_STEP_COUNT - 1
+    for row in seg_rows:
+        rung = int(row["rung"])
+        kind = int(row["kind"])
+        drawable = row["drawable"] == "1"
+        zeroed = (float(row["sx"]) == 0.0 and float(row["sy"]) == 0.0
+                  and float(row["ex"]) == 0.0 and float(row["ey"]) == 0.0)
+        if kind == 0:  # both endpoints inside the field
+            assert drawable, f"the in-field segment is not drawable at rung {rung}"
+        elif kind in (1, 2):  # below-horizon / behind-view endpoint
+            assert not drawable and zeroed, (
+                f"the kind-{kind} segment is not skipped whole and zeroed at "
+                f"rung {rung}: drawable={drawable} zeroed={zeroed}"
+            )
+        else:  # kind == 3, the off-band endpoint
+            if rung == last:
+                assert not drawable and zeroed, (
+                    f"the off-band segment is not skipped whole and zeroed at "
+                    f"the narrowest rung: drawable={drawable} zeroed={zeroed}"
+                )
+            else:
+                assert drawable, (
+                    f"the off-band segment is not drawable at rung {rung}"
+                )
+                if rung > 0:
+                    assert float(row["ex"]) > SCREEN_WIDTH_PX - 1.0, (
+                        f"the off-band endpoint at rung {rung} is kept at "
+                        f"ex={row['ex']}, want its projected column past the "
+                        f"screen's right edge (the scissor's work)"
+                    )
+    for row in lab_rows:
+        rung = int(row["rung"])
+        anchor = int(row["anchor"])
+        visible = row["visible"] == "1"
+        zeroed = float(row["x"]) == 0.0 and float(row["y"]) == 0.0
+        placed_rungs = range(ZOOM_STEP_COUNT - 1) if anchor == 0 \
+            else range(ZOOM_STEP_COUNT - 2)
+        if rung in placed_rungs:
+            assert visible, f"anchor {anchor} is not placed at rung {rung}"
+        else:
+            assert not visible and zeroed, (
+                f"anchor {anchor} is not skipped with the zeroed record at rung "
+                f"{rung}: visible={visible} zeroed={zeroed}"
+            )
+    for row in cmp_rows:
+        rung = int(row["rung"])
+        if rung == last:
+            assert row["visible"] == "0" and float(row["x"]) == 0.0 \
+                and float(row["y"]) == 0.0, (
+                f"the S compass mark is not skipped with the zeroed record at "
+                f"the narrowest rung: {row}"
+            )
+        else:
+            assert row["visible"] == "1", (
+                f"the S compass mark is not placed at rung {rung}: {row}"
+            )
+
+
+def test_zoom_edge_rows_match_the_oracle(harness_output: str) -> None:
+    """Every committed edge row against the double oracle: the drawable and
+    visible flags exactly, the zeroed records exactly, the carried positions
+    within TOL_ZOOM_ROW_PX = 1e-3 px -- the band docs/specs/N64P-12-prd.yaml
+    US-5 states and the rung oracle's rows are held to."""
+    _assert_zoom_edge_rows_match(harness_output)
+
+
+def test_zoom_edge_off_band_segment_is_the_guard_band_alone(
+        harness_output: str) -> None:
+    """The off-band segment's skip at the narrowest rung is the guard band
+    alone, and the band is the committed unwidened one.
+
+    The band the PRD holds unwidened for narrow rungs is the committed
+    -1000..1320 x -1000..1240 rectangle.  The segment's end endpoint at rung
+    4 is in front of the view and above the horizon -- the two other
+    whole-segment rules pass -- at a projected column past the band's right
+    bound, so the band is the one rule that rejects it and the whole segment
+    is skipped with every coordinate zeroed.  At rung 3 the same endpoint is
+    inside the band at a column past the screen's right edge: the segment
+    stays drawable with the endpoint kept at its projected position -- the
+    RDP scissor clips the line, the render layer does not clip it away -- and
+    at rungs 1..3 alike the off-screen endpoint is kept, so the skip at rung
+    4 is the band's verdict and not an accident of the endpoint's place."""
+    assert (GUARD_BAND_MIN_X, GUARD_BAND_MAX_X, GUARD_BAND_MIN_Y, GUARD_BAND_MAX_Y) == (
+        -1000.0, 1320.0, -1000.0, 1240.0
+    ), "the segment guard band moved; the PRD holds it unwidened for narrow rungs"
+    rows = {(int(row["rung"]), int(row["kind"])): row
+            for row in (match.groupdict() for match in SEGROW_ROW_RE.finditer(harness_output))}
+    last = ZOOM_STEP_COUNT - 1
+
+    row = rows[(last, 3)]
+    b_x, b_y, b_front, b_horizon, b_projected = _endpoint_state(
+        float(row["baz"]), float(row["balt"]), ZOOM_LADDER[last])
+    assert b_front and b_horizon and b_projected, (
+        f"the rung-{last} off-band endpoint is not in front of the view and "
+        f"above the horizon: front={b_front} horizon={b_horizon}: the band "
+        "must be the only rule that rejects it"
+    )
+    assert b_x > GUARD_BAND_MAX_X and GUARD_BAND_MIN_Y <= b_y <= GUARD_BAND_MAX_Y, (
+        f"the oracle's rung-{last} endpoint x={b_x} y={b_y} is not past the "
+        f"band's right bound {GUARD_BAND_MAX_X} alone"
+    )
+    assert row["drawable"] == "0" and float(row["sx"]) == 0.0 \
+        and float(row["sy"]) == 0.0 and float(row["ex"]) == 0.0 \
+        and float(row["ey"]) == 0.0, (
+        f"the rung-{last} off-band segment is not skipped whole and zeroed: {row}"
+    )
+
+    for rung in range(1, last):
+        row = rows[(rung, 3)]
+        b_x, _b_y, b_front, b_horizon, b_projected = _endpoint_state(
+            float(row["baz"]), float(row["balt"]), ZOOM_LADDER[rung])
+        assert b_front and b_horizon and b_projected
+        assert SCREEN_MAX_X < b_x <= GUARD_BAND_MAX_X, (
+            f"the oracle's rung-{rung} endpoint x={b_x} is not off the screen "
+            f"but inside the band"
+        )
+        assert row["drawable"] == "1", (
+            f"the rung-{rung} off-band segment is not drawable with its "
+            f"off-screen endpoint kept: {row}"
+        )
+        assert float(row["ex"]) == pytest.approx(b_x, abs=TOL_ZOOM_ROW_PX), (
+            f"the rung-{rung} end endpoint is kept at ex={row['ex']}, the "
+            f"oracle computes {b_x}, tolerance {TOL_ZOOM_ROW_PX} px"
+        )
+
+
+def test_zoom_edge_label_skip_is_the_reserved_rectangle_alone(
+        harness_output: str) -> None:
+    """The label skips at the narrow rungs are the reserved readout rectangle
+    (and, for anchor B at the narrowest rung, the off-screen cull) alone, and
+    a skipped label leaves the zeroed record -- never a placement clipped onto
+    a rectangle bound.
+
+    Anchor A at rung 4 and anchor B at rung 3 land on screen inside the
+    reserved rectangle x < STARFIELD_LABEL_RESERVED_MAX_X,
+    y < STARFIELD_LABEL_RESERVED_MAX_Y: the reserved rule is the branch that
+    zeroes each placement, and the printed record is x 0 y 0, not a clamped
+    coordinate.  Anchor B at rung 4 is off the screen's left edge -- the
+    projection's own cull, zeroed like every other not-visible placement.
+    Both anchors are placed at rung 0, the wide-rung control the skip is read
+    against."""
+    rows = {(int(row["rung"]), int(row["anchor"])): row
+            for row in (match.groupdict() for match in LABROW_ROW_RE.finditer(harness_output))}
+    last = ZOOM_STEP_COUNT - 1
+
+    for rung, anchor in ((last, 0), (last - 1, 1)):
+        row = rows[(rung, anchor)]
+        x, y, in_front, _, projected = _endpoint_state(
+            float(row["az"]), float(row["alt"]), ZOOM_LADDER[rung])
+        assert in_front and projected, (
+            f"anchor {anchor} at rung {rung} is not in front of the view"
+        )
+        assert 0.0 <= x <= SCREEN_MAX_X and 0.0 <= y <= SCREEN_MAX_Y, (
+            f"anchor {anchor} at rung {rung} is not on screen at x={x} y={y}: "
+            "the reserved rule must be the branch that skips it"
+        )
+        assert x < LABEL_RESERVED_MAX_X and y < LABEL_RESERVED_MAX_Y, (
+            f"anchor {anchor} at rung {rung} is not inside the reserved "
+            f"rectangle at x={x} y={y}"
+        )
+        assert row["visible"] == "0" and float(row["x"]) == 0.0 \
+            and float(row["y"]) == 0.0, (
+            f"anchor {anchor} at rung {rung} is not skipped with the zeroed "
+            f"record: {row}"
+        )
+
+    row = rows[(last, 1)]
+    x, y, _, _, _ = _endpoint_state(float(row["az"]), float(row["alt"]),
+                                    ZOOM_LADDER[last])
+    assert not (0.0 <= x <= SCREEN_MAX_X and 0.0 <= y <= SCREEN_MAX_Y), (
+        f"anchor 1 at rung {last} is on screen at x={x} y={y}, want it off the "
+        "screen's left edge so the projection's own cull skips it"
+    )
+    assert row["visible"] == "0" and float(row["x"]) == 0.0 \
+        and float(row["y"]) == 0.0, f"anchor 1 at rung {last} is not zeroed: {row}"
+
+    for anchor in range(ZOOM_EDGE_ANCHOR_COUNT):
+        row = rows[(0, anchor)]
+        assert row["visible"] == "1", (
+            f"anchor {anchor} is not placed at rung 0: {row}"
+        )
+
+
+def test_zoom_edge_compass_skip_is_the_title_safe_bound_alone(
+        harness_output: str) -> None:
+    """The compass skip at the narrowest rung is the title-safe text bound
+    alone, and the skipped mark leaves the zeroed record.
+
+    The S point's horizon point under the near-horizon view is on screen at
+    every rung -- the oracle recomputes it through the rung's own field --
+    but at rung 4 the text rectangle drawn one glyph height above it crosses
+    the title-safe bottom bound (the offset baseline past
+    SCREEN_HEIGHT_PX - STARFIELD_TITLE_SAFE_MARGIN_Y), so
+    starfield_text_inside_bounds is the branch that zeroes the placement and
+    the printed record is x 0 y 0, not a clamped baseline.  At rungs 0..3 the
+    mark is placed one glyph height above its horizon point, inside the safe
+    rectangle."""
+    rows = {int(row["rung"]): row
+            for row in (match.groupdict() for match in CMPROW_ROW_RE.finditer(harness_output))}
+    safe_max_y = SCREEN_HEIGHT_PX - ORACLE_TITLE_SAFE_MARGIN_Y
+    last = ZOOM_STEP_COUNT - 1
+    for rung in range(ZOOM_STEP_COUNT):
+        horizon_x, horizon_y, horizon_visible, _zeroed = _project_reference(
+            ZOOM_EDGE_COMPASS_AZIMUTH, 0.0, ZOOM_LADDER[rung],
+            view_altitude=ZOOM_EDGE_COMPASS_VIEW_ALTITUDE,
+            view_azimuth=ZOOM_EDGE_COMPASS_VIEW_AZIMUTH)
+        assert horizon_visible == 1, (
+            f"the rung-{rung} S horizon point is off screen at x={horizon_x} "
+            f"y={horizon_y}, want it on screen under the near-horizon view at "
+            "every rung"
+        )
+        row = rows[rung]
+        if rung == last:
+            assert horizon_y - ORACLE_GLYPH_HEIGHT > safe_max_y, (
+                f"the rung-{rung} offset baseline {horizon_y - ORACLE_GLYPH_HEIGHT} "
+                f"does not cross the title-safe bottom bound {safe_max_y}: the "
+                "title-safe rule must be the branch that skips the mark"
+            )
+            assert row["visible"] == "0" and float(row["x"]) == 0.0 \
+                and float(row["y"]) == 0.0, (
+                f"the rung-{rung} compass mark is not skipped with the zeroed "
+                f"record: {row}"
+            )
+        else:
+            assert row["visible"] == "1", (
+                f"the rung-{rung} compass mark is not placed: {row}"
+            )
+            assert float(row["x"]) == pytest.approx(horizon_x, abs=TOL_ZOOM_ROW_PX), (
+                f"the rung-{rung} mark is at x={row['x']}, the oracle's horizon "
+                f"point at {horizon_x}, tolerance {TOL_ZOOM_ROW_PX} px"
+            )
+            assert float(row["y"]) == pytest.approx(
+                horizon_y - ORACLE_GLYPH_HEIGHT, abs=TOL_ZOOM_ROW_PX), (
+                f"the rung-{rung} mark is at y={row['y']}, the oracle's offset "
+                f"baseline at {horizon_y - ORACLE_GLYPH_HEIGHT}, tolerance "
+                f"{TOL_ZOOM_ROW_PX} px"
+            )
+
+
+# The widened segment-guard-band perturbation: STARFIELD_GUARD_BAND_MAX_X moved
+# from 1320 to 2048, past the column the narrowest rung's tangent mapping
+# pushes the off-band endpoint to.  The band decides the whole-segment skip
+# and nothing else in the harness: the below-horizon and behind-view segments
+# fail the horizon and forward rules with or without the band, the label and
+# compass rules never read it, and the horizon line's own rejection reads the
+# band's y bounds and its general path's in-frame endpoints, which the edit
+# leaves untouched -- so exactly one check fails, and the widened band's
+# oracle -- the same rules read with the wider bound -- is what a build of it
+# must reproduce.
+SEGMENT_GUARD_BAND_WIDEN_EDITS = (
+    ("#define STARFIELD_GUARD_BAND_MAX_X 1320.0f",
+     "#define STARFIELD_GUARD_BAND_MAX_X 2048.0f"),
+)
+SEGMENT_GUARD_BAND_WIDEN_MAX_X = 2048.0
+
+
+def test_widened_segment_guard_band_breaks_the_harness(tmp_path: Path) -> None:
+    """A widened segment guard band is the edge rows' perturbation: rebuilding
+    the harness with STARFIELD_GUARD_BAND_MAX_X moved to 2048 turns the
+    rung-4 off-band segment drawable at its projected endpoints, fails exactly
+    the off-band check -- the one check that reads the band's verdict -- and
+    the widened-band oracle reproduces every printed edge row.
+
+    The reproduction is what proves the committed skip is the band's own
+    verdict and not a tuned expectation: the same oracle, read with the wider
+    bound, computes drawable 1 for the row the committed band skips."""
+    run = _run_scratch(tmp_path, header_edits=SEGMENT_GUARD_BAND_WIDEN_EDITS)
+    assert run.returncode == 1, (
+        f"a widened segment guard band still passed:\n{run.stdout}"
+    )
+    assert not run.stderr.strip(), run.stderr
+    failed = [row["name"] for row in _rows(run.stdout) if row["state"] == "FAIL"]
+    assert failed == [ZOOM_EDGE_ROW_CHECKS[3]], failed
+    _assert_zoom_edge_rows_match(run.stdout, guard_max_x=SEGMENT_GUARD_BAND_WIDEN_MAX_X)

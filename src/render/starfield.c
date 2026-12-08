@@ -1,14 +1,16 @@
 /* src/render/starfield.c -- the gnomonic projection and the look direction.
  *
  * The whole host-testable render maths of build-order step 3 part 1: one star's
- * alt/az place, the fixed 90 x 67.5 degree view, and the 320x240 screen.  Plain
- * C99: <stddef.h>, <stdint.h>, <math.h>, <assert.h>, <string.h>, "src/sky/sky.h" and
- * "src/render/starfield.h" only; no libdragon or ROM header, nothing allocated,
- * no status code, and every angle and coordinate is float32 -- the trig goes
- * through the src/sky/coords.c wrappers (sky_sinf, sky_cosf, sky_sqrtf,
- * sky_deg_to_rad, sky_rad_to_deg) and only the tangent-plane maths, the
- * colour-index fit and the moon phase lit rows reach <math.h> (tanf,
- * atan2f, powf, logf, floorf) directly.
+ * alt/az place, the gnomonic view -- fixed 90 x 67.5 degrees until the view's
+ * fov_degrees field walks the zoom ladder, the rung-0 default -- and the
+ * 320x240 screen.  Plain C99: <stddef.h>, <stdint.h>, <math.h>, <assert.h>,
+ * <string.h>, "src/sky/sky.h" and "src/render/starfield.h" only; no libdragon
+ * or ROM header, nothing allocated, no status code, and every angle and
+ * coordinate is float32 -- the trig goes through the src/sky/coords.c wrappers
+ * (sky_sinf, sky_cosf, sky_sqrtf, sky_deg_to_rad, sky_rad_to_deg) and only
+ * the tangent-plane maths, the colour-index fit, the fov fallback and the
+ * moon phase lit rows reach <math.h> (tanf, atan2f, powf, logf, floorf,
+ * isfinite) directly.
  *
  * The projection, in the four steps it is written in:
  *
@@ -178,16 +180,114 @@
 #include "src/sky/sky.h"
 #include "src/render/starfield.h"
 
-/* The fixed view (src/render/starfield.h "Projection and view", PRD
- * "Gnomonic projection"): 90 degrees across, 67.5 degrees up, on the N64's
- * 320x240 screen.  float32 literals: these are angles, so they follow
- * docs/ACCURACY.md's float32 rule rather than staying double. */
+/* The view's field of view (src/render/starfield.h "Projection and view", PRD
+ * "Gnomonic projection" and docs/specs/N64P-12-prd.yaml EPIC-1): the rung-0
+ * default a struct star_view's fov_degrees falls back to when it is zero or
+ * non-finite -- 90 degrees across, 67.5 degrees up, on the N64's 320x240
+ * screen -- and the ratio the vertical field takes of the horizontal one at
+ * every rung of the zoom ladder, 0.75, which is what the rung-0 pair states
+ * and what keeps the 4:3 screen's shape at every zoom.  float32 literals:
+ * these are angles, so they follow docs/ACCURACY.md's float32 rule rather
+ * than staying double. */
 #define STARFIELD_FOV_X_DEGREES 90.0f
 #define STARFIELD_FOV_Y_DEGREES 67.5f
+#define STARFIELD_FOV_Y_RATIO (STARFIELD_FOV_Y_DEGREES / STARFIELD_FOV_X_DEGREES)
 #define STARFIELD_SCREEN_WIDTH 320.0f
 #define STARFIELD_SCREEN_HEIGHT 240.0f
 #define STARFIELD_SCREEN_HALF_WIDTH (STARFIELD_SCREEN_WIDTH * 0.5f)
 #define STARFIELD_SCREEN_HALF_HEIGHT (STARFIELD_SCREEN_HEIGHT * 0.5f)
+
+/* The zoom ladder of docs/specs/N64P-12-prd.yaml EPIC-1: the five horizontal
+ * fields of view the view steps through, rung 0 -- STARFIELD_FOV_X_DEGREES,
+ * the rung-0 default the projection path falls back to -- down to the narrow
+ * 10-degree rung, with the vertical field 0.75x the horizontal at every rung
+ * (STARFIELD_FOV_Y_RATIO), the 4:3 ratio of the 320x240 screen.  The table is
+ * the one place the ladder is stated: starfield_fov_degrees answers a rung,
+ * starfield_zoom steps a view through it and starfield_pan_scale turns a
+ * field into the pan-rate factor, so no caller restates the rungs.  float32
+ * literals, as every number here. */
+static const float starfield_zoom_ladder[STARFIELD_ZOOM_STEP_COUNT] = {
+    STARFIELD_FOV_X_DEGREES, 60.0f, 40.0f, 25.0f, 10.0f,
+};
+
+/* The rung a view's fov_degrees sits at: the ladder rung nearest the field,
+ * with a zero or non-finite field -- the zero-initialised case of a caller
+ * that does not set it -- at rung 0, the same fallback the projection path
+ * takes (effective_fov_degrees).  A field on the ladder compares exactly; the
+ * nearest-rung rule only matters for a field no caller on the ladder ever
+ * writes. */
+static int starfield_view_rung(const struct star_view *view)
+{
+    float fov_degrees;
+    int rung;
+    int best;
+    float best_distance;
+
+    fov_degrees = view->fov_degrees;
+    if (!isfinite(fov_degrees) || fov_degrees <= 0.0f) {
+        return 0;
+    }
+
+    best = 0;
+    best_distance = fabsf(fov_degrees - starfield_zoom_ladder[0]);
+    for (rung = 1; rung < STARFIELD_ZOOM_STEP_COUNT; ++rung) {
+        float distance = fabsf(fov_degrees - starfield_zoom_ladder[rung]);
+        if (distance < best_distance) {
+            best_distance = distance;
+            best = rung;
+        }
+    }
+    return best;
+}
+
+float starfield_fov_degrees(int step)
+{
+    if (step < 0) {
+        step = 0;
+    } else if (step >= STARFIELD_ZOOM_STEP_COUNT) {
+        step = STARFIELD_ZOOM_STEP_COUNT - 1;
+    }
+    return starfield_zoom_ladder[step];
+}
+
+int starfield_zoom(struct star_view *view, int delta_steps)
+{
+    int rung;
+    int target;
+
+    assert(view != NULL);
+
+    /* The step saturates before it is added: a delta past the ladder's span
+     * lands on the end it steps past from any rung, and clamping first keeps
+     * the sum inside the int range on every target (the console build has no
+     * wider integer to fall back on). */
+    if (delta_steps > STARFIELD_ZOOM_STEP_COUNT - 1) {
+        delta_steps = STARFIELD_ZOOM_STEP_COUNT - 1;
+    } else if (delta_steps < -(STARFIELD_ZOOM_STEP_COUNT - 1)) {
+        delta_steps = -(STARFIELD_ZOOM_STEP_COUNT - 1);
+    }
+
+    rung = starfield_view_rung(view);
+    target = rung + delta_steps;
+    if (target < 0) {
+        target = 0;
+    } else if (target > STARFIELD_ZOOM_STEP_COUNT - 1) {
+        target = STARFIELD_ZOOM_STEP_COUNT - 1;
+    }
+
+    /* The rung was already at an end: the clamp kept the step from moving it,
+     * so the view is left untouched and the caller skips its cache rebuild. */
+    if (target == rung) {
+        return 0;
+    }
+    view->fov_degrees = starfield_zoom_ladder[target];
+    return 1;
+}
+
+float starfield_pan_scale(float fov_degrees)
+{
+    return fov_degrees / STARFIELD_FOV_X_DEGREES;
+}
 
 /* The last drawn column and row, i.e. the bounds src/render/starfield.h states
  * for a visible star's x and y. */
@@ -541,6 +641,21 @@ static void look_basis(float altitude_degrees, float azimuth_degrees,
     up->up = cos_altitude;
 }
 
+/* The horizontal field of view a view projects with: its own fov_degrees when
+ * that is a usable angle, and the rung-0 default STARFIELD_FOV_X_DEGREES when
+ * it is zero or non-finite -- the zero-initialised case of a caller that does
+ * not set the field -- so such a view keeps the fixed 90 x 67.5 degree view
+ * (docs/specs/N64P-12-prd.yaml EPIC-1).  The vertical field is 0.75x this at
+ * every rung (STARFIELD_FOV_Y_RATIO), which the two callers that build
+ * half-field tangents fold in beside it. */
+static float effective_fov_degrees(float fov_degrees)
+{
+    if (!isfinite(fov_degrees) || fov_degrees <= 0.0f) {
+        return STARFIELD_FOV_X_DEGREES;
+    }
+    return fov_degrees;
+}
+
 void starfield_project(const struct sky_altaz *star,
                        const struct star_view *view, struct star_screen *out)
 {
@@ -553,6 +668,7 @@ void starfield_project(const struct sky_altaz *star,
     float up_component;
     float transverse;
     float separation_degrees;
+    float fov_degrees;
     float tan_half_fov_x;
     float tan_half_fov_y;
 
@@ -586,8 +702,15 @@ void starfield_project(const struct sky_altaz *star,
     }
     assert(forward_component > 0.0f);
 
-    tan_half_fov_x = tanf(sky_deg_to_rad(STARFIELD_FOV_X_DEGREES * 0.5f));
-    tan_half_fov_y = tanf(sky_deg_to_rad(STARFIELD_FOV_Y_DEGREES * 0.5f));
+    /* The two half-field tangents of the view's own field of view: the
+     * horizontal fov_degrees -- zero or non-finite falling back to the rung-0
+     * default -- and 0.75x it vertically, the 4:3 ratio at every rung.  These
+     * are the same float32 expressions starfield_build_basis stores once per
+     * view, which is why the cached path and the reference path land on the
+     * same pixel. */
+    fov_degrees = effective_fov_degrees(view->fov_degrees);
+    tan_half_fov_x = tanf(sky_deg_to_rad(fov_degrees * 0.5f));
+    tan_half_fov_y = tanf(sky_deg_to_rad(fov_degrees * STARFIELD_FOV_Y_RATIO * 0.5f));
 
     out->x = STARFIELD_SCREEN_HALF_WIDTH
              + (right_component / forward_component)
@@ -610,18 +733,24 @@ void starfield_project(const struct sky_altaz *star,
 
 void starfield_build_basis(const struct star_view *view, struct star_basis *out)
 {
+    float fov_degrees;
+
     assert(view != NULL);
     assert(out != NULL);
 
     look_basis(view->altitude_degrees, view->azimuth_degrees, &out->forward,
                &out->right, &out->up);
 
-    /* The two tangents of the fixed 90 x 67.5 degree view, stated once here
+    /* The two tangents of the view's half fields of view, stated once here
      * rather than per star: they are the same float32 expressions
      * starfield_project evaluates on every call, which is why the cached path
-     * and the reference path land on the same pixel. */
-    out->tan_half_fov_x = tanf(sky_deg_to_rad(STARFIELD_FOV_X_DEGREES * 0.5f));
-    out->tan_half_fov_y = tanf(sky_deg_to_rad(STARFIELD_FOV_Y_DEGREES * 0.5f));
+     * and the reference path land on the same pixel.  The horizontal field is
+     * the view's own fov_degrees -- zero or non-finite falling back to the
+     * rung-0 default -- and the vertical is 0.75x it, the 4:3 ratio at every
+     * rung of the zoom ladder. */
+    fov_degrees = effective_fov_degrees(view->fov_degrees);
+    out->tan_half_fov_x = tanf(sky_deg_to_rad(fov_degrees * 0.5f));
+    out->tan_half_fov_y = tanf(sky_deg_to_rad(fov_degrees * STARFIELD_FOV_Y_RATIO * 0.5f));
 }
 
 void starfield_project_vector(const struct star_unit_vector *vec,

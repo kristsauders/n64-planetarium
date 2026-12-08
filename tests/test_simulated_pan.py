@@ -15,7 +15,9 @@ What this gate holds that design to:
   simulated-pan ROM;
 * every line of the feature is inside a ``#if SIMULATED_PAN_FRAMES > 0`` region, and the
   only such region in the frame path is inside ``stick_delta_degrees``, whose deadzone
-  rule and stick-scaled rate are untouched for every other frame;
+  rule is untouched for every other frame and whose stick-scaled rate and simulated step
+  both carry the rung's ``starfield_pan_scale(g_view.fov_degrees)`` factor -- exactly 1.0
+  at rung 0, so the rung-0 sequence is numerically unchanged;
 * the frame loop stays as ``tests/test_rom_source.py`` pins it: no fifth ``debugf``, no
   new ``joypad_*`` call, and the pan line reached through one call in a measurement
   branch, so no frame logs a line per frame and no runtime control appears;
@@ -100,11 +102,12 @@ def _unguarded(text: str) -> str:
 
 
 def _stick_delta_body(text: str) -> str:
-    """The body of ``stick_delta_degrees``, from its opening brace to the column-0 close."""
+    """The body of ``stick_delta_degrees``, from its opening brace to the column-0 close,
+    comments stripped: the code shape the gate pins, not the prose around it."""
     start = text.index("static float stick_delta_degrees(")
     brace = text.index("{", text.index(")", start))
     end = text.index("\n}", start)
-    return text[brace : end + 2]
+    return re.sub(r"/\*.*?\*/", " ", text[brace : end + 2], flags=re.S)
 
 
 def _main_body(text: str) -> str:
@@ -201,9 +204,13 @@ def test_the_objects_depend_on_the_frame_count_not_only_on_timestamps():
 
 def test_the_simulated_step_replaces_the_stick_only_inside_the_frame_window():
     """The pan exists in one function and one window of it: ``stick_delta_degrees`` returns
-    its fixed step for the first ``SIMULATED_PAN_FRAMES`` frames and the untouched
-    deadzone-then-stick-scaled rate for every other frame.  The axis is named by the parity
-    of the call count because main asks for azimuth first and altitude second."""
+    its fixed step for the first ``SIMULATED_PAN_FRAMES`` frames and the deadzone-then-
+    stick-scaled rate for every other frame, both paths carrying the rung's
+    ``starfield_pan_scale(g_view.fov_degrees)`` factor (docs/specs/N64P-12-prd.yaml
+    EPIC-2 / US-3) so the pan rate scales with the field of view -- exactly 1.0 at rung
+    0, where the pinned sequence is numerically unchanged, and about 6.7 deg/s worth of
+    rate at rung 4.  The axis is named by the parity of the call count because main asks
+    for azimuth first and altitude second."""
     body = _stick_delta_body(_MAIN_C)
     assert body.count("#if SIMULATED_PAN_FRAMES > 0") == 1, (
         "the simulated branch must be the single guarded region of stick_delta_degrees"
@@ -217,10 +224,28 @@ def test_the_simulated_step_replaces_the_stick_only_inside_the_frame_window():
     assert "return step;" in body, "the simulated frame returns its fixed step"
     assert _define_value(_MAIN_C, "SIMULATED_PAN_AZIMUTH_DEGREES") == "0.5"
     assert _define_value(_MAIN_C, "SIMULATED_PAN_ALTITUDE_DEGREES") == "0.1"
+    # The rung factor: read once through the render layer's accessor, never restated as
+    # an inline fov/90, and carried on both the simulated step and the stick rate.
+    assert re.search(
+        r"starfield_pan_scale\s*\(\s*g_view\.fov_degrees\s*\)", body
+    ), "stick_delta_degrees does not read the pan factor through starfield_pan_scale"
+    assert not re.search(r"fov\w*\s*/\s*90", body), (
+        "stick_delta_degrees restates the fov/90 ratio inline instead of reading "
+        "starfield_pan_scale"
+    )
+    assert "step *= pan_scale;" in body, (
+        "the simulated step does not carry the rung's pan-scale factor, so a measurement "
+        "run at a narrower rung pans at the rung-0 rate"
+    )
     # What every frame outside the window, and every frame of a 0-frame build, still gets:
-    # the deadzone rule and the stick-scaled rate, verbatim from before the define existed.
+    # the deadzone rule verbatim from before the define existed, and the stick-scaled
+    # rate -- STARS_PAN_DEGREES_PER_SECOND untouched -- multiplied by the rung factor.
     assert "if (stick >= -STARS_STICK_DEADZONE && stick <= STARS_STICK_DEADZONE) {" in body
-    assert "return (float)stick * (STARS_PAN_DEGREES_PER_SECOND" in body
+    assert re.search(
+        r"return\s+\(float\)stick\s*\*\s*\(STARS_PAN_DEGREES_PER_SECOND\s*"
+        r"/\s*\(float\)STARS_STICK_MAX\)\s*\*\s*pan_scale\s*\*\s*delta_time\s*;",
+        body,
+    ), "the stick-scaled rate is not the pinned expression multiplied by the rung factor"
 
 
 def test_the_frame_loop_sequences_the_two_axis_calls_before_it_applies_the_view():
@@ -410,7 +435,10 @@ def test_make_smoke_with_the_pan_frames_logs_the_fixed_sequence():
     fixed sequence -- ``frames * SIMULATED_PAN_AZIMUTH_DEGREES`` and
     ``frames * SIMULATED_PAN_ALTITUDE_DEGREES`` -- with the view the opening view moved by
     exactly those deltas.  Non-zero deltas alone would not be enough: only the exact
-    multiples say the ROM panned the same sequence in every run.
+    multiples say the ROM panned the same sequence in every run.  The gate builds the
+    default rung (``ZOOM_STEP ?= 0``), where the rung's ``starfield_pan_scale`` factor is
+    exactly 1.0, so the scaled steps are numerically the rung-0 steps the deltas are
+    measured against.
 
     It runs the gate itself rather than reading whatever log a previous run left, because
     ``tests/test_make_gate_smoke.py`` deliberately overwrites ``build/ares_stdout.log`` with

@@ -300,8 +300,24 @@ BASIS_RE = re.compile(
     r" tan_x=(-?[0-9.]+) tan_y=(-?[0-9.]+) look_diff=(-?[0-9.]+)$",
     re.MULTILINE,
 )
+# The field-of-view rows of docs/specs/N64P-12-prd.yaml EPIC-1: one per fov_degrees
+# case the harness runs, the stored half-field tangents the Python gate compares
+# against the double oracle.
+FOV_RE = re.compile(
+    r"^fov index=(\d+) kind=([a-z]+) tan_x=(-?[0-9.]+) tan_y=(-?[0-9.]+)$",
+    re.MULTILINE,
+)
+# The same cases through both projection paths: one row per fov_degrees case,
+# the offset star's screen position from starfield_project (old_) and from the
+# cached basis path (new_), the harness's own delta and the two visible flags.
+FOVPROJ_RE = re.compile(
+    r"^fovproj index=(\d+) kind=([a-z]+) old_x=(-?[0-9.]+) old_y=(-?[0-9.]+)"
+    r" new_x=(-?[0-9.]+) new_y=(-?[0-9.]+) dx=(-?[0-9.]+) dy=(-?[0-9.]+)"
+    r" old_visible=(\d) new_visible=(\d)$",
+    re.MULTILINE,
+)
 COUNTER_RE = re.compile(
-    r"^(panpair|projection|view|magnitude|pair|unit|basis|catalog|segment)"
+    r"^(panpair|projection|view|magnitude|pair|unit|basis|fov|catalog|segment)"
     r" mismatches (\d+) of (\d+)$",
     re.MULTILINE,
 )
@@ -1366,6 +1382,36 @@ def test_the_cached_projection_entry_points_are_declared_and_defined() -> None:
         assert signature in code, f"src/render/starfield.c does not define {signature}"
 
 
+def test_the_zoom_ladder_entry_points_are_declared_and_defined() -> None:
+    """Acceptance criterion: starfield.h declares STARFIELD_ZOOM_STEP_COUNT and
+    the three zoom-ladder entry points, and src/render/starfield.c defines each
+    of them beside the FOV macros (docs/specs/N64P-12-prd.yaml EPIC-1)."""
+    header = STARFIELD_H.read_text(encoding="utf-8")
+    for name in (
+        "STARFIELD_ZOOM_STEP_COUNT",
+        "starfield_fov_degrees",
+        "starfield_zoom",
+        "starfield_pan_scale",
+    ):
+        assert name in header, f"src/render/starfield.h declares no {name}"
+
+    count = re.search(
+        r"^#define\s+STARFIELD_ZOOM_STEP_COUNT\s+(\d+)\s*$", header, re.MULTILINE
+    )
+    assert count is not None, "src/render/starfield.h names no STARFIELD_ZOOM_STEP_COUNT"
+    assert count.group(1) == "5", (
+        f"STARFIELD_ZOOM_STEP_COUNT is {count.group(1)}, the ladder holds 5 rungs"
+    )
+
+    code = _source_code()
+    for signature in (
+        "float starfield_fov_degrees(int step)",
+        "int starfield_zoom(struct star_view *view, int delta_steps)",
+        "float starfield_pan_scale(float fov_degrees)",
+    ):
+        assert signature in code, f"src/render/starfield.c does not define {signature}"
+
+
 def test_the_basis_and_unit_vector_maths_use_only_the_sky_wrappers() -> None:
     """The trig of the new path lives in the two build entry points, through
     sky_sinf / sky_cosf / sky_deg_to_rad and the stored tanf, and starfield_build_basis
@@ -1846,6 +1892,126 @@ def test_the_basis_stores_the_two_fixed_half_field_tangents(starfield_run: str) 
         )
         assert row["tan_half_fov_x"] > 0.0 and row["tan_half_fov_y"] > 0.0, (
             f"basis case {row['index']} stored a non-positive half-field tangent"
+        )
+
+
+# The horizontal half fields, in degrees, each fov row expects: the ladder rungs
+# the zoom steps walk (docs/specs/N64P-12-prd.yaml EPIC-1), and the rung-0
+# default FOV_X_DEGREES a zero, negative or non-finite fov_degrees falls back to
+# -- the fixed view the layer shipped with.  The vertical field is 0.75x the
+# horizontal at every one of them, which the test states as that ratio rather
+# than trusting a second column of numbers here.
+FOV_EXPECTED_HALF_FIELDS = {
+    "zero": FOV_X_DEGREES / 2.0,
+    "ninety": FOV_X_DEGREES / 2.0,
+    "sixty": 30.0,
+    "forty": 20.0,
+    "twentyfive": 12.5,
+    "ten": 5.0,
+    "negative": FOV_X_DEGREES / 2.0,
+    "nan": FOV_X_DEGREES / 2.0,
+    "infinite": FOV_X_DEGREES / 2.0,
+}
+
+
+def _fov_rows(run: str) -> list[dict[str, object]]:
+    return [
+        {
+            "index": int(index),
+            "kind": kind,
+            "tan_half_fov_x": float(tan_x),
+            "tan_half_fov_y": float(tan_y),
+        }
+        for index, kind, tan_x, tan_y in FOV_RE.findall(run)
+    ]
+
+
+def test_the_basis_tangents_derive_from_the_views_fov_field(starfield_run: str) -> None:
+    """Acceptance criterion of docs/specs/N64P-12-prd.yaml EPIC-1: the basis
+    half-field tangents come from struct star_view's fov_degrees -- the
+    horizontal field and 0.75x it vertically -- at every rung of the ladder,
+    and a zero, negative or non-finite field falls back to the rung-0 default,
+    so a view that never sets the field projects exactly the fixed
+    90 x 67.5 degree view it did before the field existed."""
+    rows = _fov_rows(starfield_run)
+    assert [row["kind"] for row in rows] == list(FOV_EXPECTED_HALF_FIELDS), (
+        f"the harness ran the fov kinds {[row['kind'] for row in rows]}, "
+        f"not {list(FOV_EXPECTED_HALF_FIELDS)}"
+    )
+    misses, walked = _counter(starfield_run, "fov")
+    assert walked == len(rows), (
+        f"the harness walked {walked} fov cases but printed {len(rows)} rows"
+    )
+    assert misses == 0, f"the harness itself flagged {misses} fov mismatches"
+    for row in rows:
+        half_x = FOV_EXPECTED_HALF_FIELDS[row["kind"]]
+        want_x = math.tan(math.radians(half_x))
+        want_y = math.tan(math.radians(0.75 * half_x))
+        assert abs(row["tan_half_fov_x"] - want_x) <= TOL_TAN_HALF_FOV, (
+            f"fov case {row['index']} (kind {row['kind']}) stores "
+            f"tan_half_fov_x={row['tan_half_fov_x']}, the {2 * half_x} degree "
+            f"horizontal field says {want_x}"
+        )
+        assert abs(row["tan_half_fov_y"] - want_y) <= TOL_TAN_HALF_FOV, (
+            f"fov case {row['index']} (kind {row['kind']}) stores "
+            f"tan_half_fov_y={row['tan_half_fov_y']}, the vertical field -- "
+            f"0.75x the horizontal -- says {want_y}"
+        )
+
+
+def test_the_two_projection_paths_agree_at_every_fov(starfield_run: str) -> None:
+    """The reference path takes its own half-field tangents from the same
+    fov_degrees field the basis stores, so the two paths must land the offset
+    star on the same pixel with the same visible flag at every rung and in
+    every fallback -- the pairing the fixed view had, extended over the field
+    (PRD "Tolerance for new-vs-existing projection comparison": |dx|, |dy|
+    within 0.05 px, identical visible).  A derivation that only one of the
+    two paths got would show up here as a delta past the band."""
+    rows = [
+        {
+            "index": int(index),
+            "kind": kind,
+            "old_x": float(old_x),
+            "old_y": float(old_y),
+            "new_x": float(new_x),
+            "new_y": float(new_y),
+            "dx": float(dx),
+            "dy": float(dy),
+            "old_visible": int(old_visible),
+            "new_visible": int(new_visible),
+        }
+        for index, kind, old_x, old_y, new_x, new_y, dx, dy, old_visible, new_visible
+        in FOVPROJ_RE.findall(starfield_run)
+    ]
+    assert [row["kind"] for row in rows] == list(FOV_EXPECTED_HALF_FIELDS), (
+        f"the harness ran the fovproj kinds {[row['kind'] for row in rows]}, "
+        f"not {list(FOV_EXPECTED_HALF_FIELDS)}"
+    )
+    for row in rows:
+        assert math.isfinite(row["old_x"]) and math.isfinite(row["old_y"]), (
+            f"fovproj case {row['index']} (kind {row['kind']}): starfield_project "
+            f"left a non-finite coordinate"
+        )
+        assert math.isfinite(row["new_x"]) and math.isfinite(row["new_y"]), (
+            f"fovproj case {row['index']} (kind {row['kind']}): the cached path "
+            f"left a non-finite coordinate"
+        )
+        assert abs(row["old_x"] - row["new_x"]) <= PAIR_TOL_PX and abs(
+            row["old_y"] - row["new_y"]
+        ) <= PAIR_TOL_PX, (
+            f"fovproj case {row['index']} (kind {row['kind']}): the two paths land "
+            f"({row['old_x']}, {row['old_y']}) and ({row['new_x']}, {row['new_y']}), "
+            f"more than {PAIR_TOL_PX} px apart"
+        )
+        assert abs(row["dx"] - abs(row["old_x"] - row["new_x"])) <= 1e-6 and abs(
+            row["dy"] - abs(row["old_y"] - row["new_y"])
+        ) <= 1e-6, (
+            f"fovproj case {row['index']} (kind {row['kind']}): the harness's own "
+            f"dx={row['dx']} dy={row['dy']} does not match the printed positions"
+        )
+        assert row["old_visible"] == row["new_visible"], (
+            f"fovproj case {row['index']} (kind {row['kind']}): the two paths "
+            f"disagree on visible, {row['old_visible']} against {row['new_visible']}"
         )
 
 

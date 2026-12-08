@@ -1792,3 +1792,308 @@ def test_readme_d_down_control_points_at_the_panel_frame_time(readme):
     assert "until that lands" not in section, (
         "the controls bullet still says the panel text has not landed"
     )
+
+
+# The N64P-12 frame-time report: the widest and narrowest zoom rungs measured with the
+# ZOOM_STEP knob, reported from the two fresh `make smoke` runs' own `stage: frame
+# timing:` lines, with the inherited red at-rest gate named and the rung-4-versus-rung-0
+# relation the ticket's performance constraint predicts.  The rows are pinned as the
+# numbers the runs logged (the committed-evidence idiom N64P8_MEASURED_ROWS uses), and
+# the field-of-view column is cross-checked against src/render/starfield.c's ladder
+# table, the one place the rungs are stated.
+N64P12_FRAME_SUBSECTION = "### Frame time at the widest and narrowest zoom (N64P-12)"
+N64P12_TICKS_TABLE_HEADER = (
+    "| zoom rung | field of view | magnitude limit | lines measured | "
+    "total_ticks min .. max | total median | added_ticks min .. max | added median |"
+)
+N64P12_ADDED_BUDGET = 156250
+N64P12_ZOOM_LADDER_RE = re.compile(
+    r"starfield_zoom_ladder\[STARFIELD_ZOOM_STEP_COUNT\]\s*=\s*\{([^}]*)\}"
+)
+N64P12_FOV_CELL_RE = re.compile(r"([\d.]+) x ([\d.]+) deg")
+N64P12_MAG_CELL = "vmag 6.5"
+# The two rows the README table must carry, pinned as the numbers the fresh
+# `make smoke ZOOM_STEP=0` and `make smoke ZOOM_STEP=4` runs at HEAD 29b4280 logged in
+# their `stage: frame timing:` lines (lines measured, total_ticks min / median_low /
+# max, added_ticks min / median_low / max): 22 and 32 lines.  Pinned here rather than
+# re-read from build/ares_stdout.log for the reason N64P8_MEASURED_ROWS gives: that log
+# is overwritten by later runs and gates.
+N64P12_MEASURED_ROWS = (
+    {"rung": "ZOOM_STEP=0", "lines": 22,
+     "total": (855767, 861985, 872462), "added": (119161, 136296, 148003)},
+    {"rung": "ZOOM_STEP=4", "lines": 32,
+     "total": (269377, 271058, 279281), "added": (0, 2065, 6181)},
+)
+
+
+def _n64p12_tick_rows(readme: str) -> list[dict[str, object]]:
+    """Each zoom-extreme frame-time row as its rung label, field-of-view pair, magnitude
+    limit, line count, total and added tick min/median/max with the medians' ms."""
+    rows: list[dict[str, object]] = []
+    for table in _star_tables(_anchored_subsection(readme, N64P12_FRAME_SUBSECTION),
+                              N64P12_TICKS_TABLE_HEADER):
+        for row in table:
+            assert len(row) == 8, f"a zoom-extreme row is not 8 cells: {row}"
+            total_median = re.search(r"([\d,]+) \((\d+) ms\)", row[5])
+            added_median = re.search(r"([\d,]+) \((\d+) ms\)", row[7])
+            assert total_median, f"a total median is not 'ticks (n ms)': {row[5]}"
+            assert added_median, f"an added median is not 'ticks (n ms)': {row[7]}"
+            fov = N64P12_FOV_CELL_RE.fullmatch(row[1])
+            assert fov, f"a field-of-view cell is not 'h x v deg': {row[1]}"
+            total_low, total_high = row[4].split("..")
+            added_low, added_high = row[6].split("..")
+            rows.append({
+                "rung": row[0],
+                "fov_x": float(fov.group(1)),
+                "fov_y": float(fov.group(2)),
+                "mag": row[2],
+                "lines": _int(row[3]),
+                "total_min": _int(total_low),
+                "total_max": _int(total_high),
+                "total_median": _int(total_median.group(1)),
+                "total_median_ms": int(total_median.group(2)),
+                "added_min": _int(added_low),
+                "added_max": _int(added_high),
+                "added_median": _int(added_median.group(1)),
+                "added_median_ms": int(added_median.group(2)),
+            })
+    assert rows, "README carries no zoom-extreme frame-time row"
+    return rows
+
+
+def _starfield_ladder_fovs() -> list[float]:
+    """The horizontal fields of view of src/render/starfield.c's ladder table, in rung
+    order: the table's first entry is the STARFIELD_FOV_X_DEGREES macro and the rest are
+    float32 literals."""
+    source = _source(STARFIELD_SOURCE_PATH)
+    match = N64P12_ZOOM_LADDER_RE.search(source)
+    assert match, "src/render/starfield.c states no starfield_zoom_ladder table"
+    rungs = []
+    for entry in match.group(1).split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        if entry == "STARFIELD_FOV_X_DEGREES":
+            rungs.append(_float_define(source, "STARFIELD_FOV_X_DEGREES"))
+        else:
+            literal = re.fullmatch(r"([0-9.]+)f", entry)
+            assert literal, f"the ladder table carries {entry!r}, not a float32 literal"
+            rungs.append(float(literal.group(1)))
+    assert len(rungs) == 5, f"the ladder table states {len(rungs)} rungs, not five"
+    return rungs
+
+
+def test_readme_zoom_extreme_rows_are_the_measured_ones(readme):
+    """The bead's table: one row per measured end of the ladder, widest first, each with
+    its line count, total_ticks and added_ticks min .. max and medians, the medians'
+    milliseconds re-derived through TICKS_TO_MS, and every rung's worst added line
+    inside the 156,250-tick added-work budget."""
+    rows = _n64p12_tick_rows(readme)
+    assert len(rows) == len(N64P12_MEASURED_ROWS), (
+        f"README reports {len(rows)} zoom-extreme rows, the measurement pass logged "
+        f"{len(N64P12_MEASURED_ROWS)}"
+    )
+    for row, measured in zip(rows, N64P12_MEASURED_ROWS, strict=True):
+        assert measured["rung"] in str(row["rung"]), (
+            f"a row is not the {measured['rung']} rung: {row['rung']}"
+        )
+        assert int(row["lines"]) == measured["lines"], (
+            f"the {measured['rung']} row measures {row['lines']} lines, the run logged "
+            f"{measured['lines']}"
+        )
+        stated_total = (int(row["total_min"]), int(row["total_median"]),
+                        int(row["total_max"]))
+        assert stated_total == measured["total"], (
+            f"the {measured['rung']} row's total {stated_total} is not the run's "
+            f"{measured['total']}"
+        )
+        stated_added = (int(row["added_min"]), int(row["added_median"]),
+                        int(row["added_max"]))
+        assert stated_added == measured["added"], (
+            f"the {measured['rung']} row's added {stated_added} is not the run's "
+            f"{measured['added']}"
+        )
+        assert row["total_min"] <= row["total_median"] <= row["total_max"], (
+            f"the {measured['rung']} row's total ticks do not order: {row}"
+        )
+        assert row["added_min"] <= row["added_median"] <= row["added_max"], (
+            f"the {measured['rung']} row's added ticks do not order: {row}"
+        )
+        assert row["total_median_ms"] == measured["total"][1] // TICKS_PER_MS, (
+            f"the {measured['rung']} row's total median ms is not its ticks through "
+            f"TICKS_TO_MS"
+        )
+        assert row["added_median_ms"] == measured["added"][1] // TICKS_PER_MS, (
+            f"the {measured['rung']} row's added median ms is not its ticks through "
+            f"TICKS_TO_MS"
+        )
+        assert row["mag"] == N64P12_MAG_CELL, (
+            f"the {measured['rung']} row's magnitude limit is not {N64P12_MAG_CELL}: "
+            f"{row['mag']}"
+        )
+        assert int(row["added_max"]) <= N64P12_ADDED_BUDGET, (
+            f"the {measured['rung']} rung's worst added line passes the 156250-tick "
+            f"budget: {row}"
+        )
+
+
+def test_readme_zoom_fov_column_is_the_ladder(readme):
+    """The field-of-view column is src/render/starfield.c's ladder at the two measured
+    rungs -- the horizontal value the table states for rung 0 and rung 4 -- with the
+    vertical 0.75x of it the STARFIELD_FOV_Y_RATIO states, so the column cannot drift
+    from the render layer's one ladder table."""
+    ladder = _starfield_ladder_fovs()
+    source = _source(STARFIELD_SOURCE_PATH)
+    ratio = (_float_define(source, "STARFIELD_FOV_Y_DEGREES")
+             / _float_define(source, "STARFIELD_FOV_X_DEGREES"))
+    rows = _n64p12_tick_rows(readme)
+    for rung_index, label in ((0, "ZOOM_STEP=0"), (4, "ZOOM_STEP=4")):
+        row = next(r for r in rows if label in str(r["rung"]))
+        assert row["fov_x"] == ladder[rung_index], (
+            f"the row for rung {rung_index} states {row['fov_x']} degrees across, the "
+            f"ladder states {ladder[rung_index]}"
+        )
+        assert abs(row["fov_y"] - row["fov_x"] * ratio) < 1e-9, (
+            f"the row for rung {rung_index} states a vertical field that is not "
+            f"{ratio}x its horizontal one: {row}"
+        )
+
+
+def test_readme_zoom_relation_narrow_rung_is_cheaper_and_not_redder(readme):
+    """The bead's numeric relation and the honesty clause together: the rung-4 median
+    total sits below the rung-0 one and under the 781,250-tick budget, the rung-4 added
+    worst sits below the rung-0 one, both worst added lines state their headroom under
+    the 156,250-tick budget in the section, and the section names the inherited red
+    at-rest gate with its recorded worst and budget and says the zoom numbers are not
+    redder on the surfaces this ticket owns."""
+    section = _anchored_subsection(readme, N64P12_FRAME_SUBSECTION)
+    flat = section.replace(",", "")
+    rows = _n64p12_tick_rows(readme)
+    widest = next(row for row in rows if "ZOOM_STEP=0" in str(row["rung"]))
+    narrowest = next(row for row in rows if "ZOOM_STEP=4" in str(row["rung"]))
+    assert int(narrowest["total_median"]) < int(widest["total_median"]), (
+        "the narrow rung's median total is not below the widest rung's"
+    )
+    assert int(narrowest["total_max"]) < BUDGET_60FPS, (
+        "the narrow rung's worst total line is not under the 781250-tick budget"
+    )
+    assert int(narrowest["added_max"]) < int(widest["added_max"]), (
+        "the narrow rung's worst added line is not below the widest rung's"
+    )
+    for row in (widest, narrowest):
+        headroom = str(N64P12_ADDED_BUDGET - int(row["added_max"]))
+        assert headroom in flat, (
+            f"the section never states the {headroom}-tick headroom under the 156250-tick "
+            f"budget for a {int(row['added_max'])}-tick worst added line"
+        )
+    under = str(BUDGET_60FPS - int(narrowest["total_max"]))
+    assert under in flat, (
+        f"the section never states the {under}-tick margin the narrow rung's worst "
+        f"total line leaves under the 781250-tick budget"
+    )
+    for phrase in ("788,443", "781,250", "tests/test_n64p9_frame_cost.py",
+                   "pre-existing", "not redder", "recalibrated", "156,250"):
+        assert phrase in section, (
+            f"the zoom frame-time section does not name {phrase!r}"
+        )
+
+
+def test_readme_zoom_section_names_the_runs_conditions_and_capture_decision(readme):
+    """The measurement record: the two run commands and the knob that carries the rung,
+    the tick source and its allow-listed APIs, the median and ms conventions, the
+    wall-clock-as-condition-only caveat, the same-session pre-zoom comparison with its
+    commit, and the Decision line recording the rung-4 capture's sky-rule failure with
+    the checker's own counts and the shipping default's pass."""
+    section = _anchored_subsection(readme, N64P12_FRAME_SUBSECTION)
+    for phrase in ("make smoke", "ZOOM_STEP=0", "ZOOM_STEP=4", "ZOOM_STEP",
+                   "stage: frame timing:", "added_ticks", "TICKS_TO_MS", "median_low",
+                   "46,875", "delta_ms", "TICKS_READ", "TICKS_SINCE", "4e78e2d",
+                   "757,417", "MIN_LIT_PIXELS", "421", "1,439", "Decision:",
+                   "tests/test_zoom_knob.py", "vmag 6.5"):
+        assert phrase in section, f"the zoom frame-time section does not name {phrase!r}"
+    assert "Decision:" in section, (
+        "the zoom frame-time section records no Decision for the rung-4 capture"
+    )
+
+
+def _zoom_ladder_rungs(source: str) -> list[float]:
+    """The horizontal fields of view of src/render/starfield.c's starfield_zoom_ladder
+    table, in rung order: the entries are float literals or the rung-0 define
+    STARFIELD_FOV_X_DEGREES, resolved here so the README's rung list is checked against
+    the one place the ladder is stated rather than against a restatement of it."""
+    match = re.search(
+        r"starfield_zoom_ladder\[\w+\]\s*=\s*\{([^}]*)\}", source)
+    assert match, "src/render/starfield.c declares no starfield_zoom_ladder table"
+    rungs: list[float] = []
+    for item in match.group(1).split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if "STARFIELD_FOV_X_DEGREES" in item:
+            rungs.append(_float_define(source, "STARFIELD_FOV_X_DEGREES"))
+            continue
+        literal = re.match(r"(-?[0-9.]+)f$", item)
+        assert literal, f"a starfield_zoom_ladder entry is not a float literal: {item!r}"
+        rungs.append(float(literal.group(1)))
+    return rungs
+
+
+def test_readme_documents_the_zoom_controls_and_the_per_rung_magnitude_limit(readme):
+    """The N64P-12 documentation bead, gated in the N64P-7 controls subsection it
+    extends: the C-left/C-right bullets as pressed-edge, one press one rung, clamped at
+    the 90 and 10 degree rungs; the statement that C-up (the label tier) and C-down
+    (the lines) are untouched with the interview's C-up supersession named; the
+    five-rung FOV list with its 0.75x vertical ratio and 4:3 shape; and the vmag 6.5
+    per-rung magnitude limit with its catalog-cut reason. The rung list, the vertical
+    ratio and the limit are re-read from the sources they come from — starfield.c's
+    ladder table and its FOV defines, and pack_catalog.py's DEFAULT_LIMIT_MAG — so the
+    record cannot drift from the build it describes."""
+    behaviour = _anchored_subsection(readme, N64P7_SUBSECTION)
+    for phrase in ("**C-left**", "**C-right**", "zooms the field of view in one rung",
+                   "zooms it out one rung", "one press is one rung", "pressed-edge",
+                   "joypad_get_buttons_pressed", "clamps", "starfield_zoom",
+                   "discrete rungs only", "no held-button", "no continuous zoom",
+                   "sky stamp", "dirty flag", "UI_MODE_SKY", "C-up", "C-down",
+                   "untouched", "label tier", "superseded", "clash-free",
+                   "loader's cap", "fainter", "not packed", "320x240"):
+        assert phrase in behaviour, (
+            f"the controls subsection does not name {phrase!r} for the zoom record"
+        )
+
+    starfield_c = _source(STARFIELD_SOURCE_PATH)
+    step_count = _int_define(_source(STARFIELD_HEADER_PATH), "STARFIELD_ZOOM_STEP_COUNT")
+    assert step_count == 5, f"the zoom ladder no longer holds five rungs: {step_count}"
+    rungs = _zoom_ladder_rungs(starfield_c)
+    assert len(rungs) == step_count, (
+        f"starfield_zoom_ladder holds {len(rungs)} rungs, not {step_count}"
+    )
+    listed = ", ".join(f"{value:g}" for value in rungs[:-1]) + f" and {rungs[-1]:g} degrees"
+    assert listed in behaviour, (
+        f"the controls subsection does not list the ladder rungs as {listed!r}"
+    )
+    # The clamp endpoints the bullets name are the ladder's own widest and narrowest
+    # rung, read back out of the table rather than restated as bare strings.
+    for endpoint in (rungs[0], rungs[-1]):
+        assert f"{endpoint:g}-degree rung" in behaviour, (
+            f"the controls subsection does not name the {endpoint:g}-degree clamp rung "
+            f"the ladder's end sits at"
+        )
+
+    ratio = (_float_define(starfield_c, "STARFIELD_FOV_Y_DEGREES")
+             / _float_define(starfield_c, "STARFIELD_FOV_X_DEGREES"))
+    assert f"{ratio:g}x" in behaviour, (
+        f"the controls subsection does not state the ladder's {ratio:g}x vertical field"
+    )
+    assert "4:3" in behaviour, (
+        "the controls subsection does not tie the vertical ratio to the screen's 4:3 shape"
+    )
+
+    import pack_catalog as pack
+
+    limit = pack.DEFAULT_LIMIT_MAG
+    assert f"vmag {limit:g}" in behaviour, (
+        f"the controls subsection does not state the vmag {limit:g} per-rung limit"
+    )
+    assert "DEFAULT_LIMIT_MAG" in behaviour and "tools/pack_catalog.py" in behaviour, (
+        "the controls subsection does not name the catalog cut the limit comes from"
+    )

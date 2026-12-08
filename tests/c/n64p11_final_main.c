@@ -131,7 +131,7 @@ static int run_sweep(int argc, char **argv)
 
     position = 3;
     for (view_index = 0; view_index < count; view_index++) {
-        struct star_view view;
+        struct star_view view = {0};
         struct star_basis basis;
         struct star_horizon horizon;
         char text[STARFIELD_READOUT_MAX_BYTES];
@@ -209,7 +209,7 @@ static int run_guard(int argc, char **argv)
 {
     char small[STARFIELD_READOUT_MAX_BYTES - 1];
     char exact[STARFIELD_READOUT_MAX_BYTES];
-    struct star_view view;
+    struct star_view view = {0};
     float azimuth;
     float altitude;
     int index;
