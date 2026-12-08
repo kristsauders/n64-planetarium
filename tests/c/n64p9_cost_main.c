@@ -66,7 +66,7 @@ int main(void)
     struct star_unit_vector vec[STAR_COUNT];
     int star_index;
     int view_index;
-    struct star_view view;
+    struct star_view view = {0};
     int total_cases = 0;
     int total_old_drawn = 0;
     int total_new_drawn = 0;

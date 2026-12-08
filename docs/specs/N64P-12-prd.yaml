@@ -1,0 +1,448 @@
+schema_version: 1
+ticket_id: N64P-12
+artifact: prd
+status: approved
+source_interview:
+  content_sha256: 4a19b49b1dad78df5f5dc34d58cd87c6b8ac5ebc590add37b8c4279cd842eb12
+product:
+  problem_statement: >-
+    The sky view is locked to a single 90 x 67.5 degree gnomonic field of view (STARFIELD_FOV_X_DEGREES 90.0f /
+    STARFIELD_FOV_Y_DEGREES 67.5f, src/render/starfield.c:185-186); every cached stage projects through one fixed basis.
+    Viewers cannot inspect a constellation or planet closely, and panning at 60 deg/s is uncontrollable at a narrow
+    field. This ticket turns the FOV into a five-rung ladder (90 down to 10 deg horizontal), drives every cached table
+    and the pan rate from the selected rung, and documents and measures the result.
+  target_users:
+    - Owner-viewers who want to inspect constellations and planets up close on a TV
+    - Operators who pan with the stick and need controllable pan speed when zoomed in
+    - Maintainers who read README.md's control list, magnitude limits and frame-time tables
+scope:
+  in_scope:
+    - 'Five-rung FOV ladder: 90, 60, 40, 25, 10 deg horizontal; vertical = 0.75x (4:3 ratio)'
+    - C-left zooms in one rung, C-right zooms out, both on joypad_get_buttons_pressed, one press one rung
+    - struct star_view carries fov_degrees so the view-cache stamp invalidates all cached tables on a zoom change
+    - Projection, culling, constellation segments, horizon line, labels and compass labels follow the rung
+    - Stick pan rate scales with the rung
+    - Magnitude limit documented as vmag 6.5 at every rung (catalog unchanged)
+    - Host tests for FOV projection maths at each rung with a Python oracle and stated tolerances
+    - Frame time measured at widest and narrowest rung, reported in README.md from stage tick windows
+  out_of_scope:
+    - Re-packing stars.bin with a deeper --limit-mag or raising the 9096-record loader cap (Q01)
+    - Scaling star disc sizes with zoom; the 1..3 px magnitude-mapped band stays fixed (Q02)
+    - Continuous or held-button zoom; zoom is discrete rungs only
+    - Any change to C-up (label tier), C-down (lines), Start, Z, A, L/R or D-pad assignments (Q03)
+    - Re-deriving the N64P-9 tick budgets or changing tools/check_screenshot.py thresholds
+    - The 3D solar-system zoom idea (docs/PLAN.md step 6)
+technical_requirements:
+  architecture_constraints:
+    - >-
+      Decision: the ladder lives in the render layer — starfield.h declares STARFIELD_ZOOM_STEP_COUNT and
+      starfield_fov_degrees(int step); the FOV is a field of struct star_view, not a compile-time constant.
+    - >-
+      Decision: struct star_view gains float fov_degrees; the existing exact-equality stamp in view_cache_refresh
+      (rom/main.c:3113) gains a fov_degrees comparison so a zoom change rebuilds all cached tables with no second stamp.
+    - >-
+      starfield_build_basis keeps its signature and derives tan_half_fov_x/y from view->fov_degrees; every consumer
+      takes no new parameter.
+    - 'Decision: vertical FOV is 0.75x horizontal at every rung, preserving the 4:3 ratio of STARS_SCREEN_WIDTH/HEIGHT.'
+    - >-
+      On-console math stays float32; no new includes in starfield.c (allow-list at
+      tests/test_render_starfield_c.py:244).
+    - >-
+      No new make targets (N64P-5 Decision); measurement uses rom/Makefile variables in the LINES / SIMULATED_PAN_FRAMES
+      style.
+    - N64P-5 whole-segment skipping and guard-band rules hold at every rung; the frame-loop token order is unchanged.
+    - Zoom uses pressed edge only (N64P-5 'one press is one action'); no joypad_get_buttons_held reads.
+    - >-
+      Decision: STARFIELD_FOV_X_DEGREES / STARFIELD_FOV_Y_DEGREES keep their names and values as rung 0 so N64P-13's
+      pinned regression expectations remain valid; the ladder is a separate table consumed by the basis.
+    - >-
+      Decision: the interview's request to record decisions in docs/DECISIONS.md is superseded — that file does not
+      exist; decisions live in docs/specs/N64P-12-prd.yaml, matching the repo's spec convention.
+  data_model:
+    - 'Ladder: rungs 0..4 with horizontal FOV 90, 60, 40, 25, 10 deg and vertical 67.5, 45, 30, 18.75, 7.5 deg.'
+    - >-
+      struct star_view { azimuth_degrees, altitude_degrees, fov_degrees }; g_view (rom/main.c:838) and g_view_stamp
+      (rom/main.c:893) hold it.
+    - struct star_basis keeps tan_half_fov_x / tan_half_fov_y, now per rung.
+    - >-
+      Magnitude limit per rung is vmag 6.5 for all five rungs: the packed stars.bin cutoff (tools/pack_catalog.py
+      DEFAULT_LIMIT_MAG) and its header cutoff field are unchanged.
+    - >-
+      Cached tables unchanged in shape: g_star_screen, g_body_screen, g_star_draw, segment table, g_horizon, compass
+      labels.
+  api_contracts:
+    - >-
+      starfield_fov_degrees(int step) -> float and STARFIELD_ZOOM_STEP_COUNT declared in starfield.h, defined in
+      starfield.c (declaration/definition pairing gate in tests/test_render_starfield_c.py).
+    - >-
+      Decision: starfield_zoom(struct star_view *view, int delta_steps) clamps fov_degrees to the nearest ladder rung in
+      the render layer, keeping FOV knowledge out of rom/main.c (Draft 1 pattern); rom/main.c calls it with +1 or -1 per
+      press and checks the return value for a no-op.
+    - >-
+      Decision: starfield_pan_scale(float fov_degrees) -> float returns fov_degrees / 90.0f (exactly 1.0 at rung 0);
+      rom/main.c reads the factor from this accessor rather than computing the ratio inline, keeping the FOV-to-rate
+      mapping in the render layer.
+    - starfield_build_basis signature unchanged; behaviour now depends on view->fov_degrees.
+    - All cached projection entry points read only struct star_basis; no per-step arguments added.
+    - New render entry points must be reachable from tests/c/render_main.c so host gates exercise the code the ROM runs.
+    - >-
+      rom/Makefile gains ZOOM_STEP ?= 0 (default 0 = today's 90 deg view) passed via CFLAGS plus a stamp file, mirroring
+      SIMULATED_PAN_FRAMES (rom/Makefile:53-54, 111-127).
+  security_constraints:
+    - >-
+      No new runtime file access, allocation or input surface; joypad c_left/c_right come from libdragon's
+      joypad_buttons_t (/opt/libdragon-src/include/joypad.h:215, 222).
+  performance_constraints:
+    - >-
+      N64P-9 added-work budget is 781,250 ticks; at-rest gates are already red at 788,443 worst added_ticks. This ticket
+      must not make them redder and must report the zoom extremes honestly.
+    - 'No per-frame trig: basis tangents computed once per view-cache rebuild, never per star or per frame.'
+    - >-
+      Zooming in must not increase records projected per frame: culling gets stricter at narrow FOV so per-frame draw
+      work is expected to fall.
+  reliability_constraints:
+    - >-
+      One rung per frame: all cached tables in a frame share the same basis; lines, horizon, labels and stars can never
+      mix rungs.
+    - Rung 0 reproduces today's picture exactly; make smoke's default build (ZOOM_STEP unset) is unchanged.
+    - 'Rung clamping: C-right at rung 0 and C-left at rung 4 are no-ops that do not invalidate the cache.'
+  error_handling_rules:
+    - Out-of-range rung clamps silently to 0 or 4; no console fault, no log spam.
+    - >-
+      Segments with any culled or below-horizon endpoint are skipped whole at every rung (N64P-5 rule); guard-band
+      rejects (STARFIELD_GUARD_BAND_*) are not widened for narrow FOV.
+    - >-
+      Labels and compass marks that fail starfield_text_inside_bounds or the reserved readout rectangle at a narrow rung
+      are skipped, not clipped.
+    - Near-zenith horizon degeneracy keeps its existing guard-band rejection at every rung.
+    - >-
+      Near-cull directions that would produce non-finite projections are culled before the tangent division
+      (STARFIELD_CULL_FORWARD_EPSILON 1e-6f), reported visible == 0 with x/y 0 at every rung.
+    - >-
+      Zoom affects only the sky view; the Start set-time screen and the Z tonight list keep their own button branches
+      and draw nothing through the zoomed basis.
+  tooling_assumptions:
+    - >-
+      Root Makefile targets make test (lint, vectors-check, pytest, test-c), make rom, make smoke, make lint, make
+      test-c are used unchanged.
+    - N64_INST=/opt/libdragon toolchain for the ROM build; /opt/ares/bin/ares plus Xvfb and ImageMagick for smoke.
+    - python3 3.11 with pytest and ruff for host gates; gcc for the host render harness.
+    - Frame-time numbers come from the ROM's stage tick windows in build/ares_stdout.log, never ares wall-clock.
+epics:
+  - id: EPIC-1
+    title: Field-of-view ladder in the portable render layer
+    objective: >-
+      Turn the fixed 90 x 67.5 degree view into a five-rung ladder that the basis, cull, zoom clamping and every
+      projection entry point consume.
+    implementation_steps:
+      - >-
+        Declare STARFIELD_ZOOM_STEP_COUNT, starfield_fov_degrees(int step), starfield_zoom(struct star_view *, int
+        delta_steps) and starfield_pan_scale(float fov_degrees) in src/render/starfield.h; define them in starfield.c
+        beside the existing FOV macros (185-186), keeping STARFIELD_FOV_X_DEGREES as the rung-0 default.
+      - >-
+        Add float fov_degrees to struct star_view (starfield.h:77) and build the two half-field tangents from it in
+        starfield_build_basis (starfield.c:623-624) and the cached projection path (589-590).
+      - >-
+        starfield_zoom clamps fov_degrees to the nearest valid rung and returns 0 when the step was already at an end
+        (no-op) and 1 when it changed.
+      - Leave starfield_magnitude_scale and STARFIELD_MAG_BRIGHT/DIM untouched so the 1..3 px band is rung-independent.
+    user_stories:
+      - id: US-1
+        title: Render layer exposes a fixed FOV ladder with clamped zoom and pan scale
+        acceptance_criteria:
+          - 'Ladder is five rungs: 90, 60, 40, 25, 10 deg horizontal with 0.75x vertical.'
+          - starfield_build_basis produces tangents equal to tan(rung/2) for both axes at each rung.
+          - >-
+            A star on the view axis lands at (160, 120) at every rung; a direction at half the rung's horizontal FOV
+            lands on the screen edge.
+          - starfield_zoom clamps beyond rung 0 and rung 4 and returns 0 on a no-op press.
+          - No new include in starfield.c and every new symbol is declared in the header and defined in the .c.
+        implementation_steps:
+          - Add the rung table, count macro and lookup to starfield.h/.c.
+          - Add fov_degrees to struct star_view, defaulting to the 90 deg rung for callers that do not set it.
+          - Replace the two hardcoded tanf calls in starfield_build_basis with the view's rung tangents.
+          - Implement starfield_zoom (clamping) and starfield_pan_scale (fov/90.0f) in starfield.c.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test-c
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_render_starfield_c.py
+  - id: EPIC-2
+    title: Console zoom control and cache invalidation
+    objective: >-
+      Step the rung with C-left/C-right on pressed edge in the sky view only, invalidate the view cache on a real step
+      change, and scale the stick rate.
+    implementation_steps:
+      - >-
+        Add pressed.c_left and pressed.c_right branches to the sky-view pressed-edge chain (rom/main.c:4246-4393), each
+        calling starfield_zoom(g_view, +1/-1) and setting g_view_cache_valid = 0 only when zoom returns 1 (a real step
+        change).
+      - Write fov_degrees into g_view via starfield_fov_degrees; leave azimuth/altitude untouched.
+      - >-
+        Extend the view-cache stamp (rom/main.c:3113) with g_view.fov_degrees == g_view_stamp.fov_degrees; keep exact
+        float equality (values always come from the rung table, so bit-identical).
+      - >-
+        Scale stick_delta_degrees (rom/main.c:2128) by starfield_pan_scale(g_view.fov_degrees) so pan speed stays a
+        constant fraction of the visible field.
+    user_stories:
+      - id: US-2
+        title: C-left zooms in and C-right zooms out one rung per press
+        acceptance_criteria:
+          - One press changes the rung by exactly one; holding does not repeat within a frame.
+          - C-up still cycles the label tier and C-down still toggles lines, unchanged.
+          - >-
+            Zoom is clamped at rung 0 (90 deg) and rung 4 (10 deg); a press at an end is a no-op that does not
+            invalidate the cache.
+          - Zoom branches are in the sky-view block only; Start and Z screens are unaffected.
+        implementation_steps:
+          - Branch on pressed.c_left / pressed.c_right in the sky view only, calling starfield_zoom on g_view.
+          - Store the rung in a file-scope static beside g_view; initialise from ZOOM_STEP at boot.
+          - Do not write g_lines_on, the sky stamp or the dirty flag from the zoom branches.
+          - Update tests/test_rom_source.py button-branch and static-declaration pins for the two new branches.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_rom_source.py
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - rom
+      - id: US-3
+        title: Pan speed scales with the field of view
+        acceptance_criteria:
+          - At rung 0 the pan rate is the existing 60 deg/s; at rung 4 it is about 6.7 deg/s.
+          - >-
+            stick_delta_degrees calls starfield_pan_scale; at step 0 the scale is exactly 1.0 so pinned pan behaviour is
+            unchanged.
+          - A full-deflection pan crosses roughly the same number of screen widths per second at every rung.
+          - SIMULATED_PAN_FRAMES remains reproducible (its fixed steps are unaffected at rung 0).
+        implementation_steps:
+          - Read starfield_pan_scale(g_view.fov_degrees) once per frame in stick_delta_degrees.
+          - Keep starfield_apply_view's azimuth wrap through skytime_normalize_deg as the only view clamp.
+          - Mirror the factor in the simulated-pan steps so measured runs stay deterministic at the rung under test.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_simulated_pan.py
+  - id: EPIC-3
+    title: Stars, lines, horizon and labels follow the rung
+    objective: Make every cached stage project through the rung's basis and confirm the magnitude limit per rung.
+    implementation_steps:
+      - >-
+        view_cache_refresh (rom/main.c:3099) rebuilds g_basis for the rung, then re-projects stars, bodies, segments,
+        g_horizon (starfield_horizon_line) and the eight compass labels in one pass.
+      - >-
+        draw_constellations, draw_horizon, draw_stars, draw_bodies and draw_labels keep reading only the cached tables,
+        in the pinned token order.
+      - >-
+        Document per rung that the faintest star available is vmag 6.5 at all five rungs (DEFAULT_LIMIT_MAG 6.5, loader
+        cap unchanged).
+      - Re-validate guard band and title-safe bounds at the narrow rungs where a label's advance can exceed the field.
+    user_stories:
+      - id: US-4
+        title: Every sky stage tracks the selected field of view
+        acceptance_criteria:
+          - Stars visible at rung 4 are a subset of those visible at rung 0 for the same look direction.
+          - Constellation segments are drawn only when both endpoints are on screen at that rung; no partial clipping.
+          - The horizon line and compass labels move and cull with the rung, including the near-zenith rejection.
+          - The magnitude limit at each rung is vmag 6.5 and no fainter star is drawn.
+        implementation_steps:
+          - 'Reuse the existing single cache decision: one rebuild per view-or-rung change, no second stamp.'
+          - Confirm cull and guard-band rejections per rung against existing per-stage skip rules.
+          - Record the per-rung magnitude limit in the render-layer magnitude documentation.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+  - id: EPIC-4
+    title: Host tests for the projection maths at each rung
+    objective: Pin the gnomonic maths, cull and label placement at every rung against a Python oracle with stated tolerances.
+    implementation_steps:
+      - >-
+        Extend tests/c/render_main.c with one row set per rung: centre star, rung-edge star, a beyond-cull star, one
+        horizon row and one compass row, printing the existing 'case=... x=... y=... visible=...' style.
+      - Keep the harness's declared check count in step with tests/test_render_harness_c.py.
+      - >-
+        Decision: extend tests/test_render_harness_c.py with a rung oracle rather than adding a per-ticket copy; model
+        on tests/test_horizon_harness_c.py (constants read from starfield.h, perturbation checks).
+      - The oracle recomputes x/y from the rung tangents in Python and asserts visible-flag agreement within 1e-3 px.
+    user_stories:
+      - id: US-5
+        title: Zoom projection rows match a Python oracle at every rung
+        acceptance_criteria:
+          - C x and oracle x agree within 1e-3 px for centre and rung-edge rows at each of the five rungs.
+          - A direction beyond the 90-degree cull reports visible=0 at every rung.
+          - A perturbation (wrong rung tangent, widened guard band) breaks the oracle.
+          - make test-c exits 0 with the new rows and the updated check count.
+        implementation_steps:
+          - Add per-rung rows to render_main.c driven by starfield_fov_degrees so the harness never restates the ladder.
+          - Add oracle tests parsing those rows, tolerance stated next to each test.
+          - Update the harness check-count expectations in tests/test_render_harness_c.py.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_render_harness_c.py
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+  - id: EPIC-5
+    title: Frame-time report and documentation
+    objective: Measure the widest and narrowest rung and document the mapping, magnitude limit and cost.
+    implementation_steps:
+      - >-
+        Add rom/Makefile ZOOM_STEP ?= 0 with a CFLAGS define and stamp file so a build starts at any rung
+        deterministically, mirroring LINES (rom/Makefile:69-70) and SIMULATED_PAN_FRAMES.
+      - >-
+        Boot ZOOM_STEP=0 and ZOOM_STEP=4 builds under make smoke; read total_ticks and added_ticks from
+        build/ares_stdout.log.
+      - >-
+        Add a README.md '### Frame time at the widest and narrowest zoom (N64P-12)' subsection with rung FOV, magnitude
+        limit and tick columns.
+      - >-
+        Extend the README controls bullets (N64P-7 section) with C-left/C-right and note the C-up suggestion was
+        superseded.
+    user_stories:
+      - id: US-6
+        title: Frame time is measured and reported at the zoom extremes
+        acceptance_criteria:
+          - >-
+            README.md reports total_ticks and added_ticks for rung 0 and rung 4 from build/ares_stdout.log, not
+            wall-clock.
+          - >-
+            The report names the pre-existing red at-rest gates (788,443 vs 781,250 budget) as inherited and shows zoom
+            numbers are not redder.
+          - Only allow-listed tick APIs (TICKS_READ / TICKS_SINCE / TICKS_DISTANCE) are used in any new timing window.
+          - make smoke passes at both extremes; 'Vulkan init failed' is an environment gap (exit 2).
+        implementation_steps:
+          - Add the ZOOM_STEP knob and its stamp file to rom/Makefile; no new root make target.
+          - 'Reuse the existing stage windows and ''stage: frame timing'' log line; no new instrumentation.'
+          - >-
+            Add the README subsection and matching tests/test_readme.py assertions with a rung-4 vs rung-0 numeric
+            relation.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+                - ZOOM_STEP=0
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+                - ZOOM_STEP=4
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_readme.py
+      - id: US-7
+        title: Controls, magnitude limits and superseded suggestions are documented
+        acceptance_criteria:
+          - >-
+            README.md names C-left (zoom in) and C-right (zoom out) as pressed-edge, one press one rung, and states
+            C-up/C-down are untouched.
+          - >-
+            README.md states the magnitude limit per rung as vmag 6.5 with the reason (catalog cut, loader cap
+            unchanged).
+          - docs/specs/N64P-12-prd.yaml records the C-up supersession, fixed star sizes and no-deeper-catalog decisions.
+          - make test, make rom and make smoke pass from a clean checkout.
+        implementation_steps:
+          - Extend the N64P-7 controls subsection rather than creating a new section.
+          - Gate every new README phrase with tests/test_readme.py assertions.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - rom
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+risks:
+  - >-
+    N64P-9 at-rest frame-cost gates are already red (788,443 vs 781,250 ticks); the zoom measurements must report
+    honestly and must not add per-frame work, since a rung change costs one full cache rebuild.
+  - >-
+    Culling is angular (STARFIELD_CULL_DEGREES 90) while the screen mapping is tangent-based: at rung 4 the cull admits
+    far more stars than can be drawn, so the screen-bounds skip rate in cull order matters for narrow-rung frame time.
+  - >-
+    Narrow rungs may push constellation segments into the guard band and label text past title-safe bounds, silently
+    dropping lines and compass marks; the whole-segment rule means one off-screen endpoint hides a long line.
+  - >-
+    The near-zenith horizon degeneracy and compass placement need re-validation per rung; a horizon oracle written
+    against the fixed 90 x 67.5 FOV will disagree once the basis carries per-rung tangents.
+  - >-
+    tests/test_rom_source.py pins button branches and static declarations; the two new zoom branches must be re-derived
+    rather than loosening the gate.
+  - >-
+    N64P-13's regression ticket pins STARFIELD_FOV_X_DEGREES 90.0f / STARFIELD_FOV_Y_DEGREES 67.5f as spec constants;
+    the ladder keeps those names as rung 0 so those expectations remain valid, but any re-derivation of N64P-13's gates
+    is a follow-up decision.
+  - >-
+    make smoke depends on a Vulkan-capable ares under Xvfb; 'Vulkan init failed' exits 2 and cannot validate zoom
+    extremes on this host.
+approval:
+  approved_by: user
+  approved_at: '2026-12-07T21:53:39.886Z'

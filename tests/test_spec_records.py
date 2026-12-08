@@ -34,7 +34,7 @@ TICKET_ARTIFACTS = ROOT / ".ticket"
 # The recorded tickets: the index rows and the spec copies must move together.
 RECORDED_TICKETS = (
     "N64P-3", "N64P-4", "N64P-9", "N64P-5", "N64P-13", "N64P-10", "N64P-6", "N64P-7",
-    "N64P-8", "N64P-11"
+    "N64P-8", "N64P-11", "N64P-12"
 )
 
 # The one-sentence summary each index row carries, as approved for that ticket.
@@ -91,6 +91,11 @@ EXPECTED_SUMMARY = {
         "info panel showing frame time and the view direction and altitude in a "
         "readable font, with all on-screen text kept inside the title-safe area."
     ),
+    "N64P-12": (
+        "Turns the fixed 90 x 67.5 degree view into a five-rung FOV ladder (90 down "
+        "to 10 deg horizontal), drives every cached table and the pan rate from the "
+        "selected rung, and documents and measures the result."
+    ),
 }
 
 # The title each index row carries for its ticket.
@@ -105,6 +110,7 @@ EXPECTED_TITLE = {
     "N64P-7": "Real time and a 'what's up tonight' mode (build order step 4, part 3)",
     "N64P-8": "Time flow, twilight and moon phases",
     "N64P-11": "Horizon and compass markers",
+    "N64P-12": "Zoom",
 }
 
 # SHA-256 of every committed spec copy, taken from the `.ticket/` artifacts at
@@ -130,6 +136,8 @@ RECORDED_SHA256 = {
     "N64P-8-interview.yaml": "9c73e1b9e2f0b93a30a1e0bb1386abd13c67c2020330d6c297a9f7c2360aa25a",
     "N64P-11-prd.yaml": "bdbd76636e63e9708240af2f917026f8b7cee6c14c804a4bf4c71d2eb1aed245",
     "N64P-11-interview.yaml": "cbf646ce2b6562ba11e19d068b5a3bea939961136554dbe2ada63a9b251d2aa2",
+    "N64P-12-prd.yaml": "8c0604e5ccd0b9e7f311d28cc241a2e575f1455a442e37b3afdedb3ae918b1c2",
+    "N64P-12-interview.yaml": "4a19b49b1dad78df5f5dc34d58cd87c6b8ac5ebc590add37b8c4279cd842eb12",
 }
 
 TICKET_ID_RE = re.compile(r"N64P-\d+")

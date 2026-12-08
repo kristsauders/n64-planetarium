@@ -1,0 +1,184 @@
+schema_version: 1
+ticket_id: N64P-12
+artifact: interview
+status: approved
+generated_by:
+  winner_model: local/strata-qwen4
+  generated_at: '2026-12-07T21:14:36.011Z'
+  canonicalization: server_normalized
+questions:
+  - id: Q01
+    phase: Foundation
+    prompt: >-
+      Point 3 says fainter stars 'may appear when zoomed in if the catalog has them'. The packed catalog stops at vmag
+      6.5 (tools/pack_catalog.py DEFAULT_LIMIT_MAG), rom/main.c caps the loader at 9096 records, and N64P-11 notes the
+      added_ticks frame-cost gates are already red (788,443 vs 781,250 budget). Should this ticket (a) keep the
+      committed 6.5 cut and simply document that every zoom step's magnitude limit is 6.5, or (b) re-pack stars.bin with
+      a deeper --limit-mag so narrow FOV steps reveal fainter stars, accepting a larger catalog and possibly worse frame
+      cost?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: (a) Keep the vmag 6.5 cut; document the same 6.5 limit for every zoom step
+      - id: opt2
+        label: (b) Re-pack stars.bin with a deeper magnitude limit so narrow FOV steps reveal fainter stars
+    answer:
+      skipped: false
+      selected_option_ids: []
+      free_text: >-
+        (a) Keep the committed 6.5 magnitude cut; do not re-pack stars.bin and do not raise the loader cap. Rationale:
+        the ticket's point 3 is permissive ('may appear ... if the catalog has them') and the catalog ends at 6.5, so
+        every zoom step's documented limit is 6.5 and nothing else is required. The frame-cost gates are already red
+        (788,443 vs the 781,250-tick budget), so a deeper catalog means more records to cull and project per frame and
+        would push the 60fps budget further out of reach — exactly what point 5's zoom-extreme frame-time measurement
+        must not absorb. 6.5 is also the naked-eye limit the BSC5 pack was built around; stars fainter than that need
+        optics, which is out of scope for a naked-eye planetarium. Re-packing deeper, if ever wanted, is a separate
+        follow-up ticket. Action: the PRD and README must document the per-step magnitude limit as 6.5, and the decision
+        recorded in docs/DECISIONS.md.
+      answered_by: user
+      answered_at: '2026-12-07T21:12:33.520Z'
+  - id: Q02
+    phase: Foundation
+    prompt: >-
+      'Star sizes follow the field of view' — should star discs grow as the FOV narrows (e.g. scaling the existing 1..3
+      px magnitude-mapped band by the zoom ratio, which risks tools/check_screenshot.py's luma/hue thresholds and
+      N64P-10's brightness-ordering guarantee), or keep the 1..3 px magnitude-mapped size fixed per zoom step and only
+      re-project position, culling and label placement with the new FOV? If sizes should grow, is there a maximum size
+      you want pinned?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: Keep the 1..3 px magnitude-mapped sizes fixed per step; only position, culling and labels follow the FOV
+      - id: opt2
+        label: Scale star sizes with the zoom ratio (with a pinned maximum size)
+      - id: opt3
+        label: Scale sizes mildly (e.g. cap growth at ~2x) to keep smoke-test thresholds safe
+    answer:
+      skipped: false
+      selected_option_ids: []
+      free_text: >-
+        Keep the magnitude-mapped 1..3 px star-size band FIXED at every zoom step; only re-project position, culling and
+        label/line placement with the new field of view. 'Star sizes follow the field of view' is satisfied in that
+        sense: which stars are visible and where they draw follows the FOV, and each star's size remains a function of
+        its magnitude within the current view. Do NOT scale disc sizes by the zoom ratio. Rationale: (1) the frame-cost
+        gates are already red (788,443 vs 781,250 ticks) and larger discs mean more fill per star — the one change most
+        likely to break point 5's frame-time measurement; (2) tools/check_screenshot.py's luma/hue thresholds and the
+        smoke picture are validated against the current sizes, and N64P-10's round-gently-coloured-stars guarantee and
+        brightness ordering are pinned by its own harness — growing discs would invalidate committed measurements for no
+        user-visible gain; (3) it is also astronomically right: real stars are points, magnification separates them
+        rather than enlarging them (Stellarium and planetarium projectors behave the same way). If the PRD still wants
+        growth, it must be capped (propose at most one step above the band) and the screenshot thresholds and frame-cost
+        measurements re-validated in the same ticket — but the recommended and expected reading is fixed sizes. Document
+        the interpretation in the PRD.
+      answered_by: user
+      answered_at: '2026-12-07T21:12:59.253Z'
+  - id: Q03
+    phase: Foundation
+    prompt: >-
+      The ticket nominates C-up for zoom-in, but C-up is already assigned to the sky view's label-tier cycle (pinned by
+      tests/test_rom_source.py and listed in N64P-11's PRD as assigned), while the ticket demands a mapping that does
+      not clash with existing buttons. Should zoom take over C-up and move the label-tier cycle elsewhere, or should
+      zoom use a different clash-free mapping — e.g. C-left zooms in / C-right zooms out, or a held button for zoom-out
+      (which would read joypad_get_buttons_held instead of the pressed edge, departing from N64P-5's 'one press is one
+      action' Decision) — leaving C-up as-is?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: opt1
+        label: Zoom takes over C-up; move the label-tier cycle to another button
+      - id: opt2
+        label: C-left zooms in / C-right zooms out; leave C-up as-is
+      - id: opt3
+        label: >-
+          C-left/C-right for zoom in/out plus a held button (e.g. Z or R) as an alternative zoom-out, documented as an
+          exception to the press-edge Decision
+      - id: opt4
+        label: A held-button-only zoom (e.g. hold Z to zoom in at a fixed FOV rate)
+    answer:
+      skipped: false
+      selected_option_ids: []
+      free_text: >-
+        Use C-left = zoom in one step, C-right = zoom out one step, both on the joypad_get_buttons_pressed pressed-edge
+        (one press, one step), through the fixed FOV ladder from 90 deg down to about 10 deg. Leave C-up as the
+        label-tier cycle and do not touch any other button. Rationale: (1) C-up is already assigned to the label-tier
+        cycle (docs/specs/N64P-6-prd.yaml, pinned by tests and listed among the already-assigned buttons in N64P-11's
+        PRD); taking it over and moving label tiers elsewhere would be a behaviour change outside this ticket's zoom
+        goal — every other C button is assigned too (C-down is the line toggle) and the D-pad belongs to the editor — so
+        there is no clash-free home for the label cycle anyway. (2) The ticket's own requirement is a mapping that does
+        not clash with existing buttons; C-left and C-right are the only unassigned C buttons (verified in rom/main.c:
+        no pressed.c_left/c_right branch exists), so they satisfy the requirement with zero displacement. (3)
+        Pressed-edge stepping honours N64P-5's 'one press is one action' Decision exactly — no held-button departure
+        needed, since zoom moves through discrete fixed FOV steps, not a continuous zoom. (4) Document the mapping in
+        the PRD and the README control table, and record in docs/DECISIONS.md that the ticket's suggested
+        C-up-for-zoom-in was superseded by the clash-free C-left/C-right mapping the ticket's parenthetical allows.
+      answered_by: user
+      answered_at: '2026-12-07T21:13:25.903Z'
+  - id: FU1
+    phase: Foundation
+    prompt: >-
+      Anything else to add before PRD generation? Note: the next step is an interview coverage check, which may still
+      create targeted follow-up questions if gaps are found, and there is still an interview approval step before PRD
+      drafting begins.
+    source: final_free_form
+    follow_up_round: null
+    answer_type: free_text
+    options: []
+    answer:
+      skipped: false
+      selected_option_ids: []
+      free_text: >-
+        Nothing further to add — the three answers above are the complete set of decisions. Guardrails for the PRD: (1)
+        do not touch any button mapping besides adding C-left/C-right pressed-edge zoom; (2) do not re-pack the catalog
+        or change the loader cap; (3) keep star sizes in the fixed 1..3 px magnitude band; (4) the N64P-9 frame-cost
+        gates are already red — this ticket must not make them redder, and point 5's zoom-extreme frame-time measurement
+        should report honestly against the 781,250-tick budget; (5) document the 6.5 magnitude limit per zoom step in
+        README.md and the control mapping and superseded C-up suggestion in docs/DECISIONS.md; (6) make test, make rom
+        and make smoke must pass from a clean checkout at the end.
+      answered_by: user
+      answered_at: '2026-12-07T21:14:23.125Z'
+follow_up_rounds: []
+summary:
+  goals:
+    - >-
+      Implement zoom through fixed FOV steps from 90 deg down to ~10 deg via C-left (zoom in) / C-right (zoom out),
+      pressed-edge, one press one step
+    - >-
+      Projection, culling, constellation lines and horizon labels follow the new FOV; pan speed scales with it so
+      zoomed-in panning stays controllable
+    - >-
+      Document magnitude limit as vmag 6.5 for every zoom step (catalog unchanged); document the control mapping and the
+      superseded C-up suggestion in docs/DECISIONS.md and README
+    - Host tests for FOV projection maths at each step; make test, make rom and make smoke pass from a clean checkout
+    - Measure frame time at widest and narrowest zoom and report honestly in README.md against the 781,250-tick budget
+  constraints:
+    - Do not re-pack stars.bin or raise the 9096-record loader cap
+    - Keep the 1..3 px magnitude-mapped star-size band fixed at every zoom step; no size scaling by zoom ratio
+    - Do not displace any existing button mapping; C-up remains the label-tier cycle; C-down remains the line toggle
+    - >-
+      Use joypad_get_buttons_pressed pressed-edge, honouring N64P-5's 'one press is one action' Decision; no held-button
+      departure
+    - Frame-cost gates (N64P-9) are already red at 788,443 vs 781,250 ticks; this ticket must not make them worse
+    - Preserve tools/check_screenshot.py luma/hue thresholds and N64P-10's star brightness/colour guarantees
+  non_goals:
+    - >-
+      Re-packing the catalog with a deeper magnitude limit to reveal fainter stars (separate follow-up ticket if ever
+      wanted)
+    - Continuous (held-button) zoom; zoom is discrete fixed FOV steps only
+    - Growing star discs with zoom or any optical magnification metaphor
+    - Moving the label-tier cycle or changing any other button assignment
+  final_free_form_answer: >-
+    Nothing further to add — the three answers above are the complete set of decisions. Guardrails for the PRD: (1) do
+    not touch any button mapping besides adding C-left/C-right pressed-edge zoom; (2) do not re-pack the catalog or
+    change the loader cap; (3) keep star sizes in the fixed 1..3 px magnitude band; (4) the N64P-9 frame-cost gates are
+    already red — this ticket must not make them redder, and point 5's zoom-extreme frame-time measurement should report
+    honestly against the 781,250-tick budget; (5) document the 6.5 magnitude limit per zoom step in README.md and the
+    control mapping and superseded C-up suggestion in docs/DECISIONS.md; (6) make test, make rom and make smoke must
+    pass from a clean checkout at the end.
+approval:
+  approved_by: user
+  approved_at: '2026-12-07T21:14:59.145Z'

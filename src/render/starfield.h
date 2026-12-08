@@ -42,7 +42,13 @@
  *   (STARFIELD_RANGE_AZIMUTH_DEGREES bound: 360).
  * RANGE magnitude: starfield_magnitude_scale maps the packed vmag range onto
  *   1..3 px and clamps at both packed range endpoints; the returned size is
- *   within [1, 3] pixels (STARFIELD_SIZE_MIN/MAX bounds: 1 and 3).
+ *   within [1, 3] pixels (STARFIELD_SIZE_MIN/MAX bounds: 1 and 3).  The
+ *   magnitude limit is vmag 6.5 at every rung: the faintest star drawn is the
+ *   packed stars.bin cutoff (tools/pack_catalog.py DEFAULT_LIMIT_MAG 6.5, the
+ *   loader cap unchanged); BSC5 does hold fainter stars, but they are not
+ *   packed and so never reach the screen.  The 1..3 px band is rung-
+ *   independent: zooming changes which stars are visible, not a star's size,
+ *   so no per-rung magnitude rule is needed.
  * RANGE B-V colour index: the packed B-V range is [-0.4, 4.0] -- the packed
  *   stars.bin values span -0.28 .. 3.86, plus the float32 NaN sentinel for a
  *   blank B-V (STARFIELD_BV_MIN/MAX bounds: -0.4 and 4.0).
@@ -73,10 +79,22 @@ struct star_entry {
 
 /* The camera look direction at the centre of the gnomonic view.
  * RANGE view azimuth: azimuth_degrees is within [0, 360), north through east.
- * RANGE view altitude: altitude_degrees is within [0, 90]. */
+ * RANGE view altitude: altitude_degrees is within [0, 90].
+ *
+ * fov_degrees is the horizontal field of view the zoom ladder steps through
+ * (docs/specs/N64P-12-prd.yaml EPIC-1): the vertical field is 0.75x the
+ * horizontal at every rung, the 4:3 ratio of the 320x240 screen.  A zero or
+ * non-finite fov_degrees -- the zero-initialised case of a caller that does
+ * not set the field -- is not an error but the rung-0 default: the basis and
+ * the reference projection fall back to STARFIELD_FOV_X_DEGREES, 90 degrees,
+ * so such a view projects exactly the fixed 90 x 67.5 degree view the layer
+ * shipped with. */
 struct star_view {
     float azimuth_degrees; /* look azimuth, [0, 360) degrees */
     float altitude_degrees; /* look altitude, [0, 90] degrees */
+    float fov_degrees; /* horizontal field of view, degrees; the vertical
+                        * field is 0.75x it; zero or non-finite falls back
+                        * to the rung-0 default STARFIELD_FOV_X_DEGREES */
 };
 
 /* A star after projection onto the 320x240 screen.  x and y are screen pixels
@@ -111,8 +129,10 @@ struct star_unit_vector {
  * horizontal 90 degrees of azimuth east of it (screen +x), and up 90 degrees
  * further along the vertical great circle (towards the smaller screen rows).
  * tan_half_fov_x and tan_half_fov_y are the tangents of the half fields of
- * view of the fixed 90 x 67.5 degree view, the two numbers the tangent-plane
- * mapping divides by, stored so the per-star path does no trig. */
+ * view of the view the basis was built from -- its fov_degrees field across
+ * and 0.75x it up, the fixed 90 x 67.5 degree view when that field is zero
+ * or non-finite -- the two numbers the tangent-plane mapping divides by,
+ * stored so the per-star path does no trig. */
 struct star_basis {
     struct star_unit_vector forward;
     struct star_unit_vector right;
@@ -126,15 +146,18 @@ struct star_basis {
  * ------------------------------------------------------------------------- */
 
 /* Gnomonically projects the alt/az place in star through the look direction in
- * view onto the fixed 90 x 67.5 degree view and the 320x240 screen, writing
- * the result into out_screen.  A star at the look direction maps to (160, 120);
- * a star higher above the horizon than the look direction maps to a row above
- * the centre (y < 120); a star more than 90 degrees from the look direction, or
- * landing off-screen, is reported with out_screen->visible == 0.  out_screen is
- * caller-provided; nothing is allocated.
- * RANGE finite angles: star->altitude_degrees, star->azimuth_degrees and every
- * field of view must be finite; RANGE view azimuth / RANGE view altitude: view
- * obeys the struct star_view ranges. */
+ * view onto the view's field of view -- the horizontal fov_degrees and 0.75x
+ * it vertically, the fixed 90 x 67.5 degree view when fov_degrees is zero or
+ * non-finite -- and the 320x240 screen, writing the result into out_screen.
+ * A star at the look direction maps to (160, 120); a star higher above the
+ * horizon than the look direction maps to a row above the centre (y < 120);
+ * a star more than 90 degrees from the look direction, or landing off-screen,
+ * is reported with out_screen->visible == 0.  out_screen is caller-provided;
+ * nothing is allocated.
+ * RANGE finite angles: star->altitude_degrees and star->azimuth_degrees must
+ * be finite; RANGE view azimuth / RANGE view altitude: view obeys the struct
+ * star_view ranges, and a zero or non-finite view->fov_degrees takes the
+ * rung-0 default instead of being an error. */
 void starfield_project(const struct sky_altaz *star,
                        const struct star_view *view, struct star_screen *out);
 
@@ -150,6 +173,57 @@ float starfield_magnitude_scale(float vmag);
  * caller-provided; nothing is allocated.
  * RANGE finite angles: daz, dalt and the current fields of view must be finite. */
 void starfield_apply_view(float daz, float dalt, struct star_view *view);
+
+/* ---------------------------------------------------------------------------
+ * The zoom ladder (src/render/starfield.c).
+ *
+ * The five-rung field-of-view ladder of docs/specs/N64P-12-prd.yaml EPIC-1:
+ * rungs 0..STARFIELD_ZOOM_STEP_COUNT-1 with horizontal fields of view 90, 60,
+ * 40, 25 and 10 degrees and the vertical field 0.75x the horizontal at every
+ * rung -- the 4:3 ratio of the 320x240 screen.  The ladder lives here, in the
+ * render layer, so no caller restates the rungs: starfield_fov_degrees
+ * answers a rung's field, starfield_zoom steps a view one rung with both ends
+ * clamped silently, and starfield_pan_scale turns a field into the pan-rate
+ * factor rom/main.c multiplies the stick rate by.
+ * ------------------------------------------------------------------------- */
+
+/* The number of rungs the zoom ladder holds: rungs
+ * 0..STARFIELD_ZOOM_STEP_COUNT-1, rung 0 the widest -- STARFIELD_FOV_X_DEGREES,
+ * 90 degrees, the rung-0 default the projection path falls back to -- and the
+ * last rung the narrowest, 10 degrees. */
+#define STARFIELD_ZOOM_STEP_COUNT 5
+
+/* The horizontal field of view in degrees of ladder rung step: 90 at rung 0,
+ * 60 at rung 1, 40 at rung 2, 25 at rung 3 and 10 at rung 4.  A step outside
+ * [0, STARFIELD_ZOOM_STEP_COUNT - 1] is clamped silently onto the end it is
+ * past -- the same silent clamp starfield_zoom keeps at both ends of the
+ * ladder -- so no caller can read past the ladder table.  The vertical field
+ * is 0.75x this at every rung, which is what keeps the 4:3 screen's shape at
+ * every zoom. */
+float starfield_fov_degrees(int step);
+
+/* Steps the field of view of view by delta_steps rungs and writes the new
+ * rung back into view->fov_degrees: +1 moves one rung narrower (zoom in) and
+ * -1 one rung wider (zoom out).  The rung the view sits at is the ladder rung
+ * nearest its current fov_degrees -- a zero or non-finite field, the
+ * zero-initialised case of a caller that does not set it, sits at rung 0, the
+ * same fallback the projection path takes -- and the target rung is clamped
+ * silently into [0, STARFIELD_ZOOM_STEP_COUNT - 1], so a step past either end
+ * is a no-op that leaves the view untouched.  Returns 1 when the rung changed
+ * and 0 when the clamped target was the rung the view was already at (a no-op
+ * press at an end), so the caller can skip its cache rebuild on the no-op.
+ * view is caller-provided; nothing is allocated. */
+int starfield_zoom(struct star_view *view, int delta_steps);
+
+/* The pan-rate factor of a field of view: fov_degrees / 90.0f, exactly 1.0 at
+ * rung 0 -- the field the pinned pan behaviour was measured at -- and about
+ * 0.111 at rung 4, the narrowest rung's fraction of the widest, so the stick
+ * pans at a constant fraction of the visible field at every rung.  The factor
+ * is float32 and nothing is allocated.
+ * RANGE finite angles: fov_degrees must be a usable field of view -- a rung
+ * value or any positive angle; a zero or non-finite field is outside the
+ * documented range. */
+float starfield_pan_scale(float fov_degrees);
 
 /* ---------------------------------------------------------------------------
  * Compass naming and aim-to-view (src/render/starfield.c).
@@ -329,10 +403,14 @@ void starfield_unit_vector(float altitude_degrees, float azimuth_degrees,
                            struct star_unit_vector *out);
 
 /* Fills out with the screen basis of the look direction in view and with the
- * tangents of the fixed 90 x 67.5 degree half fields of view.  Built once per
- * view; out is caller-provided and nothing is allocated.
- * RANGE finite angles: every field of view must be finite; RANGE view azimuth /
- * RANGE view altitude: view obeys the struct star_view ranges. */
+ * tangents of the view's half fields of view: the horizontal fov_degrees and
+ * 0.75x it vertically, the fixed 90 x 67.5 degree tangents when fov_degrees
+ * is zero or non-finite.  Built once per view; out is caller-provided and
+ * nothing is allocated.
+ * RANGE view azimuth / RANGE view altitude: view obeys the struct star_view
+ * ranges.  fov_degrees is the exception the RANGE finite angles rule leaves
+ * for it: a zero or non-finite value takes the rung-0 default instead of
+ * being an error. */
 void starfield_build_basis(const struct star_view *view, struct star_basis *out);
 
 /* Projects a precomputed unit vector through a basis built from the same look

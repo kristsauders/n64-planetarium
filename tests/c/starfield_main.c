@@ -79,7 +79,19 @@
  *  12. the aim-to-view helper: the aimed view's altitude stays inside [0, 90] and
  *      its azimuth inside [0, 360) for every case -- the documented view limits --
  *      and carries the clamped and wrapped values the limits state for places past
- *      them.
+ *      them;
+ *  13. the field-of-view field of docs/specs/N64P-12-prd.yaml EPIC-1: the basis
+ *      tangents derive from struct star_view's fov_degrees -- the horizontal field
+ *      and 0.75x it vertically -- at every rung of the ladder, and a zero,
+ *      negative or non-finite field falls back to the rung-0 default, the fixed
+ *      90 x 67.5 degree view.  The rows print the stored tangents; the Python gate
+ *      compares them against the double oracle, and the harness itself holds every
+ *      row to positive, finite tangents, the invariant the basis section states for
+ *      the fixed view and the field extends to every rung.  Each rung's view also
+ *      projects one star 20 degrees off the look direction through both paths --
+ *      starfield_project and the cached basis path -- which must agree within
+ *      PAIR_TOLERANCE_PX with the same visible flag, tying the reference path's own
+ *      derivation of the tangents to the basis' stored ones.
  *
  * Exit status 0 means every one of those held.  The lines are also the data the
  * Python gate compares against its oracle.
@@ -194,7 +206,7 @@ static void run_projection_cases(void)
     for (index = 0; index < PROJ_CASE_COUNT; ++index) {
         const struct ProjCase *case_data = &PROJ_CASES[index];
         struct sky_altaz star;
-        struct star_view view;
+        struct star_view view = {0};
         struct star_screen screen;
         int bad = 0;
 
@@ -259,7 +271,7 @@ static void run_projection_pair_cases(void)
     for (index = 0; index < PROJ_CASE_COUNT; ++index) {
         const struct ProjCase *case_data = &PROJ_CASES[index];
         struct sky_altaz star;
-        struct star_view view;
+        struct star_view view = {0};
         struct star_screen old_screen;
         struct star_screen new_screen;
         struct star_unit_vector vec;
@@ -383,7 +395,7 @@ static const float UNIT_AZS[] = {
 
 static void run_pan_pair_cases(void)
 {
-    struct star_view view;
+    struct star_view view = {0};
     struct star_basis basis;
     int view_index;
     int star_index;
@@ -570,7 +582,7 @@ static void run_basis_cases(void)
     int mismatches = 0;
 
     for (index = 0; index < BASIS_CASE_COUNT; ++index) {
-        struct star_view view;
+        struct star_view view = {0};
         struct star_basis basis;
         struct star_unit_vector look;
         float look_diff;
@@ -628,6 +640,103 @@ static void run_basis_cases(void)
     printf("basis mismatches %d of %d\n", mismatches, BASIS_CASE_COUNT);
 }
 
+/* The field-of-view rows of docs/specs/N64P-12-prd.yaml EPIC-1: struct
+ * star_view's fov_degrees field drives the basis tangents -- the horizontal
+ * field, the vertical 0.75x it -- and a zero, negative or non-finite field
+ * falls back to the rung-0 default STARFIELD_FOV_X_DEGREES, the fixed
+ * 90 x 67.5 degree view.  The ladder rungs the zoom steps walk are the five
+ * named here; the fallback rows are the cases a caller that never sets the
+ * field lands in.  The rows print the stored tangents for the Python gate to
+ * compare against the double oracle; the harness itself holds every row to
+ * positive, finite tangents, the invariant the basis section states for the
+ * fixed view and the field extends to every rung. */
+struct FovCase {
+    const char *kind;        /* printed with the row so the gate can name it */
+    float fov_degrees;       /* the field value under test */
+};
+
+static const struct FovCase FOV_CASES[] = {
+    {"zero", 0.0f},          /* the zero-initialised field: falls back */
+    {"ninety", 90.0f},       /* rung 0, spelled out */
+    {"sixty", 60.0f},        /* rung 1 */
+    {"forty", 40.0f},        /* rung 2 */
+    {"twentyfive", 25.0f},   /* rung 3 */
+    {"ten", 10.0f},          /* rung 4 */
+    {"negative", -30.0f},    /* a field below zero: falls back */
+    {"nan", NAN},            /* a non-finite field: falls back */
+    {"infinite", INFINITY},  /* the other non-finite field: falls back */
+};
+
+#define FOV_CASE_COUNT ((int)(sizeof(FOV_CASES) / sizeof((FOV_CASES)[0])))
+
+static void run_fov_cases(void)
+{
+    int index;
+    int mismatches = 0;
+
+    for (index = 0; index < FOV_CASE_COUNT; ++index) {
+        const struct FovCase *case_data = &FOV_CASES[index];
+        struct star_view view = {0};
+        struct star_basis basis;
+        struct sky_altaz star;
+        struct star_screen old_screen;
+        struct star_screen new_screen;
+        struct star_unit_vector vec;
+        float dx;
+        float dy;
+        int bad;
+
+        view.azimuth_degrees = 180.0f;
+        view.altitude_degrees = 30.0f;
+        view.fov_degrees = case_data->fov_degrees;
+        starfield_build_basis(&view, &basis);
+
+        printf("fov index=%d kind=%s tan_x=%.6f tan_y=%.6f\n",
+               index, case_data->kind,
+               (double)basis.tan_half_fov_x, (double)basis.tan_half_fov_y);
+
+        /* The same view through the reference path: a star 20 degrees of
+         * azimuth off the look direction, projected by starfield_project and
+         * by the cached path through the basis just built.  The two must land
+         * on the same pixel and agree on visible at every fov_degrees -- the
+         * pairing the fixed view had, now over the whole field -- which is
+         * what ties the reference path's own derivation of the tangents to
+         * the basis' stored ones. */
+        star.altitude_degrees = 30.0f;
+        star.azimuth_degrees = 200.0f;
+        starfield_project(&star, &view, &old_screen);
+        starfield_unit_vector(star.altitude_degrees, star.azimuth_degrees, &vec);
+        starfield_project_vector(&vec, &basis, &new_screen);
+        dx = fabsf(old_screen.x - new_screen.x);
+        dy = fabsf(old_screen.y - new_screen.y);
+
+        printf("fovproj index=%d kind=%s old_x=%.6f old_y=%.6f new_x=%.6f"
+               " new_y=%.6f dx=%.6f dy=%.6f old_visible=%d new_visible=%d\n",
+               index, case_data->kind,
+               (double)old_screen.x, (double)old_screen.y,
+               (double)new_screen.x, (double)new_screen.y,
+               (double)dx, (double)dy,
+               old_screen.visible, new_screen.visible);
+
+        bad = !isfinite(basis.tan_half_fov_x) || !isfinite(basis.tan_half_fov_y)
+              || basis.tan_half_fov_x <= 0.0f || basis.tan_half_fov_y <= 0.0f
+              || !isfinite(old_screen.x) || !isfinite(old_screen.y)
+              || !isfinite(new_screen.x) || !isfinite(new_screen.y)
+              || dx > PAIR_TOLERANCE_PX || dy > PAIR_TOLERANCE_PX
+              || old_screen.visible != new_screen.visible;
+        if (bad) {
+            ++mismatches;
+            ++failures;
+            printf("fov mismatch index=%d kind=%s dx=%.6f dy=%.6f"
+                   " old_visible=%d new_visible=%d\n",
+                   index, case_data->kind, (double)dx, (double)dy,
+                   old_screen.visible, new_screen.visible);
+        }
+    }
+
+    printf("fov mismatches %d of %d\n", mismatches, FOV_CASE_COUNT);
+}
+
 static void run_view_cases(void)
 {
     int index;
@@ -635,7 +744,7 @@ static void run_view_cases(void)
 
     for (index = 0; index < VIEW_CASE_COUNT; ++index) {
         const struct ViewCase *case_data = &VIEW_CASES[index];
-        struct star_view view;
+        struct star_view view = {0};
         int bad;
 
         view.azimuth_degrees = case_data->azimuth;
@@ -1369,7 +1478,7 @@ static void run_view_aim_cases(void)
 
     for (index = 0; index < AIM_CASE_COUNT; ++index) {
         const struct AimCase *case_data = &AIM_CASES[index];
-        struct star_view view;
+        struct star_view view = {0};
         int bad;
 
         starfield_view_aim(case_data->altitude, case_data->azimuth, &view);
@@ -1408,6 +1517,7 @@ int main(int argc, char **argv)
     run_pan_pair_cases();
     run_unit_vector_cases();
     run_basis_cases();
+    run_fov_cases();
     run_view_cases();
     run_magnitude_cases();
     run_segment_cases();

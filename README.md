@@ -693,6 +693,33 @@ Decision):
   C-down, C-up, Start, Z, A and L/R are already assigned, so the panel took the one
   direction left rather than stealing a control that had a job.
 
+Two more controls joined in docs/specs/N64P-12-prd.yaml, on the same
+`joypad_get_buttons_pressed` pressed-edge reading as the four above:
+
+- **C-left** zooms the field of view in one rung and **C-right** zooms it out one rung
+  (EPIC-2 / US-2), through the render layer's `starfield_zoom`: one press is one rung
+  and a button held through several frames zooms once, and the step clamps silently at
+  both ends — a press at the 90-degree rung, the widest, or at the 10-degree rung, the
+  narrowest, is a no-op that leaves the field and the cached tables untouched. Zoom is
+  discrete rungs only — there is no held-button and no continuous zoom — and it moves
+  the view, never the sky: the branches write neither the sky stamp nor the dirty flag,
+  and they wear the same `UI_MODE_SKY` guard as the L/R and D-down branches, so the
+  set-time screen and the tonight panel are unaffected.
+- The five rungs are horizontal fields of view 90, 60, 40, 25 and 10 degrees — the
+  `starfield_zoom_ladder` table in `src/render/starfield.c`, which
+  `starfield_fov_degrees` answers — with the vertical field 0.75x the horizontal at
+  every rung, the 4:3 ratio of the 320x240 screen, so the screen's shape is preserved
+  at every zoom.
+- The magnitude limit is vmag 6.5 at every one of the five rungs: the packed catalog's
+  cut — `DEFAULT_LIMIT_MAG = 6.5` in `tools/pack_catalog.py` — and the loader's cap are
+  unchanged by the zoom, and fainter BSC5 stars exist in `data/bsc5.dat.gz` but are
+  not packed, so no rung ever shows a star fainter than vmag 6.5.
+- **C-up** (the label tier) and **C-down** (the lines) are untouched by the zoom: the
+  interview's C-up zoom-in suggestion was superseded by this clash-free C-left/C-right
+  mapping, because C-up already cycles the label tiers
+  (docs/specs/N64P-6-prd.yaml EPIC-4 / US-7) and the zoom ticket took the two C
+  directions that were free rather than move a control another ticket had pinned.
+
 The two screens are exclusive — Start does nothing in the tonight mode and Z does
 nothing in the set-time mode — and the clock poll keeps running while the tonight panel
 is open, so a recompute rebuilds the list behind it.
@@ -1061,6 +1088,81 @@ while the ticks the table reports are complete. docs/MEASUREMENTS.md records the
 and the ceiling; no threshold was recalibrated to make room, and the shipping default —
 the panel hidden — passes at 0.0972.
 
+### Frame time at the widest and narrowest zoom (N64P-12)
+
+Two fresh `make smoke` runs on this worktree at HEAD `29b4280`, one per end of the zoom
+ladder: `make smoke ZOOM_STEP=0` (rung 0, the widest rung — the fixed 90 x 67.5 degree
+view the ROM shipped with) and `make smoke ZOOM_STEP=4` (rung 4, the narrowest, 10 x 7.5
+degrees), logging 22 and 32 `stage: frame timing:` lines. The rung comes from the
+measurement knob `rom/Makefile` takes as `ZOOM_STEP` (`tests/test_zoom_knob.py` gates
+it), and the root recipe delegates with `$(MAKE) -C rom`, which forwards the
+command-line variable, so each run opens at its rung with no controller press
+mid-capture. Ticks are raw COP0 `COUNT` distances the pre-existing stage windows log —
+`TICKS_READ` at the window ends, `TICKS_SINCE` between them, no new instrumentation and
+no tick API beyond the allow-list — and milliseconds are those ticks through
+`TICKS_TO_MS` (46,875 ticks/ms); medians are `median_low` of each run's lines. Ares'
+wall-clock readout (`delta_ms`) is reported as a condition only and gates nothing. The
+magnitude limit is vmag 6.5 at every rung: the packed catalog's cut
+(`tools/pack_catalog.py`'s default limit) and the loader's cap are unchanged by the
+zoom, so the column reads the same at both ends.
+
+| zoom rung | field of view | magnitude limit | lines measured | total_ticks min .. max | total median | added_ticks min .. max | added median |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `ZOOM_STEP=0` (rung 0, widest) | 90 x 67.5 deg | vmag 6.5 | 22 | 855,767 .. 872,462 | 861,985 (18 ms) | 119,161 .. 148,003 | 136,296 (2 ms) |
+| `ZOOM_STEP=4` (rung 4, narrowest) | 10 x 7.5 deg | vmag 6.5 | 32 | 269,377 .. 279,281 | 271,058 (5 ms) | 0 .. 6,181 | 2,065 (0 ms) |
+
+**The narrow rung is the cheaper one, by the margin the ladder predicts.** Rung 4's
+worst total line, 279,281 ticks (6 ms), sits 501,969 ticks under the 781,250-tick 60 fps
+budget, and its worst `added_ticks`, 6,181, sits 150,069 under the 156,250-tick
+added-work budget: the 10-degree opening field holds 13 of the 8,355 packed records (the
+gnomonic count over the packed catalog at the fixed instant; rung 0's field holds
+1,439), so per-frame draw work falls when zooming in — the direction
+docs/specs/N64P-12-prd.yaml's performance constraint predicts. Both rungs' worst
+`added_ticks` — 148,003 and 6,181 — stay inside the 156,250-tick added-work budget,
+headroom 8,247 and 150,069 ticks: the zoom work adds nothing over that bound at either
+extreme.
+
+The widest rung's at-rest lines are over the 781,250 budget, and that is the
+pre-existing red at-rest gate, inherited and untouched: `tests/test_n64p9_frame_cost.py`
+reads the live log against that budget and has stayed failing since N64P-8 recorded its
+worst at-rest line at 788,443 against the 781,250 budget. This session's rung-0 run
+lands in that same over-budget class — all 22 lines over it, worst 872,462, an overrun
+of 91,212 ticks — and the measurement condition is stated rather than hidden: the run
+presents at `delta_ms` 33.430 because the frame's own tick total, 18 ms, exceeds the
+16.7 ms VI period and ares misses alternate VIs, while a same-session pre-zoom build
+(`4e78e2d`, the commit before the zoom ladder landed) measures 749,279 .. 762,997
+(median 757,417, 16 ms) at `delta_ms` 16.715, reproducing the row N64P-11 recorded
+bit-identically twice on this machine. The widest rung's at-rest frame therefore
+measures dearer this session than the pre-zoom build does (861,985 against 757,417
+medians, at different VI rates); that delta is recorded here for the optimisation
+follow-up to triage and is not attributed by this bead, and the inherited gate stays
+red on it unchanged.
+
+**The zoom numbers are not redder on the surfaces this ticket owns:** neither rung's
+worst `added_ticks` exceeds the 156,250-tick added-work budget, the narrow rung's totals
+sit under both the 781,250-tick and the 1,562,500-tick budgets by wide margins, no new
+gate turns red, and no threshold in `tools/check_screenshot.py` was recalibrated; the
+inherited at-rest gate stays failing exactly as it was, and the widest rung's
+over-budget at-rest line is the inherited class reported above, not a new one.
+
+Decision: the rung-4 run's captured picture fails `tools/check_screenshot.py`'s sky
+rule — 421 lit of 69,120 counted pixels against `MIN_LIT_PIXELS` (600), 0 blue-white
+against 100 and 4 orange-red against 200, non-black fraction 0.0111 — because the
+10-degree field genuinely holds only 13 packed stars in the opening view plus the one
+constellation segment crossing it, while the ticks the table reports are complete and
+the run's boot stage lines are all present. The shipping default build passes the
+checker on the same tree at 3,378 lit, 204 blue-white, 402 orange-red and non-black
+fraction 0.0972. No threshold was recalibrated to make room — the ticket's
+anti-pattern — and the failure is recorded here the way N64P-11 recorded its
+panel-shown measurement runs' capture failure: a measurement run whose picture is not
+the shipping picture, with its ticks intact.
+
+With `ZOOM_STEP` unset the build logs stage lines identical to `ZOOM_STEP=0` — the same
+22 lines with the same totals to the tick, the only difference in the two logs being a
+host-side Vulkan compile-stall warning — so the shipping default reproduces today's
+rung-0 picture exactly, which is the reliability constraint docs/specs/N64P-12-prd.yaml
+sets for rung 0.
+
 ## Star colour and star shapes (N64P-10)
 
 `draw_precompute` in `rom/main.c` puts each record's magnitude grey through
@@ -1385,7 +1487,7 @@ and fails on any byte of drift against the file already there.
 | `tools/check_screenshot.py` | the checker `make smoke` runs on `build/smoke.png`: a stdlib PNG reader plus the three named-threshold rules (the 320x240 size, `MIN_LIT_PIXELS` lit pixels outside `TEXT_REGION_EXCLUDE`, and a black sky within `MAX_NONBLACK_FRACTION`); exits 0 on a pass, 1 on a threshold violation, 2 on an unusable input |
 | `tests/` | the pytest suite; `tests/oracle.py` is the Skyfield + DE421 oracle handle that every oracle test goes through |
 | `tests/vectors/` | the committed float32 vector contract (`instants.json`, `model_outputs.json`, `site_crosscheck.json` for the 78 N / 78 S cross-check) plus the generated C header `sky_vectors.h` the C port diffs against |
-| `tests/c/` | the host C harnesses: `main.c` (the whole `src/sky/` path at once) and `render_main.c` (the projection, look control and magnitude map of `src/render/starfield.c`), both of which `make test-c` builds and runs, plus the harnesses the pytest gates compile and run — per-unit `time_main.c`, `coords_main.c`, `sun_main.c`, `twilight_main.c`, `moon_main.c`, `planets_main.c`, `utc_main.c` (the local-to-UTC conversion of `src/sky/localtime.c` against the committed local-time family), `starfield_main.c`, the end-to-end `pipeline_main.c` (the packed `stars.bin` through the fixed-instant sky core into the opening-view projection), the constellation clip `constellation_clip_main.c` (the packed `constellations.bin` through the same fixed-instant sky core into the whole-segment clip of `src/render/starfield.c`), and the N64P-9 cost gate `n64p9_cost_main.c` (the cached unit-vector/basis path against `starfield_project` at the opening view and the views a pan walks it through), and the N64P-10 colour gate `star_colour_main.c` (the whole packed `stars.bin` through the ROM's size, grey, tint, luma order and disc split), and the N64P-7 final acceptance sweep `final_acceptance_main.c` (the data emitter `tests/test_n64p7_final_acceptance.py` feeds deterministic workloads to: the local-to-UTC conversion over every hour of every 2026-2030 DST transition day plus a fixed-seed sample of the 1900-2050 range, the set-time editor's field and offset steps, and the tonight list at nine fixed instants, every row judged against the Python reference and the committed bands), and the N64P-8 final acceptance sweep `n64p8_final_main.c` (the data emitter `tests/test_n64p8_final_acceptance.py` feeds deterministic workloads to: the speed ladder and the clamped JD advance between the DE421 bounds, the JD-to-local readout over every hour of every 2026-2030 DST transition day plus a fixed-seed sample of the 1900-2050 range, the running-clock flow through a real simulated sunrise and a walk stuck at the 2050 bound, the sidereal rotation against a double Rodrigues oracle and its parity against the direct horizon conversion, and the Moon phase state and lit rows at the three committed instants, every row judged against the Python reference and the committed bands), and the N64P-11 final acceptance sweep `n64p11_final_main.c` (the data emitter `tests/test_n64p11_final_acceptance.py` feeds a 93-view workload to: the altitude-0 horizon line, the eight compass-point placements over their projected anchors and the panel's direction line for every view, every row judged against an independently written double oracle and the cross-stage invariants the ticket's stages share -- the level frame-spanning line, the labels sitting one glyph height above it, the not-visible horizon leaving no label visible, the title-safe and reserved-rectangle culls, and the readout buffer guard) |
+| `tests/c/` | the host C harnesses: `main.c` (the whole `src/sky/` path at once) and `render_main.c` (the projection, look control and magnitude map of `src/render/starfield.c`), both of which `make test-c` builds and runs, plus the harnesses the pytest gates compile and run — per-unit `time_main.c`, `coords_main.c`, `sun_main.c`, `twilight_main.c`, `moon_main.c`, `planets_main.c`, `utc_main.c` (the local-to-UTC conversion of `src/sky/localtime.c` against the committed local-time family), `starfield_main.c`, the end-to-end `pipeline_main.c` (the packed `stars.bin` through the fixed-instant sky core into the opening-view projection), the constellation clip `constellation_clip_main.c` (the packed `constellations.bin` through the same fixed-instant sky core into the whole-segment clip of `src/render/starfield.c`), and the N64P-9 cost gate `n64p9_cost_main.c` (the cached unit-vector/basis path against `starfield_project` at the opening view and the views a pan walks it through), and the N64P-10 colour gate `star_colour_main.c` (the whole packed `stars.bin` through the ROM's size, grey, tint, luma order and disc split), and the N64P-7 final acceptance sweep `final_acceptance_main.c` (the data emitter `tests/test_n64p7_final_acceptance.py` feeds deterministic workloads to: the local-to-UTC conversion over every hour of every 2026-2030 DST transition day plus a fixed-seed sample of the 1900-2050 range, the set-time editor's field and offset steps, and the tonight list at nine fixed instants, every row judged against the Python reference and the committed bands), and the N64P-8 final acceptance sweep `n64p8_final_main.c` (the data emitter `tests/test_n64p8_final_acceptance.py` feeds deterministic workloads to: the speed ladder and the clamped JD advance between the DE421 bounds, the JD-to-local readout over every hour of every 2026-2030 DST transition day plus a fixed-seed sample of the 1900-2050 range, the running-clock flow through a real simulated sunrise and a walk stuck at the 2050 bound, the sidereal rotation against a double Rodrigues oracle and its parity against the direct horizon conversion, and the Moon phase state and lit rows at the three committed instants, every row judged against the Python reference and the committed bands), and the N64P-11 final acceptance sweep `n64p11_final_main.c` (the data emitter `tests/test_n64p11_final_acceptance.py` feeds a 93-view workload to: the altitude-0 horizon line, the eight compass-point placements over their projected anchors and the panel's direction line for every view, every row judged against an independently written double oracle and the cross-stage invariants the ticket's stages share -- the level frame-spanning line, the labels sitting one glyph height above it, the not-visible horizon leaving no label visible, the title-safe and reserved-rectangle culls, and the readout buffer guard), and the N64P-12 final acceptance sweep `n64p12_final_main.c` (the data emitter `tests/test_n64p12_final_acceptance.py` feeds deterministic workloads to: the star grid, the altitude-0 horizon line and the eight compass-point placements at every rung of the zoom ladder, the clamped zoom walk from a zero-initialised view and the per-rung pan-rate factor, every row judged against an independently written rung-aware double oracle and the cross-stage and cross-rung invariants -- the visible sets narrowing monotonically with the ladder, the labels sitting one glyph height above the horizon line at every rung, the near-zenith horizon leaving no label visible, and the zoom walk's clamp contract) |
 | `tests/test_screenshot_checker.py` | the gate over `tools/check_screenshot.py`: `classify_pixels` on in-memory RGB arrays and `check_image`/`main` on PNGs written into `build/screenshot_fixtures/` by its own stdlib writer — the drawn field it must accept and the four refusals (all black, too few lit, mostly white, text only inside `TEXT_REGION_EXCLUDE`), each with its exit code, plus the calibration pin of `MIN_LIT_PIXELS` to the pipeline harness's drawn-star count; no PNG fixture is committed |
 | `data/` | `de421.bsp` (JPL DE421, 1900–2050), `bsc5.dat.gz` and its format description `bsc5-readme.txt`; see `data/README.md` |
 | `docs/` | `docs/PLAN.md` (plan, features, build order) and `docs/ACCURACY.md` (budgets and measured worst errors) |

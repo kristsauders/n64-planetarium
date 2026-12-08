@@ -2034,11 +2034,16 @@ def test_the_view_cache_is_reused_only_when_the_stamped_view_is_unchanged() -> N
 
     Comparing the view against the stamp is what makes the cases the ticket names land
     on the right side: a stick inside its deadzone reaches starfield_apply_view as
-    0.0f and leaves both fields of g_view bit-identical, so the frame reuses the cache;
-    a stick outside it, a wrap of azimuth past 360 and a clamp at 0 or 90 each rewrite
-    at least one field, so those frames rebuild.  A reading of the stick delta instead
-    would reuse the cache for a frame the clamp rewrote and rebuild it for a look
-    direction the cache already held.
+    0.0f and leaves both look-direction fields of g_view bit-identical, so the frame
+    reuses the cache; a stick outside it, a wrap of azimuth past 360 and a clamp at 0
+    or 90 each rewrite at least one field, so those frames rebuild.  The stamp also
+    carries the field of view (docs/specs/N64P-12-prd.yaml EPIC-2): a real C-left/
+    C-right rung step rewrites g_view.fov_degrees from the ladder table -- a value
+    always bit-identical to the rung it steps to -- so the third comparison fails and
+    the one rebuild re-projects every cached table through the single stamp, while a
+    press at either end of the ladder leaves the field, and the stamp, untouched.  A
+    reading of the stick delta instead would reuse the cache for a frame the clamp
+    rewrote and rebuild it for a look direction the cache already held.
     """
     body = _view_cache_body()
 
@@ -2049,11 +2054,12 @@ def test_the_view_cache_is_reused_only_when_the_stamped_view_is_unchanged() -> N
     assert re.search(
         r"if\s*\(\s*g_view_cache_valid\s*&&\s*g_view\.azimuth_degrees\s*==\s*"
         r"g_view_stamp\.azimuth_degrees\s*&&\s*g_view\.altitude_degrees\s*==\s*"
-        r"g_view_stamp\.altitude_degrees\s*\)\s*\{\s*return;\s*\}",
+        r"g_view_stamp\.altitude_degrees\s*&&\s*g_view\.fov_degrees\s*==\s*"
+        r"g_view_stamp\.fov_degrees\s*\)\s*\{\s*return;\s*\}",
         body,
     ), (
-        "the cache decision is not exact equality against both fields of the stamped view, "
-        "guarded by the validity flag"
+        "the cache decision is not exact equality against all three fields of the stamped "
+        "view -- the look direction and the field of view -- guarded by the validity flag"
     )
     assert re.search(r"starfield_build_basis\s*\(\s*&g_view,\s*&g_basis\s*\)\s*;", body), (
         "a cache miss does not rebuild the frame's basis from the view it looks at"
@@ -7965,5 +7971,224 @@ def test_the_info_panel_baselines_are_derived_below_the_readouts_and_verified() 
         'less its NUL, STARFIELD_READOUT_MAX_BYTES - 1 ("SW 359 / -90", 12 '
         "characters), so the verification width and the formatter's buffer "
         "contract can drift apart"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The zoom ladder's C-left/C-right rung steps (docs/specs/N64P-12-prd.yaml
+# EPIC-2 / US-2): the two pressed-edge branches in the sky-view pressed chain,
+# the starfield_zoom step with the +1/-1 delta the spec names and the cache
+# invalidation behind its return-1 test, the rung's carrier -- the file-scope
+# g_view.fov_degrees field, written directly only by the boot initialiser --
+# and the transition edge joypad.h declares that makes one press one rung.  The
+# stamp side of the same rule is held by
+# test_the_view_cache_is_reused_only_when_the_stamped_view_is_unchanged above,
+# which compares fov_degrees against the stamp with the other two fields.
+# ---------------------------------------------------------------------------
+
+
+def _c_left_branch() -> str:
+    """The whole ``if (pressed.c_left) { ... }`` branch of the frame loop, comments
+    stripped: what one C-left press does."""
+    loop = _frame_loop()
+    match = re.search(r"if\s*\(\s*pressed\.c_left\s*\)\s*\{", loop)
+    assert match is not None, "the frame loop has no if (pressed.c_left) branch at all"
+    return _brace_block(loop, loop.index("{", match.start()))
+
+
+def _c_right_branch() -> str:
+    """The whole ``if (pressed.c_right) { ... }`` branch of the frame loop, comments
+    stripped: what one C-right press does."""
+    loop = _frame_loop()
+    match = re.search(r"if\s*\(\s*pressed\.c_right\s*\)\s*\{", loop)
+    assert match is not None, "the frame loop has no if (pressed.c_right) branch at all"
+    return _brace_block(loop, loop.index("{", match.start()))
+
+
+@pytest.mark.skipif(not JOYPAD_HEADER.is_file(), reason=f"{JOYPAD_HEADER} not installed")
+def test_the_zoom_branches_step_one_rung_per_press_through_the_transition_api() -> None:
+    """docs/specs/N64P-12-prd.yaml EPIC-2 / US-2: C-left zooms in one rung and
+    C-right zooms out one rung, both on the frame loop's one
+    joypad_get_buttons_pressed snapshot -- the transition edge joypad.h declares,
+    so one press is one rung and a button held through several frames steps once.
+    Each branch is the UI_MODE_SKY-gated starfield_zoom step on g_view with the
+    delta the spec names -- +1 for C-left, -1 for C-right -- and the view-cache
+    invalidation sits behind the return-1 test, so a press at rung 0 or rung 4,
+    where starfield_zoom clamps silently and returns 0, is a no-op that leaves
+    the cache serving the frame while a real rung change rebuilds every cached
+    table through the single stamp.  The branches write nothing else: no
+    g_lines_on, no label tier, no panel flag, no sky stamp and no dirty flag --
+    zoom moves the view, never the sky -- and they sit in the pressed chain ahead
+    of the frame's projection, so a press lands in the same frame's
+    view_cache_refresh.  Reading the held, released or absolute button state
+    instead of the transition snapshot is what makes a held button walk the
+    whole ladder, which the acceptance criteria rule out."""
+    header = JOYPAD_HEADER.read_text(encoding="utf-8")
+    buttons = header[header.index("typedef union joypad_buttons_u"):]
+    buttons = buttons[:buttons.index("joypad_buttons_t;")]
+    for bit in ("c_left", "c_right"):
+        assert re.search(rf"unsigned\s+{bit}\s*:\s*1\s*;", buttons), (
+            f"{JOYPAD_HEADER} no longer declares the {bit} bit of joypad_buttons_t, "
+            "so the zoom branches have no pressed edge to condition on"
+        )
+
+    loop = _frame_loop()
+    snapshot = re.search(
+        r"pressed\s*=\s*joypad_get_buttons_pressed\s*\(\s*JOYPAD_PORT_1\s*\)\s*;", loop)
+    assert snapshot is not None, (
+        "the frame loop reads no joypad_get_buttons_pressed snapshot, so the zoom "
+        "branches have no pressed edge to step on"
+    )
+    refresh_at = loop.index("view_cache_refresh();")
+    for button in ("c_left", "c_right"):
+        branch_at = loop.index(f"if (pressed.{button})")
+        assert snapshot.end() < branch_at, (
+            f"the {button} branch reads the pressed edge before the snapshot, so one "
+            "press would step on a frame that already reported the button as held"
+        )
+        assert branch_at < refresh_at, (
+            f"the {button} branch does not sit in the pressed chain ahead of the "
+            "frame's projection, so a press would not reach this frame's cache "
+            "decision"
+        )
+
+    left = _c_left_branch()
+    assert re.fullmatch(
+        r"\{\s*if\s*\(\s*g_ui_mode\s*==\s*UI_MODE_SKY\s*\)\s*\{\s*"
+        r"if\s*\(\s*starfield_zoom\s*\(\s*&g_view\s*,\s*\+1\s*\)\s*\)\s*\{\s*"
+        r"g_view_cache_valid\s*=\s*0\s*;\s*\}\s*\}\s*\}",
+        left, re.S), (
+        f"the C-left branch is {left!r} rather than the starfield_zoom(g_view, +1) "
+        "step inside the sky-view guard with the cache invalidation behind the "
+        "return-1 test, so one C-left press does more or less than zoom in one "
+        "rung and rebuild only on a real change"
+    )
+    right = _c_right_branch()
+    assert re.fullmatch(
+        r"\{\s*if\s*\(\s*g_ui_mode\s*==\s*UI_MODE_SKY\s*\)\s*\{\s*"
+        r"if\s*\(\s*starfield_zoom\s*\(\s*&g_view\s*,\s*-1\s*\)\s*\)\s*\{\s*"
+        r"g_view_cache_valid\s*=\s*0\s*;\s*\}\s*\}\s*\}",
+        right, re.S), (
+        f"the C-right branch is {right!r} rather than the starfield_zoom(g_view, -1) "
+        "step inside the sky-view guard with the cache invalidation behind the "
+        "return-1 test, so one C-right press does more or less than zoom out one "
+        "rung and rebuild only on a real change"
+    )
+
+    code = _strip_c_comments(_MAIN_C)
+    assert re.search(r"\bjoypad_get_buttons_held\s*\(", code) is None, (
+        "rom/main.c reads the held buttons, which a button held across frames "
+        "reports every frame -- the repeated rung step the acceptance criteria "
+        "rule out"
+    )
+    assert re.search(r"\bjoypad_get_buttons_released\s*\(", code) is None, (
+        "rom/main.c steps the rung on the released buttons instead of the pressed "
+        "transition"
+    )
+    assert re.search(r"\bjoypad_get_buttons\s*\(", code) is None, (
+        "rom/main.c reads the absolute button state, which cannot tell a new press "
+        "from a held button without a previous state of its own"
+    )
+
+
+def test_the_zoom_rung_is_the_view_field_and_the_two_branches_are_its_only_step() -> None:
+    """The rung the C-left/C-right branches step is g_view.fov_degrees itself --
+    the file-scope struct star_view the stamp, the basis and the readout all read
+    -- initialised from the ZOOM_STEP knob at boot (tests/test_zoom_knob.py pins
+    that write) and moved at runtime only through starfield_zoom, which reads the
+    rung off the view's current field and writes the ladder's own value back.  So
+    the one direct write to g_view.fov_degrees in rom/main.c is the boot
+    initialiser, starfield_fov_degrees is the ladder lookup the boot reads once
+    and no frame re-reads, and the two pressed-edge branches above are the only
+    starfield_zoom calls: one rung lives in one field, the stamp comparison reads
+    the same field the branches write, and no rung path can move the rung behind
+    the stamp's back."""
+    code = _strip_c_comments(_MAIN_C)
+    main_at = code.index("int main(void)")
+
+    declaration = re.search(r"^static\s+struct\s+star_view\s+g_view\s*=", code, re.M)
+    assert declaration is not None, (
+        "rom/main.c declares no file-scope struct star_view g_view, so the zoom "
+        "rung has no carrier at the view the stamp and the basis are built from"
+    )
+    assert declaration.start() < main_at, "g_view is declared inside main()"
+    assert re.search(r"\bstruct\s+star_view\s+g_view\s*;", code[main_at:]) is None, (
+        "g_view is also a local of main(), which resets the rung every frame"
+    )
+
+    writes = re.findall(r"g_view\s*\.\s*fov_degrees\s*=(?!=)", code)
+    assert len(writes) == 1, (
+        f"rom/main.c assigns g_view.fov_degrees {len(writes)} times: the boot "
+        "initialiser is the one direct write, and every runtime step goes through "
+        "starfield_zoom, which reads the rung off the same field the stamp compares"
+    )
+    assert re.search(
+        r"g_view\.fov_degrees\s*=\s*starfield_fov_degrees\s*\(\s*ZOOM_STEP\s*\)\s*;",
+        code), (
+        "the one direct write to g_view.fov_degrees is not the boot initialiser "
+        "from the ZOOM_STEP knob through the ladder's own lookup"
+    )
+    assert len(re.findall(r"\bstarfield_fov_degrees\s*\(", code)) == 1, (
+        "rom/main.c reads the ladder lookup more than once: the boot initialiser "
+        "is the one place the rung opens from the knob, and no frame re-derives it"
+    )
+
+    deltas = re.findall(r"\bstarfield_zoom\s*\(\s*&g_view\s*,\s*([+-]1)\s*\)", code)
+    assert len(re.findall(r"\bstarfield_zoom\s*\(", code)) == 2, (
+        "rom/main.c reaches starfield_zoom more than twice: the C-left and "
+        "C-right pressed-edge branches are the only rung steps, and a third caller "
+        "moves the rung behind the stamp's back"
+    )
+    assert sorted(deltas) == ["+1", "-1"], (
+        f"the two starfield_zoom steps carry {sorted(deltas)}, not the +1 and -1 "
+        "the spec names: C-left zooms in one rung and C-right zooms out one rung"
+    )
+
+
+def test_the_stick_pan_rate_is_scaled_by_the_views_field_of_view() -> None:
+    """docs/specs/N64P-12-prd.yaml EPIC-2 / US-3: the pan rate scales with the rung, so
+    a full-deflection pan crosses roughly the same number of screen widths per second at
+    every rung.  ``stick_delta_degrees`` reads the factor through the render layer's
+    ``starfield_pan_scale(g_view.fov_degrees)`` -- never an inline ``fov / 90`` restatement
+    of the ladder -- and multiplies the stick-scaled rate by it: exactly 1.0 at rung 0, so
+    the pinned 60 deg/s opening rate is bit-identical there, and about 6.7 deg/s at rung
+    4's 10-degree field.  The deadzone rule and STARS_PAN_DEGREES_PER_SECOND are
+    untouched -- only the rung factor moves -- and the function adds no clamp of its own:
+    ``starfield_apply_view``'s azimuth wrap through ``skytime_normalize_deg`` stays the
+    only view clamp."""
+    code = _strip_c_comments(_MAIN_C)
+    start = code.index("static float stick_delta_degrees(")
+    body = _brace_block(code, code.index("{", start))
+
+    assert re.search(
+        r"starfield_pan_scale\s*\(\s*g_view\.fov_degrees\s*\)", body
+    ), (
+        "stick_delta_degrees does not read the pan factor through the render layer's "
+        "starfield_pan_scale(g_view.fov_degrees), so the rate cannot scale with the rung"
+    )
+    assert re.search(r"\bfov\w*\s*/\s*90", body) is None, (
+        "stick_delta_degrees restates the fov/90 ratio inline instead of reading "
+        "starfield_pan_scale, so the ladder has a second statement to drift"
+    )
+    assert re.search(
+        r"if\s*\(\s*stick\s*>=\s*-STARS_STICK_DEADZONE\s*&&\s*"
+        r"stick\s*<=\s*STARS_STICK_DEADZONE\s*\)\s*\{\s*return\s+0\.0f;\s*\}",
+        body,
+    ), (
+        "the deadzone rule is not the pinned early return, so the rung scaling moved "
+        "something other than the rate"
+    )
+    assert re.search(
+        r"return\s+\(float\)stick\s*\*\s*\(STARS_PAN_DEGREES_PER_SECOND\s*"
+        r"/\s*\(float\)STARS_STICK_MAX\)\s*\*\s*\w+\s*\*\s*delta_time\s*;",
+        body,
+    ), (
+        "the stick-scaled rate is not the pinned STARS_PAN_DEGREES_PER_SECOND expression "
+        "multiplied by one factor and the frame time, so the scaling moved the rate "
+        "constant or the deadzone instead of the rung factor"
+    )
+    assert re.search(r"\b(normalize|clamp|fmod|wraptor)\w*\s*\(", body, re.I) is None, (
+        "stick_delta_degrees clamps or wraps the view itself; the azimuth wrap through "
+        "skytime_normalize_deg in starfield_apply_view is the only view clamp"
     )
 

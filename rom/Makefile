@@ -96,6 +96,22 @@ CFLAGS += -DSKY_UTC_OFFSET_DEFAULT=$(UTC_OFFSET)
 TIME_SPEED ?= 0
 CFLAGS += -DSKY_TIME_SPEED_DEFAULT=$(TIME_SPEED)
 
+# The starting rung of the shoulder-button zoom ladder, for measurement only
+# (docs/specs/N64P-12-prd.yaml EPIC-1's ladder): the rung index 0..4 selects the
+# field of view the session opens at -- 0 = 90 deg, 1 = 60 deg, 2 = 40 deg,
+# 3 = 25 deg and 4 = 10 deg, the rungs of src/render/starfield.h's zoom ladder,
+# whose own lookup starfield_fov_degrees clamps an out-of-range step onto the end
+# it is past -- so `make smoke ZOOM_STEP=<rung>` (or `make -C rom ZOOM_STEP=<rung>`,
+# or `make rom ZOOM_STEP=<rung>` from this repository's root, which hands the
+# command-line variable down through $(MAKE) -C rom) opens the ROM at that rung and
+# measures a frame at it deterministically, with no controller press on an emulated
+# console mid-capture.  The default is 0, the widest rung -- the fixed 90 x 67.5
+# degree view the ROM shipped with -- so `make rom` builds the ROM it always built.
+# Like the knobs above it travels in CFLAGS rather than in a recipe, where n64.mk's
+# %.z64 rule would miss it.
+ZOOM_STEP ?= 0
+CFLAGS += -DZOOM_STEP=$(ZOOM_STEP)
+
 # rom/main.c reports its startup stages with debugf, which debug.h turns into the
 # no-op macro only when NDEBUG is defined.  n64.mk's console flags are
 # -DN64 -O2 -Wall -Werror (n64.mk:84) and no -DNDEBUG, and this file adds no
@@ -154,10 +170,22 @@ $(BUILD_DIR)/time_speed.flags: FORCE
 	printf 'SKY_TIME_SPEED_DEFAULT=%s\n' '$(TIME_SPEED)' > $@.new; \
 	if cmp -s $@ $@.new 2>/dev/null; then rm -f $@.new; else mv $@.new $@; fi
 
+# The same arrangement for the zoom-step knob: without it, `make rom ZOOM_STEP=4`
+# straight after a default build would find every $(BUILD_DIR)/%.o up to date,
+# relink the objects compiled with -DZOOM_STEP=0 and call the result a 10-degree
+# ROM.  One stamp per knob, like the four above rather than one file holding all
+# five values, so a build that changes only one knob rebuilds because of the stamp
+# that changed and leaves the other stamps' contents alone.
+$(BUILD_DIR)/zoom_step.flags: FORCE
+	@mkdir -p $(BUILD_DIR); \
+	printf 'ZOOM_STEP=%s\n' '$(ZOOM_STEP)' > $@.new; \
+	if cmp -s $@ $@.new 2>/dev/null; then rm -f $@.new; else mv $@.new $@; fi
+
 $(obj): $(BUILD_DIR)/sim_pan.flags
 $(obj): $(BUILD_DIR)/lines.flags
 $(obj): $(BUILD_DIR)/utc_offset.flags
 $(obj): $(BUILD_DIR)/time_speed.flags
+$(obj): $(BUILD_DIR)/zoom_step.flags
 
 $(BUILD_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)
