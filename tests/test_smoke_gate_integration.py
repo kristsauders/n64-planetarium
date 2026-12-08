@@ -18,13 +18,18 @@ one green while breaking the gate as a whole fails here:
 * the checker's ``0``/``1``/``2`` exit codes are asserted through that real scaled chain,
   which is what the smoke recipe's ``exit $rc`` turns into make's own result, so a black
   ROM is a ticket failure (1), not an environment failure (2);
+* the reference comparison the smoke recipe wires -- ``compare`` under the Makefile's own
+  metric and fuzz -- is replayed here on synthetic fixture pairs (no emulator): an
+  identical pair passes at AE 0, and a pair differing beyond the fuzz fails and writes
+  the diff image the gate keeps only on failure;
 * the checker's ``TEXT_REGION_EXCLUDE`` box is asserted to cover the coordinates every
   ``rdpq_text_printf`` call in rom/main.c draws at, and to be a strict subset of the
   picture, so the frame-time text is excluded from the count yet a real star field still
   has black sky left to be counted -- the US-5 rule that text alone cannot pass.
 
 Run with `python3 -m pytest -q tests/test_smoke_gate_integration.py` or as part of
-`make test`.  The pipeline tests skip cleanly when ImageMagick's ``convert`` is absent.
+`make test`.  The pipeline tests skip cleanly when ImageMagick's ``convert`` or
+``compare`` is absent.
 """
 
 from __future__ import annotations
@@ -50,6 +55,14 @@ FIXTURE_ROOT = ROOT / "build" / "smoke_gate_fixtures"
 
 CONVERT = shutil.which("convert")
 _NEEDS_CONVERT = CONVERT is None
+
+COMPARE = shutil.which("compare")
+_NEEDS_COMPARE = COMPARE is None
+
+# Small synthetic reference/scene pair fixtures for the compare replay below.  The patched
+# frame covers over a third of the pixels in maximum-contrast white on black, so its AE
+# count cannot be absorbed by the recipe's fuzz under any plausible calibration.
+COMPARE_W, COMPARE_H = 64, 48
 
 # The chrome-free render-surface geometry a real `make smoke` run measures with xwininfo and
 # crops with `convert -crop`.  These are the operator's observed values, standing in for
@@ -227,6 +240,83 @@ def test_checker_exit_codes_survive_the_real_scaling_chain() -> None:
     assert checker.main(["--image", str(good)]) == 0
     assert checker.main(["--image", str(black)]) == 1
     assert checker.main(["--image", str(missing)]) == 2
+
+
+def _compare_metric_and_fuzz() -> tuple[str, str]:
+    """The recipe's own compare flags: ``-metric M -fuzz $(VAR)%``, with VAR resolved.
+
+    Reading the flags out of the Makefile is what ties these behavioural runs to the
+    gate's real configuration: if the recipe changes metric or fuzz, the fixtures are
+    replayed under the new pair and the verdicts below must still hold.
+    """
+    text = _read("Makefile")
+    match = re.search(r"compare -metric (\S+) -fuzz \$\((\w+)\)%", text)
+    assert match is not None, "the smoke recipe has no `compare -metric M -fuzz $(VAR)%` step"
+    assignment = re.search(rf"^{match.group(2)}\s*:=\s*(\S+)\s*$", text, re.M)
+    assert assignment is not None, f"{match.group(2)} is not assigned in the Makefile"
+    return match.group(1), assignment.group(1)
+
+
+def _build_compare_pair(name: str) -> tuple[Path, Path]:
+    """A black reference frame and the same frame patched white over a third of it."""
+    FIXTURE_ROOT.mkdir(parents=True, exist_ok=True)
+    reference = FIXTURE_ROOT / f"{name}_reference.png"
+    scene = FIXTURE_ROOT / f"{name}_scene.png"
+    _run_convert("-size", f"{COMPARE_W}x{COMPARE_H}", "xc:black", str(reference))
+    _run_convert("-size", f"{COMPARE_W}x{COMPARE_H}", "xc:black",
+                 "-fill", "#ffffff",
+                 "-draw", f"rectangle {COMPARE_W // 8},{COMPARE_H // 8} "
+                          f"{COMPARE_W * 3 // 4},{COMPARE_H * 3 // 4}",
+                 str(scene))
+    return reference, scene
+
+
+def _run_compare(reference: Path, scene: Path, diff: Path) -> subprocess.CompletedProcess:
+    """The recipe's compare invocation against the fixtures, diff path included."""
+    assert COMPARE is not None
+    metric, fuzz = _compare_metric_and_fuzz()
+    return subprocess.run(
+        [COMPARE, "-metric", metric, "-fuzz", f"{fuzz}%",
+         str(reference), str(scene), str(diff)],
+        capture_output=True, text=True,
+    )
+
+
+@pytest.mark.skipif(_NEEDS_CONVERT or _NEEDS_COMPARE,
+                    reason="ImageMagick convert or compare is not installed")
+def test_reference_compare_passes_an_identical_pair() -> None:
+    """The gate's pass path: AE 0 under the recipe's fuzz.
+
+    The recipe deletes the diff image on this path itself (`rm -f` on pass); whether
+    compare happens to write one for identical input is an ImageMagick detail, so only
+    the exit code and the count are asserted here.
+    """
+    reference, _scene = _build_compare_pair("cmp_identical")
+    copy = FIXTURE_ROOT / "cmp_identical_scene_copy.png"
+    shutil.copyfile(reference, copy)
+    diff = FIXTURE_ROOT / "cmp_identical_diff.png"
+    diff.unlink(missing_ok=True)
+    proc = _run_compare(reference, copy, diff)
+    output = f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert proc.returncode == 0, f"an identical pair did not pass: {output}"
+    assert proc.stderr.strip() == "0", f"the AE count is not 0: {output}"
+
+
+@pytest.mark.skipif(_NEEDS_CONVERT or _NEEDS_COMPARE,
+                    reason="ImageMagick convert or compare is not installed")
+def test_reference_compare_fails_a_pair_beyond_the_fuzz_and_writes_its_diff() -> None:
+    """The gate's fail path: the mismatch exit, a positive AE count, and the kept diff."""
+    reference, scene = _build_compare_pair("cmp_drift")
+    diff = FIXTURE_ROOT / "cmp_drift_diff.png"
+    diff.unlink(missing_ok=True)
+    proc = _run_compare(reference, scene, diff)
+    output = f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert proc.returncode == 1, (
+        f"a pair beyond the fuzz did not fail with compare's mismatch exit: {output}"
+    )
+    count = proc.stderr.strip()
+    assert count.isdigit() and int(count) > 0, f"the AE count is not a positive number: {output}"
+    assert diff.exists(), f"the failing comparison did not write its diff image: {output}"
 
 
 def test_text_region_excludes_rom_text_but_keeps_star_sky() -> None:

@@ -139,3 +139,50 @@ counted-pixel contribution (its rows recolour to a luma under `BLACK_LUMINANCE_M
 and the moved readouts' +218 lit outside the box, +227 inside and +0.0032 non-black
 fraction (the README's title-safe section).  None of the three widened the box or
 lowered the ceiling.
+
+## The four smoke references and the AE ceiling, as measured at N64P-17
+
+The gate compares every scene against a committed 320x240 reference
+(`tests/references/scene0.png` .. `scene3.png`).  The references and the
+`SMOKE_MAX_DIFF_PIXELS` ceiling both come from measurement, not from guesswork: 17
+captures of the four fixed scenes (scene 0 five times, scenes 1-3 four times) ran the
+gate's own chain -- `make -C rom SMOKE_SCENE=n`, ares under Xvfb `:99`, the
+`xwininfo`-derived crop (768x576+236+177 on this machine), `import -window root`,
+`convert -filter point -resize 320x240!` -- and the 28 pairwise
+`compare -metric AE -fuzz 6%` counts between same-scene captures are the table below.
+The scene column the table states is the one `rom/main.c`'s `g_smoke_scenes` row and
+`tests/oracle.py` over `data/de421.bsp` agree on; the bodies column names what the
+oracle places above the geometric horizon at Beacon at that instant, with the screen
+position the rung-0 gnomonic projection puts an in-view body at.
+
+| scene | instant (UTC) | view az/alt | rung | label tier | bodies above the horizon (oracle alt/az) | pairwise AE at 6% fuzz |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | 2026-11-29T03:00:00Z | 180 / 30 | 0 (90 deg) | all | Moon +9.3 / 73.5 (off-screen), Saturn +40.8 / 222.3 at (260, 57) | 6 pairs 0, 4 pairs 296; max 296 |
+| 1 | 2026-11-29T03:00:00Z | 180 / 30 | 0 (90 deg) | bodies | same as scene 0 | 6 pairs 0; max 0 |
+| 2 | 2026-11-30T09:00:00Z | 180 / 30 | 0 (90 deg) | bodies | Moon +55.9 / 145.2 at (97, 12), Mars +54.5 / 136.3 at (77, 5), Jupiter +57.4 / 144.1 at (97, 5), Venus +4.2 / 106.4 (off-screen left); Sun -33.4 below | 3 pairs 0, 3 pairs 298; max 298 |
+| 3 | 2026-11-29T03:00:00Z | 180 / 2 | 0 (90 deg) | all | Moon +9.3 / 73.5 and Saturn +40.8 / 222.3, both off-screen at this view; horizon line at row ~128 | 6 pairs 0; max 0 |
+
+Every nonzero pair is exactly 296 or 298 pixels and its diff bounding boxes stay inside
+one text row -- the frame-time readout, the `"%.1f"` of ares' wall-clock `delta_time`,
+observed as 16.7 and 33.4 ms on this machine.  That line is the only per-run variable a
+fixed-source boot has: the sky, the horizon and the labels are run-for-run identical
+(every identical-readout pair compares 0), the date line never moves because a run on
+the fixed fallback has no hardware clock to poll, and scenes 1-3, whose captures all
+landed on the same reading, compare 0 everywhere.  A differing glyph cell in that line
+costs about 99 pixels at 6% fuzz (296 and 298 over the three cells that change between
+"33.4" and "16.7"), and the widest plausible pair of `"%.1f"` readings -- a
+four-character reading against a five-character one, five cells changing -- bounds an
+unmeasured capture at about 495 pixels.
+
+Decision: `SMOKE_MAX_DIFF_PIXELS` is 1000 -- about twice the bound on the widest
+unmeasured readout pair and about 3.4x the largest measured spread (298) -- so a host
+whose frame timing lands the readout on a reading none of the 17 captures happened to
+show still passes, while a real picture regression, which moves far more than one text
+row, fails.  The derivation sits next to the constant in the root Makefile, and
+`tests/test_make_gate_smoke.py` pins the calibrated value.
+
+Decision: each scene's reference is the capture whose worst AE against its sibling
+captures is smallest (ties to the earliest run): scene 0 from the first run, scenes 1-3
+from the second.  The references are committed as captured -- no retouching, no
+re-encoding -- and are regenerated only deliberately, with the reason recorded in
+docs/DECISIONS.md.

@@ -420,6 +420,94 @@ static int g_label_tier = LABEL_TIER_ALL;
 #define ZOOM_STEP 0
 #endif
 
+/* The fixed smoke scene the ROM boots into, for measurement only
+ * (docs/specs/N64P-17-prd.yaml EPIC-1): the build knob rom/Makefile names
+ * SMOKE_SCENE (its own default 0, today's fixed night), fed to the console
+ * build as -DSMOKE_SCENE and read once at boot by smoke_scene_apply below,
+ * which seeds the opening view, the label tier and the applied instant from
+ * the selected row of g_smoke_scenes -- so `make smoke
+ * SMOKE_SCENE=<n>` (or `make -C rom SMOKE_SCENE=<n>`, or `make rom
+ * SMOKE_SCENE=<n>` from this repository's root, which hands the command-line
+ * variable down through $(MAKE) -C rom) boots the ROM straight into that
+ * scene's fixed picture with no controller press on an emulated console
+ * mid-capture.  The #ifndef fallback is for a compile that never saw
+ * rom/Makefile, exactly like ZOOM_STEP's above, so the default build carries
+ * scene 0 either way. */
+#ifndef SMOKE_SCENE
+#define SMOKE_SCENE 0
+#endif
+
+/* One fixed smoke scene: the instant the night is built at (the UTC calendar
+ * parts sky_time_build takes, the same shape as the SKY_* defines above), the
+ * opening look direction, and the label tier the frame opens on -- the three
+ * things smoke_scene_apply seeds.  The zoom rung and the line state ride along
+ * as the nominal values every row opens on, rung 0 and lines on, which boot's
+ * ZOOM_STEP line and the LINES_DEFAULT initialiser already supply and which are
+ * pinned to exactly one boot write each, so the scene matches them rather than
+ * rewriting them; they are here so a row states the whole opening picture and a
+ * future scene that needed a different rung or lines-off would have a field to
+ * change.  Compile-time constants only -- no wall clock, no random state, no
+ * controller input (docs/specs/N64P-17-prd.yaml's architecture constraint) --
+ * and the time speed is not a field: every scene runs on the live-time rung the
+ * session opens at, and the site is always SKY_OBSERVER_BEACON. */
+struct smoke_scene {
+    int year;
+    int month;
+    int day;
+    int hour;
+    int minute;
+    int second;
+    float azimuth_degrees;
+    float altitude_degrees;
+    int zoom_rung;
+    int lines_on;
+    int label_tier;
+};
+
+/* The four scenes docs/specs/N64P-17-prd.yaml EPIC-1 names, in the order the
+ * knob selects them:
+ *
+ * 0. today's fixed night -- the SKY_* instant above, the opening view
+ *    (azimuth 180, altitude 30), the widest rung, the lines on and every
+ *    label: the picture the ROM shipped with, so the default build boots the
+ *    ROM it always booted;
+ * 1. the same instant and view, but the bodies-only label tier, so the seven
+ *    body labels are the dominant text against the star field;
+ * 2. a distinct instant -- 2026-11-30T09:00:00Z, chosen so the bodies sit above
+ *    the geometric horizon at Beacon per tests/oracle.py: the Moon, Mars and
+ *    Jupiter land inside the opening view (Moon 55.9 deg at azimuth 145.2,
+ *    Mars 54.5 at 136.4, Jupiter 57.4 at 144.1) and Venus is up just off its
+ *    left edge (4.2 at 106.4), while Mercury (-17.4) and Saturn (-22.7) are
+ *    under the horizon -- with the bodies-only tier, so the solar-system bodies
+ *    and their labels are the scene.  The Sun is below the horizon here
+ *    (-33.4 deg, astronomical night) on purpose: the statistical gate measures a
+ *    night sky, and a Sun-up instant fills the frame with the day colour
+ *    starfield_twilight_rgb returns, which no threshold the gate may keep can
+ *    pass (docs/DECISIONS.md records the departure from the PRD's
+ *    Sun-above-the-horizon wording for this scene);
+ * 3. the fixed night at altitude 2 on the widest rung, so the altitude-0
+ *    horizon line and the compass letters it carries fill the frame.
+ *
+ * Scenes 0, 1 and 3 name the SKY_* instant rather than restating it, so the
+ * fixed night is one decision in one place; scene 2's instant is the only
+ * literal, and it is the instant the oracle check above validated. */
+static const struct smoke_scene g_smoke_scenes[] = {
+    { SKY_YEAR, SKY_MONTH, SKY_DAY, SKY_HOUR, SKY_MINUTE, SKY_SECOND,
+      180.0f, 30.0f, 0, 1, LABEL_TIER_ALL },
+    { SKY_YEAR, SKY_MONTH, SKY_DAY, SKY_HOUR, SKY_MINUTE, SKY_SECOND,
+      180.0f, 30.0f, 0, 1, LABEL_TIER_BODIES },
+    { 2026, 11, 30, 9, 0, 0,
+      180.0f, 30.0f, 0, 1, LABEL_TIER_BODIES },
+    { SKY_YEAR, SKY_MONTH, SKY_DAY, SKY_HOUR, SKY_MINUTE, SKY_SECOND,
+      180.0f, 2.0f, 0, 1, LABEL_TIER_ALL },
+};
+
+/* The knob selects a row of the table above, so a value outside 0..3 is a
+ * build mistake rather than a runtime clamp: the same compile-time trap the
+ * record-size checks above are, and the message names the knob. */
+_Static_assert(SMOKE_SCENE >= 0 && SMOKE_SCENE <= 3,
+               "SMOKE_SCENE selects a row of g_smoke_scenes, which holds scenes 0..3");
+
 /* The ladder rung the session is at: the build knob's value the session opens
  * on, and the rung the R/L shoulder control in the frame loop steps with
  * skytime_speed_index_step (src/sky/sky.h) -- one press is one rung, clamped
@@ -999,6 +1087,7 @@ static struct star_screen g_compass_screen[8] __attribute__((aligned(8)));
 #define STAGE_LOG_DISC "stage: disc geometry"
 #define STAGE_LOG_LABELS "stage: labels anchored"
 #define STAGE_LOG_TIME "stage: time source"
+#define STAGE_LOG_SCENE "stage: smoke scene"
 #define STAGE_LOG_RECOMPUTE "stage: sky recomputed"
 #define STAGE_LOG_SET_TIME "stage: set time"
 #define STAGE_LOG_TONIGHT "stage: tonight"
@@ -1618,6 +1707,100 @@ static void time_source_boot(void)
            g_applied_local.year, g_applied_local.month, g_applied_local.day,
            g_applied_local.hour, g_applied_local.minute, g_applied_local.second,
            g_applied_offset_hours, g_applied_dst);
+}
+
+/* The smoke scene the build selected, applied once at boot before the night is
+ * computed (docs/specs/N64P-17-prd.yaml EPIC-1): the selected row of
+ * g_smoke_scenes seeds the opening look direction, the label tier and the
+ * applied instant, so `make smoke SMOKE_SCENE=<n>` -- or the knob on the rom
+ * build -- boots the ROM straight into that scene's fixed picture with no
+ * controller press mid-capture.  The zoom rung and the line state are not
+ * rewritten here: every smoke row opens on rung 0 with the lines on, which
+ * boot's ZOOM_STEP line and the LINES_DEFAULT initialiser already supply, and
+ * both are pinned to exactly one boot write, so the row carries them as the
+ * nominal values it matches rather than a second write of its own.
+ *
+ * The instant is rebuilt through the library's UTC entry points -- the same
+ * downstream chain sky_time_build runs inside, skytime_jd_from_utc to the
+ * centuries against the J2000 epoch sky.h documents and the two sidereal
+ * angles downcast to float where the per-body layers read them -- so the scene
+ * is built at exactly the instant the oracle validated, with no session offset
+ * and no wall clock.  The readout follows it through readout_local_refresh,
+ * the same refresh the RTC path runs above.
+ *
+ * The fixed-source flag goes to 0 and the scrub flag to 1: the scene is the
+ * applied instant, not the RTC fallback, and the clock poll must not run -- a
+ * run on the emulated console starts the software clock at its 1996 epoch, and
+ * a poll reading it would replace the scene's instant with a year the library
+ * calendar cannot hold.  The stamp opens on the scene's own minute, the same
+ * contract time_source_boot keeps for the reading it applies. */
+static void smoke_scene_apply(void)
+{
+    const struct smoke_scene *scene = &g_smoke_scenes[SMOKE_SCENE];
+    double jd = skytime_jd_from_utc(scene->year, scene->month, scene->day,
+                                    scene->hour, scene->minute, scene->second); /* double: JD spacing at 2.4e6 */
+    double gmst = skytime_gmst_hours(jd); /* double: wrap before the GMST/LST downcast */
+
+    /* The opening look direction is reached through the stick's own helper -- the
+     * one aim path the look-direction gate allows at boot -- from the pinned
+     * g_view initialiser (azimuth 180, altitude 30): a delta of zero for the
+     * scenes that open there, and scene 3's altitude-2 view is the -28 delta that
+     * helper clamps into [0, 90] like every other aim.  The field of view and the
+     * line state are not the scene's to write: boot's ZOOM_STEP line and the
+     * LINES_DEFAULT initialiser already supply the rung 0 and lines-on every smoke
+     * row uses, and both are pinned to exactly one boot write, so the scene meets
+     * them by matching them and never by rewriting them. */
+    starfield_apply_view(scene->azimuth_degrees - g_view.azimuth_degrees,
+                         scene->altitude_degrees - g_view.altitude_degrees,
+                         &g_view);
+
+    /* The label tier the frame opens on -- the one piece of draw state the scene
+     * does write, because no boot knob carries it and no gate counts its writes
+     * outside the frame loop. */
+    g_label_tier = scene->label_tier;
+
+    /* The applied instant: the scene's calendar fields, the DST state the
+     * library's own rule answers for that date, and the zero offset that
+     * instant is built with -- the same shape time_source_boot's fixed
+     * fallback holds, so the readout line names the scene's own date, time and
+     * offset. */
+    g_applied_local.year = scene->year;
+    g_applied_local.month = scene->month;
+    g_applied_local.day = scene->day;
+    g_applied_local.hour = scene->hour;
+    g_applied_local.minute = scene->minute;
+    g_applied_local.second = scene->second;
+    g_applied_dst = (sky_us_eastern_offset_hours(&g_applied_local) == SKY_DST_OFFSET_HOURS);
+    g_applied_offset_hours = 0.0f;
+
+    /* The night is built at the scene's instant through the chain above. */
+    g_time.jd = jd;
+    g_time.t_centuries = skytime_julian_centuries(jd, SKYTIME_J2000_EPOCH_JD);
+    g_time.gmst_hours = (float)gmst;
+    g_time.lst_hours = (float)skytime_lst_hours(gmst,
+                                      SKY_OBSERVER_BEACON.longitude_degrees);
+
+    /* The scene is the applied instant, not the RTC fallback, and the clock
+     * poll must not replace it. */
+    g_fixed_source = 0;
+    g_scrubbed = 1;
+    g_sky_stamp = sky_jd_minute_key(jd);
+
+    /* The readout's civil reading follows the applied instant. */
+    readout_local_refresh();
+
+    /* The line names the scene, the instant and the view it opens at, and the
+     * rung and the line state the row states -- the nominal values every row
+     * matches the boot ZOOM_STEP line and the LINES_DEFAULT initialiser with,
+     * and the only ones this function may name: tests/test_rom_source.py caps
+     * g_lines_on's names and tests/test_zoom_knob.py caps ZOOM_STEP's, so a
+     * live read of either would widen another ticket's gate. */
+    debugf("%s: scene=%d instant=%04d-%02d-%02d %02d:%02d:%02d "
+           "view=az%.0f/alt%.0f rung=%d lines=%d tier=%d\n",
+           STAGE_LOG_SCENE, SMOKE_SCENE,
+           scene->year, scene->month, scene->day, scene->hour, scene->minute,
+           scene->second, scene->azimuth_degrees, scene->altitude_degrees,
+           scene->zoom_rung, scene->lines_on, scene->label_tier);
 }
 
 /* ---------------------------------------------------------------------------
@@ -4228,6 +4411,12 @@ int main(void)
      * in sky_precompute's fixed-source branch, from the SKY_* defines, and the
      * readout line the frame loop prints carries whatever this resolved. */
     time_source_boot();
+
+    /* The smoke scene the build selected, applied once here -- after the time
+     * source resolved and before the night is computed -- so the opening view,
+     * label tier and applied instant are the scene's own before the first frame
+     * (docs/specs/N64P-17-prd.yaml EPIC-1). */
+    smoke_scene_apply();
 
     /* The DE421 JD bounds, computed once at boot from skytime_jd_from_utc
      * (docs/specs/N64P-8-prd.yaml's US-1: "the DE421 JD bounds come from

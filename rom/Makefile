@@ -112,6 +112,28 @@ CFLAGS += -DSKY_TIME_SPEED_DEFAULT=$(TIME_SPEED)
 ZOOM_STEP ?= 0
 CFLAGS += -DZOOM_STEP=$(ZOOM_STEP)
 
+# The fixed smoke scene the ROM boots into, for measurement only
+# (docs/specs/N64P-17-prd.yaml EPIC-1): the row index 0..3 of rom/main.c's
+# g_smoke_scenes selects the instant, opening view and label tier the session
+# boots at -- 0 = today's fixed night (the picture the ROM shipped
+# with), 1 = the same instant and view on the bodies-only label tier, 2 = a
+# distinct night instant on the bodies-only tier with the bodies that scene
+# names above the horizon (Moon, Mars and Jupiter in the opening view, Venus up
+# just off its left edge), the Sun below the horizon on purpose because the
+# statistical smoke gate measures a night sky (docs/DECISIONS.md records the
+# departure from the PRD's Sun-above-the-horizon wording for this scene),
+# 3 = the fixed night at altitude 2 on the widest rung so the horizon and
+# compass fill the frame -- and `make smoke SMOKE_SCENE=<row>` (or
+# `make -C rom SMOKE_SCENE=<row>`, or `make rom SMOKE_SCENE=<row>` from this
+# repository's root, which hands the command-line variable down through
+# $(MAKE) -C rom) boots the ROM straight into that scene with no controller
+# press on an emulated console mid-capture.  The default is 0, the scene the
+# ROM already booted, so `make rom` builds the ROM it always built.  Like the
+# knobs above it travels in CFLAGS rather than in a recipe, where n64.mk's
+# %.z64 rule would miss it.
+SMOKE_SCENE ?= 0
+CFLAGS += -DSMOKE_SCENE=$(SMOKE_SCENE)
+
 # rom/main.c reports its startup stages with debugf, which debug.h turns into the
 # no-op macro only when NDEBUG is defined.  n64.mk's console flags are
 # -DN64 -O2 -Wall -Werror (n64.mk:84) and no -DNDEBUG, and this file adds no
@@ -181,11 +203,23 @@ $(BUILD_DIR)/zoom_step.flags: FORCE
 	printf 'ZOOM_STEP=%s\n' '$(ZOOM_STEP)' > $@.new; \
 	if cmp -s $@ $@.new 2>/dev/null; then rm -f $@.new; else mv $@.new $@; fi
 
+# The same arrangement for the smoke-scene knob: without it, `make rom SMOKE_SCENE=2`
+# straight after a default build would find every $(BUILD_DIR)/%.o up to date,
+# relink the objects compiled with -DSMOKE_SCENE=0 and call the result a scene-2 ROM.
+# One stamp per knob, like the five above rather than one file holding all six values,
+# so a build that changes only one knob rebuilds because of the stamp that changed and
+# leaves the other stamps' contents alone.
+$(BUILD_DIR)/smoke_scene.flags: FORCE
+	@mkdir -p $(BUILD_DIR); \
+	printf 'SMOKE_SCENE=%s\n' '$(SMOKE_SCENE)' > $@.new; \
+	if cmp -s $@ $@.new 2>/dev/null; then rm -f $@.new; else mv $@.new $@; fi
+
 $(obj): $(BUILD_DIR)/sim_pan.flags
 $(obj): $(BUILD_DIR)/lines.flags
 $(obj): $(BUILD_DIR)/utc_offset.flags
 $(obj): $(BUILD_DIR)/time_speed.flags
 $(obj): $(BUILD_DIR)/zoom_step.flags
+$(obj): $(BUILD_DIR)/smoke_scene.flags
 
 $(BUILD_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)

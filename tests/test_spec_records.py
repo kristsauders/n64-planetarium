@@ -34,7 +34,7 @@ TICKET_ARTIFACTS = ROOT / ".ticket"
 # The recorded tickets: the index rows and the spec copies must move together.
 RECORDED_TICKETS = (
     "N64P-3", "N64P-4", "N64P-9", "N64P-5", "N64P-13", "N64P-10", "N64P-6", "N64P-7",
-    "N64P-8", "N64P-11", "N64P-12"
+    "N64P-8", "N64P-11", "N64P-12", "N64P-17"
 )
 
 # The one-sentence summary each index row carries, as approved for that ticket.
@@ -96,6 +96,13 @@ EXPECTED_SUMMARY = {
         "to 10 deg horizontal), drives every cached table and the pan rate from the "
         "selected rung, and documents and measures the result."
     ),
+    "N64P-17": (
+        "Adds a SMOKE_SCENE build-time knob selecting four fixed scenes (star field, "
+        "constellation lines and labels, Sun/Moon/planets, horizon/compass), makes "
+        "make smoke boot each in ares and compare the capture against a committed "
+        "320x240 reference PNG at a stated tolerance with a diff image on failure, "
+        "and records the reference set and its regeneration discipline."
+    ),
 }
 
 # The title each index row carries for its ticket.
@@ -111,6 +118,7 @@ EXPECTED_TITLE = {
     "N64P-8": "Time flow, twilight and moon phases",
     "N64P-11": "Horizon and compass markers",
     "N64P-12": "Zoom",
+    "N64P-17": "Emulator gate: reference screenshots for fixed scenes",
 }
 
 # SHA-256 of every committed spec copy, taken from the `.ticket/` artifacts at
@@ -138,6 +146,8 @@ RECORDED_SHA256 = {
     "N64P-11-interview.yaml": "cbf646ce2b6562ba11e19d068b5a3bea939961136554dbe2ada63a9b251d2aa2",
     "N64P-12-prd.yaml": "8c0604e5ccd0b9e7f311d28cc241a2e575f1455a442e37b3afdedb3ae918b1c2",
     "N64P-12-interview.yaml": "4a19b49b1dad78df5f5dc34d58cd87c6b8ac5ebc590add37b8c4279cd842eb12",
+    "N64P-17-prd.yaml": "885a5d16d806f2eda89e21db9baa5e7682a677d7b4d9890959c8cfbcee55f1ab",
+    "N64P-17-interview.yaml": "587ad484c81e002c45d9a261c99b28a2f08eb523ded7db24274a11e021cd3a71",
 }
 
 TICKET_ID_RE = re.compile(r"N64P-\d+")

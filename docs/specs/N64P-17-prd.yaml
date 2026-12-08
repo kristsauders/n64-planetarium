@@ -1,0 +1,477 @@
+schema_version: 1
+ticket_id: N64P-17
+artifact: prd
+status: approved
+source_interview:
+  content_sha256: 587ad484c81e002c45d9a261c99b28a2f08eb523ded7db24274a11e021cd3a71
+product:
+  problem_statement: >-
+    `make smoke` proves only that one frame of one fixed view is mostly black sky with enough lit pixels, so a display
+    regression that moves stars, drops constellation lines, mislabels bodies or skews the horizon/compass still passes.
+    This ticket makes the emulator the main end-to-end test: the ROM boots into build-time-selected fixed scenes, each
+    rendered in ares and compared against a committed reference PNG with a stated ImageMagick tolerance, keeping the
+    existing statistical checks and the Vulkan environment exit.
+  target_users:
+    - >-
+      The agent implementing any change under rom/ or src/render/, which needs one command that proves the picture is
+      unchanged.
+    - Reviewers of display changes, who need a named failing scene plus a diff image rather than a passing pixel count.
+    - The operator, who gets a known-good console build and an auditable reference set.
+scope:
+  in_scope:
+    - >-
+      A SMOKE_SCENE build knob in rom/main.c + rom/Makefile selecting 4 fixed scenes (star field, constellation lines
+      and labels, Sun/Moon/planets, horizon/compass), each with its own instant, view direction and zoom rung.
+    - >-
+      `make smoke` iterating all 4 scenes: build per scene, boot in ares under Xvfb, capture and crop as today, compare
+      with the committed reference PNG using ImageMagick compare at a stated tolerance.
+    - >-
+      Committed reference PNGs, one per scene, small, plus a generation record in docs/MEASUREMENTS.md describing the
+      by-eye check against tests/oracle.py positions for that scene.
+    - >-
+      On comparison failure: write the compare diff image under build/ and name the failing scene; keep the statistical
+      checker and the exit-2 Vulkan/tool guards.
+    - Host-side tests pinning the new gate structure and exercising the compare/tolerance path without a display.
+    - Updating tests/test_make_gate_smoke.py for compare in SMOKE_TOOLS and the new named constants.
+    - >-
+      AGENTS.md: make smoke is required for any change under rom/ or src/render/; references are regenerated only
+      deliberately, with the reason recorded in docs/DECISIONS.md.
+    - >-
+      One demonstration, in this ticket's review record only, that a deliberate one-line change to a display path makes
+      the gate fail.
+  out_of_scope:
+    - A permanent regression test built from that deliberate one-line display change.
+    - Adding smoke as a prerequisite of make test, or any CI/network work.
+    - More than 4 scenes or more than one reference per scene.
+    - Changing the 320x240 target, the xwininfo-derived crop, or the checker's existing thresholds.
+    - Reference regeneration as a side effect of a failing gate.
+technical_requirements:
+  architecture_constraints:
+    - >-
+      Decision: SMOKE_SCENE is a #ifndef SMOKE_SCENE / #define SMOKE_SCENE 0 block in rom/main.c plus SMOKE_SCENE ?= 0
+      and CFLAGS += -DSMOKE_SCENE=$(SMOKE_SCENE) in rom/Makefile, mirroring LINES/UTC_OFFSET/TIME_SPEED/ZOOM_STEP
+      (rom/Makefile:69-113); default 0 reproduces today's ROM so `make rom` builds what it always built.
+    - >-
+      Decision: SMOKE_SCENE gets its own stamp file rom/build/smoke_scene.flags in the existing one-stamp-per-knob form
+      (rom/Makefile:136-188) and joins the $(obj) prerequisites, so a scene change forces a recompile.
+    - >-
+      Decision: scene 0 is today's fixed night (SKY_YEAR 2026 / SKY_MONTH 11 / SKY_DAY 29, azimuth 180, altitude 30,
+      ZOOM_STEP 0, lines on, LABEL_TIER_ALL); scene 1 is the same instant/view but LABEL_TIER_BODIES so constellation
+      lines and labels are the dominant content against a star field; scene 2 picks a distinct instant (validated
+      against tests/oracle.py so Sun/Moon/planets are above the horizon) with LABEL_TIER_BODIES; scene 3 opens at
+      altitude near 0 on the wide rung so the horizon line and eight compass letters fill the frame.
+    - >-
+      Scene data is compile-time constants only: no wall clock, no random state, no controller input before capture.
+      Time speed stays rung 0 for every scene. The site is always SKY_OBSERVER_BEACON.
+    - >-
+      smoke stays a root-Makefile target reaching the console build only through $(MAKE) -C rom plus the existing
+      staging (Makefile:558-565); no ROM link flags appear in a root recipe. smoke is never a prerequisite of test.
+    - >-
+      Decision: Xvfb is started once per smoke run; each scene iteration re-runs $(MAKE) -C rom SMOKE_SCENE=n, starts
+      ares, settles, captures, crops, resizes to 320x240, compares, then kills ares. Per-scene ceiling stays
+      SMOKE_TIMEOUT_SECONDS (90 s); the whole run's ceiling is SMOKE_TIMEOUT_SECONDS times the scene count, enforced by
+      the existing remaining() helper reset per scene.
+    - >-
+      Decision: per-scene captures go to build/smoke_scene<n>.png; build/smoke.png remains as an alias for scene 0's
+      capture so existing docs and habits keep working.
+    - >-
+      Decision: references live in tests/references/scene0.png .. scene3.png (320x240 PNGs); .gitignore has no blanket
+      *.png rule, so nothing needs a gitignore change.
+    - On-console math stays single precision (float, sinf/cosf); no new render-layer APIs are introduced.
+  data_model:
+    - >-
+      tests/references/scene0.png .. scene3.png: committed 320x240 references, one per scene, generated from the current
+      ROM through the same crop/point-resize chain as a capture.
+    - >-
+      build/smoke_scene<n>.png: per-scene capture; build/smoke_scene<n>_diff.png: ImageMagick compare output written
+      only on failure.
+    - >-
+      Decision: new root-Makefile named constants: SMOKE_SCENES (scene numbers 0 1 2 3), SMOKE_REFERENCE_DIR
+      (tests/references), SMOKE_DIFF_FUZZ (6), SMOKE_MAX_DIFF_PIXELS (single per-scene ceiling, calibrated at generation
+      time with a one-line derivation). Named constants in the check_screenshot.py convention.
+    - >-
+      Decision: comparison metric is `compare -metric AE -fuzz <SMOKE_DIFF_FUZZ>%` against the reference, with the
+      differing-pixel count compared to SMOKE_MAX_DIFF_PIXELS; AE plus fuzz is used instead of RMSE because it gives an
+      interpretable pixel budget for a star field.
+    - >-
+      docs/MEASUREMENTS.md gains a N64P-17 section: per scene the fixed instant, view, zoom rung, label tier, the bodies
+      oracle.py places above the horizon, measured AE counts, and the chosen SMOKE_MAX_DIFF_PIXELS.
+    - >-
+      docs/DECISIONS.md gains the reference-regeneration policy entry and later gains one entry per deliberate
+      regeneration.
+  api_contracts:
+    - >-
+      make smoke exit codes unchanged: 0 all scenes pass; 1 a reference comparison or checker failure; 2 environment
+      (missing tool, no window, no Vulkan RDP, timeout).
+    - >-
+      Failure output names the scene, the measured differing-pixel count, the tolerance constant, and the diff-image
+      path.
+    - >-
+      rom/Makefile accepts SMOKE_SCENE=n on its own command line and from $(MAKE) -C rom SMOKE_SCENE=n, in the same way
+      LINES/ZOOM_STEP already do.
+    - tools/check_screenshot.py keeps its current CLI and exit codes and is still called for every scene.
+  security_constraints:
+    - No target reaches the network; the gate reads repository files and target outputs only.
+    - ares and Xvfb output stays under build/.
+  performance_constraints:
+    - >-
+      Decision: per-scene timing constants reused unchanged (SMOKE_WAIT_SECONDS 20, SMOKE_WINDOW_TIMEOUT_SECONDS 30,
+      SMOKE_TIMEOUT_SECONDS 90 per scene); the gate does 4 builds and 4 boots, so make smoke legitimately takes several
+      times as long as today and stays outside make test.
+    - 'Reference PNGs stay small: 4 committed 320x240 images total.'
+  reliability_constraints:
+    - ares and Xvfb are reaped on every exit path, including a per-scene comparison failure.
+    - '`compare` joins SMOKE_TOOLS so SMOKE_PROBE names it when absent, before anything starts.'
+    - The RDP/Vulkan guard runs per scene and still exits 2.
+    - 'The statistical checker stays: a reference-only gate is never the only signal.'
+    - >-
+      Decision: regeneration discipline is a rule, not a flag — the gate never writes references; a regeneration is an
+      explicit, separately documented act.
+    - >-
+      Decision: host compare tests skip gracefully when compare is absent from PATH, mirroring the existing
+      shutil.which("convert") + pytest.mark.skipif pattern in test_smoke_gate_integration.py.
+  error_handling_rules:
+    - 'Missing tool (now including compare): name it, exit 2, start nothing.'
+    - 'ares reports no RDP/Vulkan device: name the driver need, exit 2, do not blame the ROM.'
+    - >-
+      Reference file absent: fail with the missing path for that scene and exit 2, rather than treating it as a display
+      regression.
+    - >-
+      AE above SMOKE_MAX_DIFF_PIXELS: print scene id, measured count, threshold, diff path; continue to the next scene
+      before exiting 1 so one run reports every broken scene.
+    - Checker (statistical) failure keeps its existing exit 1 and measured-count report.
+  tooling_assumptions:
+    - >-
+      Already installed and probed, not assumed: ares, Xvfb, ImageMagick import/convert/compare, xwininfo, coreutils
+      timeout; N64_INST=/opt/libdragon; python3 3.11 with pytest, ruff, numpy, skyfield (no PIL).
+    - >-
+      Commands evidenced in this repository: make test (lint, vectors-check, python3 -m pytest -q tests, test-c), make
+      lint, make typecheck, make rom, make smoke, make clean.
+    - >-
+      Reference generation reuses the current capture chain (import -window root, xwininfo-derived crop, convert -filter
+      point -resize 320x240!).
+    - >-
+      Decision: no new tool is introduced; compare is the only added launcher and it ships with the ImageMagick the gate
+      uses.
+epics:
+  - id: EPIC-1
+    title: SMOKE_SCENE build knob with four fixed scenes
+    objective: >-
+      Let the ROM be built to boot directly into one of four deterministic scenes covering the star field, constellation
+      lines and labels, the Sun/Moon/planets, and the horizon/compass.
+    implementation_steps:
+      - >-
+        Add the SMOKE_SCENE ifndef block and a per-scene preset table in rom/main.c setting the SKY_* instant,
+        g_view.azimuth_degrees/altitude_degrees, the opening zoom rung via starfield_fov_degrees, g_lines_on and
+        g_label_tier.
+      - >-
+        Apply scene selection at boot where g_view.fov_degrees is written from starfield_fov_degrees(ZOOM_STEP) and
+        where g_applied_local is seeded.
+      - Add SMOKE_SCENE ?= 0, its CFLAGS line and its rom/build/smoke_scene.flags stamp to rom/Makefile.
+      - debugf the active scene id, instant and view at boot so a mismatch is diagnosable from build/ares_stdout.log.
+    user_stories:
+      - id: US-1
+        title: The ROM boots into a build-time-selected scene
+        acceptance_criteria:
+          - >-
+            With SMOKE_SCENE unset, the ROM opens exactly as today (2026-11-29 03:00 local Beacon, azimuth 180, altitude
+            30, rung 0, lines on, LABEL_TIER_ALL).
+          - >-
+            Each of SMOKE_SCENE=0..3 boots to its own fixed instant, view, zoom rung, lines state and label tier with no
+            controller input.
+          - >-
+            Scene 1 has lines on with LABEL_TIER_BODIES so labels are visible; scene 2 uses a distinct instant chosen
+            via tests/oracle.py so Sun/Moon/planets are above the horizon with LABEL_TIER_BODIES; scene 3 opens at
+            altitude near 0 so the horizon line and compass letters are prominent.
+          - No scene reads wall-clock time or random state; time speed rung is 0 for all four.
+          - make rom and make -C rom SMOKE_SCENE=2 both build.
+        implementation_steps:
+          - Define the four scene parameter sets as compile-time constants in one static table in rom/main.c.
+          - >-
+            Seed g_view, g_lines_on, g_label_tier and the applied local date from the selected row before the first
+            frame.
+          - Pass the rung through starfield_fov_degrees rather than hardcoding a fov value.
+          - Log the chosen scene with debugf for reading back from build/ares_stdout.log.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - rom
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - -C
+                - rom
+                - SMOKE_SCENE=2
+      - id: US-2
+        title: The scene knob rebuilds the ROM when it changes
+        acceptance_criteria:
+          - >-
+            `make -C rom SMOKE_SCENE=3` straight after a default build recompiles the sources rather than relinking the
+            previous objects.
+          - rom/build/smoke_scene.flags holds the value and is rewritten only when the value changed.
+          - SMOKE_SCENE reaches main.c as a compile-time macro via CFLAGS, not via a recipe, like the other five knobs.
+        implementation_steps:
+          - Add the stamp rule in the existing cmp -s form and list it among the $(obj) prerequisites.
+          - Extend the rom/Makefile comment block explaining the knob's measurement-only purpose.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - -C
+                - rom
+                - SMOKE_SCENE=1
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - -C
+                - rom
+                - SMOKE_SCENE=1
+  - id: EPIC-2
+    title: make smoke iterates the scenes and gates each against a reference
+    objective: One command renders every scene in ares and fails loudly, with a diff image, when a reference no longer matches.
+    implementation_steps:
+      - >-
+        Refactor the smoke recipe into a per-scene loop over SMOKE_SCENES, keeping the probe, trap, window poll, RDP
+        guard, crop derivation and resize.
+      - Run $(MAKE) -C rom SMOKE_SCENE=n inside the loop and write the capture to build/smoke_scene<n>.png.
+      - >-
+        Call the statistical checker and then compare against tests/references/scene<n>.png with -metric AE -fuzz
+        SMOKE_DIFF_FUZZ, writing build/smoke_scene<n>_diff.png.
+      - >-
+        Add compare to SMOKE_TOOLS and add the scene list, reference directory and tolerance constants near
+        Makefile:204-215.
+    user_stories:
+      - id: US-3
+        title: Every scene is rendered and checked in one smoke run
+        acceptance_criteria:
+          - >-
+            make smoke builds and boots four scene ROMs, captures and point-resizes each to 320x240, and runs
+            tools/check_screenshot.py on each.
+          - ares and Xvfb are reaped on every exit path; the run never leaks a child process.
+          - >-
+            The Vulkan/no-RDP guard and the missing-tool guard still exit 2 before the settle wait and capture, now
+            naming compare too.
+          - make test prerequisites remain lint and vectors-check; smoke is still not one of them.
+        implementation_steps:
+          - Keep Xvfb up for the whole run and restart ares per scene; poll xwininfo for the rom window as today.
+          - Derive the crop from xwininfo per scene; keep the largest unnamed child rule unchanged.
+          - Reset the remaining() helper per scene so each scene gets a fresh 90 s window.
+          - Report the scene id in each echo line so a log names which scene is on screen.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+      - id: US-4
+        title: A scene that no longer matches its reference fails the gate with a diff
+        acceptance_criteria:
+          - >-
+            compare is run per scene against tests/references/scene<n>.png at the stated fuzz and differing-pixel
+            tolerance.
+          - >-
+            On failure the gate writes build/smoke_scene<n>_diff.png, prints the scene id, the measured AE count and the
+            threshold, and exits 1.
+          - Remaining scenes are still evaluated in the same run before the gate exits.
+          - A missing reference file reports the missing path and exits 2 rather than reporting a display regression.
+          - Passing scenes print their measured AE count so tolerances stay visible.
+        implementation_steps:
+          - Capture compare's exit code and AE stderr output into shell variables per scene.
+          - Compare the count with SMOKE_MAX_DIFF_PIXELS in the recipe and accumulate the first nonzero verdict.
+          - Write the diff image only on failure to keep build/ clean on green runs.
+          - Keep build/smoke.png as an alias for scene 0 so existing docs keep working.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+  - id: EPIC-3
+    title: Reference set generation and the host-side comparison tests
+    objective: >-
+      Produce a small committed reference set from the current ROM, document how it was verified against the Python
+      reference model, and prove the comparison path in host tests that need no display.
+    implementation_steps:
+      - >-
+        Capture each scene from the current ROM with the existing chain and copy the 320x240 result to
+        tests/references/scene<n>.png.
+      - >-
+        Cross-check each scene by eye against positions tests/oracle.py computes for that scene's instant and the Beacon
+        observer, recording it in docs/MEASUREMENTS.md.
+      - Calibrate SMOKE_MAX_DIFF_PIXELS from repeated AE measurements of the same scene and record the derivation.
+      - >-
+        Extend tests/test_make_gate_smoke.py and tests/test_smoke_gate_integration.py for the new constants and the
+        compare path.
+    user_stories:
+      - id: US-5
+        title: References are committed and their verification is recorded
+        acceptance_criteria:
+          - Exactly four reference PNGs are committed under tests/references/, each 320x240, one per scene.
+          - >-
+            docs/MEASUREMENTS.md names each scene's fixed instant, view, rung, label tier, the bodies oracle.py puts
+            above the horizon, the measured AE counts and the chosen tolerance.
+          - 'docs/DECISIONS.md records the regeneration policy: deliberate only, reason recorded.'
+          - No ROM, build/ artifact or other binary is committed.
+        implementation_steps:
+          - >-
+            Regenerate scene by scene: make -C rom SMOKE_SCENE=n, boot, capture, crop, resize, copy to the reference
+            path.
+          - Run each scene twice and use the run-to-run spread to set the tolerance with headroom.
+          - Confirm the four references pass the gate from a clean build before recording anything as final.
+          - Write the MEASUREMENTS.md and DECISIONS.md sections in the existing table-plus-decision style.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+      - id: US-6
+        title: Host tests pin the new gate structure and the tolerance path
+        acceptance_criteria:
+          - The gate test's SMOKE_TOOLS includes compare and the new constants are pinned with their documented values.
+          - A guard run with compare removed from PATH exits nonzero, names compare, and starts no build or emulator.
+          - >-
+            The integration test runs compare on synthetic PNGs: an identical pair passes, a pair differing beyond the
+            tolerance fails, and the diff image is written; the test skips when compare is absent, mirroring the
+            existing convert skipif pattern.
+          - make test passes with no ares, no Xvfb and no display.
+        implementation_steps:
+          - >-
+            Extend tests/test_make_gate_smoke.py's SMOKE_CONSTANTS dict and tool tuple rather than adding a parallel
+            file.
+          - >-
+            Extend tests/test_smoke_gate_integration.py to generate PNG fixtures in build/ and invoke compare with the
+            Makefile's metric and fuzz, guarded by shutil.which("compare") + pytest.mark.skipif.
+          - Run make lint and make typecheck on any touched Python.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_make_gate_smoke.py
+                - tests/test_smoke_gate_integration.py
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - lint
+                - typecheck
+  - id: EPIC-4
+    title: Gate rules, documentation and the one-time sensitivity demonstration
+    objective: >-
+      Codify that make smoke is the required gate for display work, and show once that the reference gate actually
+      bites.
+    implementation_steps:
+      - Update AGENTS.md ares paragraph and Rules section with the two new rules.
+      - Update README.md smoke section and docs/PLAN.md done-means line to describe reference comparison as current.
+      - >-
+        Demonstrate in the review record: apply a one-line change to src/render/starfield.c, run make smoke, capture the
+        failing scene and diff path, revert.
+      - Record this ticket Decision items in docs/DECISIONS.md.
+    user_stories:
+      - id: US-7
+        title: AGENTS.md states the emulator gate and reference discipline
+        acceptance_criteria:
+          - >-
+            AGENTS.md says make smoke is required for any change under rom/ or src/render/, not merely for tickets that
+            touch the ROM.
+          - >-
+            AGENTS.md says references are regenerated only deliberately and each regeneration records its reason in
+            docs/DECISIONS.md.
+          - AGENTS.md still states that the Vulkan init failure is an environment gap exiting 2.
+          - 'README.md short smoke section matches the new behaviour: four scenes, references, tolerance, diff image.'
+        implementation_steps:
+          - Edit the ares bullet and add a Rules bullet, keeping AGENTS.md compact.
+          - Keep README.md short; put per-scene tolerance numbers in docs/MEASUREMENTS.md only.
+          - Amend docs/PLAN.md done-means line to require make smoke for rom/ and src/render/ changes.
+          - Add the N64P-17 Decision items to docs/DECISIONS.md.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+      - id: US-8
+        title: A deliberate one-line display change fails the gate, demonstrated once
+        acceptance_criteria:
+          - >-
+            A single-line edit to a display path in src/render/starfield.c makes make smoke report at least one failing
+            scene, write build/smoke_scene<n>_diff.png and exit 1.
+          - >-
+            The demonstration, the edited line, the failing scene and the diff path are written into this ticket review
+            record.
+          - The edit is reverted afterwards; no permanent test asserts it and no reference is regenerated for it.
+          - After the revert, make smoke passes again.
+        implementation_steps:
+          - >-
+            Choose one line on the shared display path (a magnitude scale, a colour or an offset in
+            src/render/starfield.c) and change it by an amount above the tolerance.
+          - Run make smoke and record the reported scene, AE count and diff path.
+          - Revert the line and rerun make smoke to confirm green.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+risks:
+  - >-
+    Live-time drift: the ROM advances the sky at 1x during the 20 s settle, so a capture's instant is only approximately
+    the scene's fixed instant. Decision: tolerate it with the fuzz and the differing-pixel budget rather than freeze
+    time; if a scene proves too sensitive, record it in docs/MEASUREMENTS.md and give it a wider budget.
+  - >-
+    Reference brittleness across ares versions was the stated reason N64P-4 deferred reference comparison. The tolerance
+    plus retained statistical checks and exit-2 guards are the mitigation; this PRD knowingly departs from that deferral
+    because the ticket asks for it.
+  - >-
+    ares first-frame shader-compile spikes and window-chrome geometry shifts (observed with lavapipe in
+    docs/MEASUREMENTS.md N64P-4 history) can perturb early captures; the 20 s settle and runtime-derived crop mitigate
+    but a future ares update could force a deliberate reference regeneration.
+  - >-
+    Tolerance calibration is a judgement call from a handful of runs; a too-tight budget yields false failures on a
+    loaded host, a too-loose one hides real regressions. The demonstrated one-line change is the evidence the chosen
+    budget is not vacuous.
+  - >-
+    Making the gate sensitive to display changes means intentional display changes in later rendering tickets will fail
+    it and force a documented deliberate regeneration.
+  - Four builds and four boots per run make make smoke markedly slower; it must stay out of make test.
+  - >-
+    Scene composition (which instant/view/rung best exposes each feature area) is specified as a requirement, not as
+    exact values; exact values are chosen during implementation and validated against tests/oracle.py at
+    reference-generation time.
+approval:
+  approved_by: user
+  approved_at: '2026-12-08T06:12:59.730Z'

@@ -78,6 +78,7 @@ the tests that produced its numbers re-measure them on every run.
 - Search the real libdragon API in `/opt/libdragon-src` (headers in `include/`, examples in `examples/`) instead of
   guessing: it is a niche, recently changed API.
 - Keep tasks small: one function or one feature at a time.
-- Done means: it compiles, `make test` passes, and every ticket that touches the ROM also passes `make smoke`
-  (ares under Xvfb, with the captured `build/smoke.png` checked statistically by `tools/check_screenshot.py`).
-  Reference-image comparison of that capture is a planned later addition, not a current gate.
+- Done means: it compiles, `make test` passes, and any change under `rom/` or `src/render/` also passes `make smoke`
+  (ares under Xvfb boots each of the four fixed scenes, checks every capture statistically with
+  `tools/check_screenshot.py`, and compares it against the scene's committed reference under
+  `tests/references/` within the stated pixel budget).

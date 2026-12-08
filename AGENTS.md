@@ -14,9 +14,11 @@ Read `docs/PLAN.md` first: it is the plan, feature list and build order.
   wanted, create it with `python3 -m venv --system-site-packages .venv` so those stay available offline.
 - **Host C compiler:** `gcc` / `make` for host-side unit tests of portable C code.
 - **ares emulator:** `/opt/ares/bin/ares` (on `PATH`), together with `Xvfb`, ImageMagick
-  (`import`/`compare`/`convert`) and `xwininfo`. `make smoke` builds the ROM and boots it in
-  ares under `Xvfb` headlessly, checks `build/smoke.png` with `tools/check_screenshot.py`, and
-  is the gate every ticket that touches the ROM must pass; it is deliberately not part of `make test`.
+  (`import`/`compare`/`convert`) and `xwininfo`. `make smoke` builds the ROM and boots each of
+  its four fixed scenes in ares under `Xvfb` headlessly, checks every capture with
+  `tools/check_screenshot.py` and compares it against the committed reference under
+  `tests/references/`; it is the gate any change under `rom/` or `src/render/` must pass, not
+  merely tickets that touch the ROM, and it is deliberately not part of `make test`.
   ares' N64 screen needs a Vulkan driver, so a run that logs `Vulkan init failed` is an
   environment gap and exits 2 rather than blaming the ROM.
 
@@ -35,4 +37,7 @@ Read `docs/PLAN.md` first: it is the plan, feature list and build order.
   the C results with the Python reference within stated tolerances (write the tolerance next to each test).
 - Keep generated binaries out of git except small test-vector files that tests need. Never commit `.z64` ROMs or
   build directories.
+- The four committed smoke references (`tests/references/scene0.png` .. `scene3.png`) are regenerated only
+  deliberately — never by `make smoke` or a failing comparison — and every regeneration records its reason in
+  `docs/DECISIONS.md`. Per-scene tolerance numbers live in `docs/MEASUREMENTS.md` only.
 - Every change needs tests that run with one command (documented in README.md), and they must pass before you finish.

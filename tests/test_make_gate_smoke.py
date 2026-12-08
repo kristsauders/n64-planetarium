@@ -11,13 +11,17 @@ These tests pin, without ever booting a real emulator:
 * ``smoke`` exists and is ``.PHONY``, but is never a prerequisite of ``test`` or of
   any other gate target -- the host gates never reach ares or the ROM through it;
 * the frozen named constants the PRD fixes (the ROM it boots, the image the checker
-  reads, the settle wait and the two time bounds, the display) are present with the
-  documented values;
+  reads, the settle wait and the two time bounds, the display, the scene table, the
+  reference directory and the two compare thresholds) are present with the documented
+  values;
+* the reference directory holds exactly the four committed scene references and each
+  is a 320x240 PNG, read from the PNG header rather than assumed;
 * the recipe runs the ``$(SMOKE_PROBE)`` tool guard first, installs a trap that reaps
   both the ares and the Xvfb child PIDs on ``EXIT`` before Xvfb is started, derives the
-  crop from ``xwininfo`` at runtime (no hardcoded offset), scales to ``320x240`` and hands
-  the image to ``tools/check_screenshot.py``;
-* the guard fails by name when any of the five tools is off ``PATH``: it exits nonzero,
+  crop from ``xwininfo`` at runtime (no hardcoded offset), scales to ``320x240``, hands
+  the image to ``tools/check_screenshot.py`` and measures it against the scene's
+  committed reference with ``compare -metric AE -fuzz``;
+* the guard fails by name when any of the tools is off ``PATH``: it exits nonzero,
   names the missing tool, starts no build and launches no emulator;
 * ``$(SMOKE_RDP_GUARD)`` reads the emulator's own report from the ares log: when ares could
   not start its RDP renderer it names the Vulkan driver ares needs and exits 2, before the
@@ -34,6 +38,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -54,14 +59,15 @@ GATE_TARGETS = (
     "clean",
 )
 
-# The six tools the guard probes with command -v; each one gets its own "absent" run.
+# The seven tools the guard probes with command -v; each one gets its own "absent" run.
 # They are exactly the launchers the recipe shells out to, which
 # test_smoke_guard_probes_every_tool_the_recipe_runs pins from the recipe itself.
-SMOKE_TOOLS = ("ares", "Xvfb", "import", "convert", "xwininfo", "timeout")
+SMOKE_TOOLS = ("ares", "Xvfb", "import", "convert", "compare", "xwininfo", "timeout")
 
-# The named constants the PRD (docs/specs/N64P-4-prd.yaml) freezes, and the values it
-# fixes. SMOKE_IMAGE is composed from SMOKE_BUILD_DIR, which is pinned to `build`, so the
-# image the checker reads resolves to build/smoke.png as the PRD requires.
+# The named constants the PRDs freeze (docs/specs/N64P-4-prd.yaml for the capture chain,
+# docs/specs/N64P-17-prd.yaml for the scene loop), and the values they fix. SMOKE_IMAGE is
+# composed from SMOKE_BUILD_DIR, which is pinned to `build`, so the image the checker reads
+# resolves to build/smoke.png as the PRD requires.
 SMOKE_CONSTANTS = {
     "SMOKE_BUILD_DIR": "build",
     "SMOKE_ROM": "rom/rom.z64",
@@ -71,6 +77,17 @@ SMOKE_CONSTANTS = {
     "SMOKE_WINDOW_TIMEOUT_SECONDS": "30",
     "SMOKE_TIMEOUT_SECONDS": "90",
     "SMOKE_DISPLAY": ":99",
+    # The per-scene loop's inputs (docs/specs/N64P-17-prd.yaml EPIC-2): the scene ids
+    # each boot captures, the directory the committed 320x240 references live in, and
+    # the two thresholds the reference comparison runs under.  SMOKE_MAX_DIFF_PIXELS is
+    # the calibrated ceiling: 17 captures of the four scenes gave a largest pairwise AE
+    # of 298 at 6% fuzz (the frame-time readout line, the one per-run variable), and
+    # 1000 is twice the bound on the widest unmeasured readout pair -- the derivation is
+    # in the Makefile comment and docs/MEASUREMENTS.md.
+    "SMOKE_SCENES": "0 1 2 3",
+    "SMOKE_REFERENCE_DIR": "tests/references",
+    "SMOKE_DIFF_FUZZ": "6",
+    "SMOKE_MAX_DIFF_PIXELS": "1000",
     # Every alternative here is a line ares actually prints when it cannot get a Vulkan
     # device, and so cannot run paraLLEl-RDP at all.
     "SMOKE_RDP_FAILURE_PATTERN": (
@@ -184,6 +201,31 @@ def test_smoke_constants_are_named_with_their_frozen_values(name, value):
     assert re.search(pattern, _makefile_text(), re.M), f"{name} is not pinned to {value}"
 
 
+REFERENCE_NAMES = tuple(f"scene{n}.png" for n in range(4))
+
+
+def _png_size(path: Path) -> tuple[int, int]:
+    """(width, height) straight from the PNG IHDR header, in big-endian bytes."""
+    data = path.read_bytes()
+    assert data.startswith(b"\x89PNG\r\n\x1a\n"), f"{path} is not a PNG file"
+    assert data[12:16] == b"IHDR", f"{path} does not open with an IHDR chunk"
+    return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+
+
+def test_the_four_committed_references_are_320x240_pngs():
+    """The gate compares every scene against tests/references/scene<n>.png, so the
+    directory holds exactly those four files and each is a 320x240 PNG -- the size the
+    capture chain point-resizes to and the checker reads."""
+    directory = ROOT / _makefile_variable("SMOKE_REFERENCE_DIR")
+    names = sorted(path.name for path in directory.iterdir())
+    assert names == sorted(REFERENCE_NAMES), (
+        f"{directory} holds {names}, not exactly the four scene references"
+    )
+    for name in REFERENCE_NAMES:
+        width, height = _png_size(directory / name)
+        assert (width, height) == (320, 240), f"{name} is {width}x{height}, not 320x240"
+
+
 def test_smoke_recipe_runs_the_tool_guard_first():
     recipe = _smoke_recipe()
     assert recipe, "make smoke has no recipe"
@@ -243,7 +285,6 @@ def test_smoke_guard_probes_every_tool_the_recipe_runs():
         assert re.search(rf"(?<![\w/-]){tool}(?=\s)", recipe), (
             f"the recipe never runs {tool}, so it must not be in SMOKE_TOOLS"
         )
-    assert "compare" not in recipe, "the recipe runs compare, which the guard does not probe"
 
 
 def test_smoke_bounds_every_step_that_can_block():
@@ -394,5 +435,159 @@ def test_make_smoke_exits_2_when_the_emulator_cannot_render_at_all(tmp_path):
     assert "Traceback" not in proc.stderr, proc.stderr
     capture_msg = f"the gate captured a picture from an emulator with no RDP: {output}"
     assert "import -window root" not in proc.stdout, capture_msg
+
+
+# The gate-level compare replays below (docs/specs/N64P-17-prd.yaml api_contracts: the
+# comparison's outcome decides the run's verdict, and a comparison the time bound killed
+# is an environment gap on the exit-2 path, not a display regression) carry the whole
+# recipe to the compare step with a stubbed compare, so they reuse the capture chain
+# tests/test_smoke_gate_integration.py pins: its synthetic lit star field is the frame
+# the import stub replays, and its geometry is the one the xwininfo stub below reports.
+TESTS_DIR = ROOT / "tests"
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
+
+import test_smoke_gate_integration as capture_chain  # noqa: E402
+
+_NEEDS_IMAGEMAGICK = shutil.which("convert") is None
+
+
+def _lit_capture(tmp_path: Path) -> Path:
+    """The 1280x960 capture the import stub replays: the same lit star field
+    test_smoke_gate_integration proves survives the crop-and-point-resize chain to
+    a checker PASS, at the surface rectangle the xwininfo stub reports."""
+    convert = shutil.which("convert")
+    assert convert is not None, "the compare replay needs ImageMagick convert"
+    capture = tmp_path / "gate_compare_capture.png"
+    subprocess.run(
+        [convert, "-size",
+         f"{capture_chain.CAPTURE_W}x{capture_chain.CAPTURE_H}", "xc:black",
+         *capture_chain._draw_star_field(), str(capture)],
+        check=True, capture_output=True, text=True,
+    )
+    return capture
+
+
+def _stub_bin_with_compare_replay(tmp_path: Path, capture: Path, compare_body: str) -> Path:
+    """A PATH prefix that carries the gate to the reference comparison.
+
+    ares reports a healthy RDP so the guard passes, Xvfb and sleep stand in so the
+    settle wait does not stall the test, xwininfo answers the window and geometry
+    queries with the surface rectangle the capture replay was built for, import
+    replays the pre-built lit capture, and compare is exactly ``compare_body`` --
+    the gate's own classification of the compare result is what these tests run.
+    convert, timeout, date, python3 and the toolchain resolve through the real
+    PATH, so the build, the crop-resize chain and the checker are the real ones.
+    """
+    bin_dir = tmp_path / "comparestub"
+    bin_dir.mkdir()
+    for tool in ("make", "sh"):
+        real = shutil.which(tool)
+        assert real is not None, f"the harness needs a real {tool} to build a stub PATH"
+        (bin_dir / tool).symlink_to(real)
+    scripts = {
+        "ares": '#!/bin/sh\necho "Loaded rom"\n'
+                'echo "Vulkan Enabled: using paraLLEl-RDP"\n'
+                'exit 0\n',
+        "Xvfb": "#!/bin/sh\nexit 0\n",
+        "sleep": "#!/bin/sh\nexit 0\n",
+        "xwininfo": '#!/bin/sh\ncase "$*" in\n'
+                    '"-root -tree") echo \'   0x00400007 "rom": ("") '
+                    '768x622+236+155  +236+155\' ;;\n'
+                    '*"-id "*|*"-id") echo \'      0x400022 (has no name). '
+                    '768x576+0+22  +236+177\' ;;\n'
+                    "*) exit 0 ;;\nesac\nexit 0\n",
+        "import": "#!/bin/sh\n"
+                  "out=\"\"\n"
+                  "for a in \"$@\"; do out=\"$a\"; done\n"
+                  f"cp '{capture}' \"$out\"\n",
+        "compare": compare_body,
+    }
+    for name, body in scripts.items():
+        handle = bin_dir / name
+        handle.write_text(body, encoding="utf-8")
+        handle.chmod(handle.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+    return bin_dir
+
+
+def _compare_stub(count_line: str | None, exit_code: int) -> str:
+    """A compare stand-in: prints ``count_line`` on stderr as the AE count when
+    given, touches its diff-image argument (the last one) like the real compare
+    does on a mismatch, and exits with ``exit_code``."""
+    body = "#!/bin/sh\n"
+    if count_line is not None:
+        body += f"echo {count_line} >&2\n"
+    body += ("out=\"\"\n"
+             "for a in \"$@\"; do out=\"$a\"; done\n"
+             "touch \"$out\"\n"
+             f"exit {exit_code}\n")
+    return body
+
+
+@pytest.mark.skipif(_NEEDS_IMAGEMAGICK, reason="ImageMagick convert is not installed")
+@pytest.mark.parametrize("kill_rc", (124, 137))
+def test_make_smoke_reports_an_environment_gap_when_the_comparison_is_killed(
+        tmp_path, kill_rc):
+    """A compare killed by its time bound is an environment gap, not a display
+    regression (docs/specs/N64P-17-prd.yaml api_contracts: timeout exits 2), so the
+    gate says so and stops the run instead of carrying a hung tool into the
+    remaining scenes.  GNU make reports every recipe failure as exit 2, so the
+    classification is asserted through the run's own words and through the run
+    stopping at the scene whose comparison was killed -- before the fix the branch
+    only flagged the failure and the loop marched on into scene 1."""
+    capture = _lit_capture(tmp_path)
+    stub = _stub_bin_with_compare_replay(tmp_path, capture,
+                                         _compare_stub(None, kill_rc))
+    env = _make_env(PATH=f"{stub}{os.pathsep}{os.environ['PATH']}")
+    proc = _run_make(SMOKE_TARGET, env=env)
+    output = f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert proc.returncode == 2, f"the gate did not fail the run: {output}"
+    assert "smoke scene 0" in proc.stderr, output
+    assert "killed by its" in proc.stderr, output
+    assert "environment gap" in proc.stderr, (
+        f"the killed comparison was not reported as an environment gap: {output}")
+    assert "smoke scene 1" not in proc.stdout + proc.stderr, (
+        f"the gate carried a killed comparison into the next scene: {output}")
+    assert "above the SMOKE_MAX_DIFF_PIXELS ceiling" not in proc.stderr, (
+        f"the killed comparison was blamed on the display: {output}")
+    assert "Traceback" not in proc.stderr, proc.stderr
+
+
+@pytest.mark.skipif(_NEEDS_IMAGEMAGICK, reason="ImageMagick convert is not installed")
+def test_make_smoke_reports_an_above_ceiling_comparison_as_a_display_failure(tmp_path):
+    """The AE-above-ceiling path stays a display-regression failure the timeout
+    fix must not move: the run names the scene, the measured count and the
+    ceiling, keeps the diff image, and ends on the failure path (make reports it
+    as 2 like every recipe failure; the gate's own words are the 1-vs-2 story)."""
+    ceiling = int(_makefile_variable("SMOKE_MAX_DIFF_PIXELS"))
+    capture = _lit_capture(tmp_path)
+    stub = _stub_bin_with_compare_replay(
+        tmp_path, capture, _compare_stub(str(ceiling + 1), 1))
+    env = _make_env(PATH=f"{stub}{os.pathsep}{os.environ['PATH']}")
+    proc = _run_make(SMOKE_TARGET, "SMOKE_SCENES=0", env=env)
+    output = f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert proc.returncode == 2, f"the gate did not fail the run: {output}"
+    assert "smoke scene 0" in proc.stderr, output
+    assert "above the SMOKE_MAX_DIFF_PIXELS ceiling" in proc.stderr, output
+    assert str(ceiling + 1) in proc.stderr, (
+        f"the measured count is not named: {output}")
+    assert str(ceiling) in proc.stderr, f"the ceiling is not named: {output}"
+    diff = ROOT / "build" / "smoke_scene0_diff.png"
+    assert diff.exists(), f"the failing comparison did not keep its diff image: {output}"
+
+
+@pytest.mark.skipif(_NEEDS_IMAGEMAGICK, reason="ImageMagick convert is not installed")
+def test_make_smoke_passes_a_within_ceiling_comparison_and_drops_its_diff(tmp_path):
+    """The pass path: a compare inside the ceiling lets the run finish at 0, and
+    the diff image the real compare would have written is dropped, not kept."""
+    capture = _lit_capture(tmp_path)
+    stub = _stub_bin_with_compare_replay(tmp_path, capture, _compare_stub("0", 0))
+    env = _make_env(PATH=f"{stub}{os.pathsep}{os.environ['PATH']}")
+    proc = _run_make(SMOKE_TARGET, "SMOKE_SCENES=0", env=env)
+    output = f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert proc.returncode == 0, f"the gate failed a within-ceiling comparison: {output}"
+    assert "within the SMOKE_MAX_DIFF_PIXELS ceiling" in proc.stdout, output
+    diff = ROOT / "build" / "smoke_scene0_diff.png"
+    assert not diff.exists(), f"the passing comparison kept its diff image: {output}"
 
 

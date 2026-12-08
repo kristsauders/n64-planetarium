@@ -212,22 +212,51 @@ SMOKE_WAIT_SECONDS := 20
 SMOKE_WINDOW_TIMEOUT_SECONDS := 30
 SMOKE_TIMEOUT_SECONDS := 90
 SMOKE_DISPLAY := :99
-SMOKE_TOOLS := ares Xvfb import convert xwininfo timeout
+
+# The per-scene loop the smoke gate runs (docs/specs/N64P-17-prd.yaml EPIC-2).  The ROM
+# boots into one fixed scene per SMOKE_SCENE build-knob row (rom/Makefile), so the gate
+# captures each of these scene ids in turn; SMOKE_REFERENCE_DIR is where the committed
+# 320x240 reference PNGs live (tests/references/scene0.png .. scene3.png); SMOKE_DIFF_FUZZ
+# is the fuzz percentage compare measures the capture under, and SMOKE_MAX_DIFF_PIXELS is
+# the per-scene differing-pixel ceiling the reference comparison allows at that fuzz.
+#
+# SMOKE_MAX_DIFF_PIXELS is calibrated, not guessed (docs/MEASUREMENTS.md's N64P-17
+# section records the whole derivation): 17 captures of the four fixed scenes (scene 0
+# five times, scenes 1-3 four times) through this same capture chain give 28 pairwise
+# `compare -metric AE -fuzz 6%` counts, and every nonzero one is 296 or 298 differing
+# pixels -- the one per-run variable a fixed-source boot has, the frame-time readout
+# line ("%.1f" of ares' wall-clock delta_time; observed 16.7 and 33.4 ms), whose digits
+# differ between runs.  Every identical-readout pair compares 0, and the diff bounding
+# boxes of the nonzero pairs stay inside that one text row, so the star field, the
+# horizon and the labels are run-for-run identical.  A differing glyph cell in that
+# line costs about 99 pixels at 6% fuzz (296 and 298 over the three cells that change),
+# and the widest plausible pair of "%.1f" readings -- a four-character reading against
+# a five-character one, five cells changing -- bounds an unmeasured capture at about
+# 495.  The ceiling is 1000: about twice that bound and about 3.4x the largest measured
+# spread, so a host whose frame timing lands the readout on an unmeasured reading still
+# passes while a real picture regression (which moves far more than one text row) fails.
+SMOKE_SCENES := 0 1 2 3
+SMOKE_REFERENCE_DIR := tests/references
+SMOKE_MAX_DIFF_PIXELS := 1000
+SMOKE_DIFF_FUZZ := 6
+
+SMOKE_TOOLS := ares Xvfb import convert compare xwininfo timeout
 
 # Shared guard for the smoke gate: every tool the recipe shells out to is probed with
 # command -v (the same voice CC_PROBE and RUFF_PROBE use), so a launcher that is
 # absent is named by its command name and the gate fails before Xvfb or ares start.
 # The list is exactly what the recipe runs: `import` grabs the screen, `convert` crops
-# and scales the grab (and is the checker's own fallback decode route), `timeout` bounds
+# and scales the grab (and is the checker's own fallback decode route), `compare`
+# measures the scaled capture against the scene's committed reference, `timeout` bounds
 # each of those steps, `xwininfo` finds the render surface, `ares` and `Xvfb` are the
-# emulator and its display.  `compare` is not run here, so it is not required either.
+# emulator and its display.
 SMOKE_PROBE := missing=""; \
 for tool in $(SMOKE_TOOLS); do \
 command -v "$$tool" >/dev/null 2>&1 || missing="$$missing $$tool"; \
 done; \
 if [ -n "$$missing" ]; then \
 echo "gate: make smoke needs$${missing}, and command -v cannot find it on PATH." >&2; \
-echo "gate: install ares, Xvfb, ImageMagick (import and convert), coreutils timeout," >&2; \
+echo "gate: install ares, Xvfb, ImageMagick (import, convert and compare), coreutils timeout," >&2; \
 echo "gate: or make the launcher visible on PATH: make smoke PATH=/path/to/tools:$$PATH." >&2; \
 echo "gate: this gate fails rather than starting a partial smoke run." >&2; \
 exit 2; fi
@@ -522,18 +551,32 @@ rom:
 
 # The emulator smoke gate.  It reaches the console build exactly the way `rom` does
 # -- stage the packed catalog, the packed constellations and the panel font, then
-# $(MAKE) -C rom -- and adds the capture pipeline on top.  It is not a prerequisite of
-# `test` and names no ROM link input; the only thing it adds beyond `rom` is ares under
-# Xvfb and the ImageMagick/xwininfo capture.
+# $(MAKE) -C rom -- and adds the capture pipeline on top, once per scene.  It is not a
+# prerequisite of `test` and names no ROM link input; the only thing it adds beyond `rom`
+# is ares under Xvfb and the ImageMagick/xwininfo capture.
+#
+# The gate loops over $(SMOKE_SCENES) (docs/specs/N64P-17-prd.yaml EPIC-2): one Xvfb for
+# the whole run, and per scene $(MAKE) -C rom SMOKE_SCENE=n, an ares boot, the window
+# poll, the RDP guard, the settle, the capture cropped and point-resized to
+# $(SMOKE_BUILD_DIR)/smoke_scene<n>.png, the statistical checker, and the reference
+# comparison: `compare -metric AE -fuzz $(SMOKE_DIFF_FUZZ)%` against
+# $(SMOKE_REFERENCE_DIR)/scene<n>.png, with the diff image kept only when the scene
+# fails.  A scene whose AE count is above SMOKE_MAX_DIFF_PIXELS -- or a compare error
+# other than the documented mismatch exit or a timeout -- is reported with its scene id,
+# measured count, threshold and diff path, and the loop moves on to the next scene,
+# exiting 1 at the end so one run reports every broken scene; a missing reference, or a
+# comparison the time bound killed, exits 2 and stops the run instead of blaming the
+# display.  build/smoke.png stays as an alias for scene 0's capture.
 #
 # The whole pipeline runs in one shell so a single trap can kill ares and Xvfb on
 # every exit path (build failure, window-not-found, timeout, checker failure): the
 # EXIT trap reaps both PIDs, and the INT and TERM traps reap them and then exit with
 # 130 and 143, so a signalled run never resumes the recipe and capture a dead emulator.
 #
-# $(SMOKE_TIMEOUT_SECONDS) is a real ceiling, not a checkpoint check: `remaining`
-# recomputes the time left after every phase, exits 2 once it is spent, and the four
-# steps that can block (import, the two converts, the checker) each run under
+# $(SMOKE_TIMEOUT_SECONDS) is a real per-scene ceiling, not a checkpoint check: `start`
+# is reset at the top of every scene so each gets a fresh window, `remaining` recomputes
+# the time left after every phase, exits 2 once it is spent, and the five steps that can
+# block (import, the two converts, the checker, the reference comparison) each run under
 # `timeout -k 5 <seconds left>` so no single one of them can hang the gate.
 #
 # The ares window is located by its title (ares names it after the ROM file basename,
@@ -546,23 +589,22 @@ smoke:
 	@set -e; \
 	$(SMOKE_PROBE); \
 	mkdir -p $(SMOKE_BUILD_DIR); \
-	ares_pid=""; xvfb_pid=""; \
+	ares_pid=""; xvfb_pid=""; compare_failed=0; \
 	cleanup() { \
-	if [ -n "$$ares_pid" ]; then kill "$$ares_pid" 2>/dev/null || true; fi; \
-	if [ -n "$$xvfb_pid" ]; then kill "$$xvfb_pid" 2>/dev/null || true; fi; \
+	if [ -n "$$ares_pid" ]; then kill "$$ares_pid" 2>/dev/null || true; wait "$$ares_pid" 2>/dev/null || true; fi; \
+	if [ -n "$$xvfb_pid" ]; then kill "$$xvfb_pid" 2>/dev/null || true; wait "$$xvfb_pid" 2>/dev/null || true; fi; \
 	}; \
 	trap cleanup EXIT; \
 	trap 'cleanup; exit 130' INT; \
 	trap 'cleanup; exit 143' TERM; \
-	start=$$(date +%s); \
-	echo "smoke: staging the catalog, the constellations and the panel font and building the ROM the way rom: does"; \
+	remaining() { left=$$(( $(SMOKE_TIMEOUT_SECONDS) - ($$(date +%s) - start) )); if [ $$left -le 0 ]; then echo "gate: smoke: the run passed its $(SMOKE_TIMEOUT_SECONDS) s wall-clock ceiling before $$1." >&2; exit 2; fi; }; \
+	echo "smoke: staging the catalog, the constellations and the panel font"; \
 	mkdir -p rom/filesystem; \
 	$(PYTHON) tools/pack_catalog.py --out-dir rom/filesystem; \
 	$(PYTHON) tools/pack_constellations.py --out-dir rom/filesystem; \
 	$(FONT_PROBE); \
 	echo "smoke: $(N64_MKFONT) --charset data/fonts/panel-charset.txt -s 16 --outline 1 --compress 0 -o rom/filesystem data/fonts/DejaVuSansMono.ttf"; \
 	$(N64_MKFONT) --charset data/fonts/panel-charset.txt -s 16 --outline 1 --compress 0 -o rom/filesystem data/fonts/DejaVuSansMono.ttf; \
-	$(MAKE) -C rom; \
 	echo "smoke: Xvfb $(SMOKE_DISPLAY) -screen 0 1280x960x24"; \
 	Xvfb $(SMOKE_DISPLAY) -screen 0 1280x960x24 > $(SMOKE_XVFB_LOG) 2>&1 & \
 	xvfb_pid=$$!; \
@@ -572,7 +614,11 @@ smoke:
 	sleep 1; i=$$((i+1)); \
 	done; \
 	if [ $$ready -ne 1 ]; then echo "gate: smoke: Xvfb $(SMOKE_DISPLAY) never became ready within $(SMOKE_WINDOW_TIMEOUT_SECONDS) s." >&2; exit 2; fi; \
-	echo "smoke: DISPLAY=$(SMOKE_DISPLAY) ares --setting Audio/Driver=None $(SMOKE_ROM) (stdout -> $(SMOKE_ARES_LOG))"; \
+	for scene in $(SMOKE_SCENES); do \
+	start=$$(date +%s); \
+	echo "smoke scene $$scene: $(MAKE) -C rom SMOKE_SCENE=$$scene"; \
+	$(MAKE) -C rom SMOKE_SCENE=$$scene; \
+	echo "smoke scene $$scene: DISPLAY=$(SMOKE_DISPLAY) ares --setting Audio/Driver=None $(SMOKE_ROM) (stdout -> $(SMOKE_ARES_LOG))"; \
 	DISPLAY=$(SMOKE_DISPLAY) ares --setting Audio/Driver=None $(SMOKE_ROM) > $(SMOKE_ARES_LOG) 2>&1 & \
 	ares_pid=$$!; \
 	rom_win=""; i=0; \
@@ -581,29 +627,62 @@ smoke:
 	if [ -n "$$rom_win" ]; then break; fi; \
 	sleep 1; i=$$((i+1)); \
 	done; \
-	if [ -z "$$rom_win" ]; then echo "gate: smoke: the ares window \"rom\" was not found within $(SMOKE_WINDOW_TIMEOUT_SECONDS) s." >&2; exit 2; fi; \
+	if [ -z "$$rom_win" ]; then echo "gate: smoke scene $$scene: the ares window \"rom\" was not found within $(SMOKE_WINDOW_TIMEOUT_SECONDS) s." >&2; exit 2; fi; \
 	$(SMOKE_RDP_GUARD); \
-	remaining() { left=$$(( $(SMOKE_TIMEOUT_SECONDS) - ($$(date +%s) - start) )); if [ $$left -le 0 ]; then echo "gate: smoke: the run passed its $(SMOKE_TIMEOUT_SECONDS) s wall-clock ceiling before $$1." >&2; exit 2; fi; }; \
 	remaining the settle wait; \
 	crop=$$(DISPLAY=$(SMOKE_DISPLAY) xwininfo -id $$rom_win -children 2>/dev/null | awk '{ if (match($$0, /has no name/)==0) next; if (match($$0, /[0-9]+x[0-9]+[+-][0-9]+[+-][0-9]+/)==0) next; geo=substr($$0, RSTART, RLENGTH); split(geo, g, /[x+-]/); area=(g[1]+0)*(g[2]+0); if (area <= best) next; abs=$$NF; if (match(abs, /^[+-][0-9]+/)==0) next; ax=substr(abs, RSTART, RLENGTH); tail=substr(abs, RSTART+RLENGTH); if (match(tail, /^[+-][0-9]+/)==0) next; ay=substr(tail, RSTART, RLENGTH); best=area; crop=g[1] "x" g[2] ax ay } END { print crop }'); \
-	if [ -z "$$crop" ]; then echo "gate: smoke: xwininfo reported no render-surface geometry for $$rom_win." >&2; exit 2; fi; \
+	if [ -z "$$crop" ]; then echo "gate: smoke scene $$scene: xwininfo reported no render-surface geometry for $$rom_win." >&2; exit 2; fi; \
 	sleep $(SMOKE_WAIT_SECONDS); \
-	echo "smoke: import -window root -> $(SMOKE_CAPTURE); crop $$crop -> $(SMOKE_IMAGE)"; \
+	scene_image=$(SMOKE_BUILD_DIR)/smoke_scene$$scene.png; \
+	echo "smoke scene $$scene: import -window root -> $(SMOKE_CAPTURE); crop $$crop -> $$scene_image"; \
 	remaining capture; \
-	echo "smoke: the remaining steps are each bounded by timeout -k 5 $$left s"; \
+	echo "smoke scene $$scene: the remaining steps are each bounded by timeout -k 5 $$left s"; \
 	rc=0; DISPLAY=$(SMOKE_DISPLAY) timeout -k 5 $$left import -window root $(SMOKE_CAPTURE) || rc=$$?; \
-	if [ $$rc -ne 0 ]; then echo "gate: smoke: the screen capture failed with exit $$rc (bounded to $$left s)." >&2; exit 2; fi; \
+	if [ $$rc -ne 0 ]; then echo "gate: smoke scene $$scene: the screen capture failed with exit $$rc (bounded to $$left s)." >&2; exit 2; fi; \
 	remaining crop; \
 	rc=0; timeout -k 5 $$left convert $(SMOKE_CAPTURE) -crop $$crop +repage $(SMOKE_CROP) || rc=$$?; \
-	if [ $$rc -ne 0 ]; then echo "gate: smoke: cropping the capture failed with exit $$rc (bounded to $$left s)." >&2; exit 2; fi; \
+	if [ $$rc -ne 0 ]; then echo "gate: smoke scene $$scene: cropping the capture failed with exit $$rc (bounded to $$left s)." >&2; exit 2; fi; \
 	remaining resize; \
-	rc=0; timeout -k 5 $$left convert $(SMOKE_CROP) -filter point -resize 320x240! $(SMOKE_IMAGE) || rc=$$?; \
-	if [ $$rc -ne 0 ]; then echo "gate: smoke: scaling the crop to 320x240 failed with exit $$rc (bounded to $$left s)." >&2; exit 2; fi; \
+	rc=0; timeout -k 5 $$left convert $(SMOKE_CROP) -filter point -resize 320x240! $$scene_image || rc=$$?; \
+	if [ $$rc -ne 0 ]; then echo "gate: smoke scene $$scene: scaling the crop to 320x240 failed with exit $$rc (bounded to $$left s)." >&2; exit 2; fi; \
+	if [ $$scene -eq 0 ]; then cp $$scene_image $(SMOKE_IMAGE); fi; \
 	remaining the screenshot checker; \
-	rc=0; timeout -k 5 $$left $(PYTHON) tools/check_screenshot.py --image $(SMOKE_IMAGE) || rc=$$?; \
-	if [ $$rc -eq 124 ] || [ $$rc -eq 137 ]; then echo "gate: smoke: the screenshot checker was killed by its $$left s bound." >&2; rc=2; fi; \
+	rc=0; timeout -k 5 $$left $(PYTHON) tools/check_screenshot.py --image $$scene_image --scene $$scene || rc=$$?; \
+	if [ $$rc -eq 124 ] || [ $$rc -eq 137 ]; then echo "gate: smoke scene $$scene: the screenshot checker was killed by its $$left s bound." >&2; rc=2; fi; \
+	kill "$$ares_pid" 2>/dev/null || true; wait "$$ares_pid" 2>/dev/null || true; ares_pid=""; \
+	if [ $$rc -ne 0 ]; then exit $$rc; fi; \
+	remaining the reference comparison; \
+	reference=$(SMOKE_REFERENCE_DIR)/scene$$scene.png; \
+	diff_image=$(SMOKE_BUILD_DIR)/smoke_scene$${scene}_diff.png; \
+	if [ ! -f "$$reference" ]; then \
+	echo "gate: smoke scene $$scene: the reference file $$reference does not exist, so the scene cannot be compared." >&2; \
+	echo "gate: smoke: every scene in $(SMOKE_SCENES) is compared against its committed reference under $(SMOKE_REFERENCE_DIR)/." >&2; \
+	echo "gate: smoke: a missing reference is an environment gap, not a display regression, so the run stops here." >&2; \
+	exit 2; \
+	fi; \
+	rm -f "$$diff_image"; \
+	rc=0; ae=$$(timeout -k 5 $$left compare -metric AE -fuzz $(SMOKE_DIFF_FUZZ)% "$$reference" "$$scene_image" "$$diff_image" 2>&1) || rc=$$?; \
+	count=$$ae; case $$count in ''|*[!0-9]*) count="";; esac; \
+	if [ -n "$$count" ] && [ $$rc -le 1 ] && [ $$count -le $(SMOKE_MAX_DIFF_PIXELS) ]; then \
+	echo "smoke scene $$scene: AE $$count differing pixels at $(SMOKE_DIFF_FUZZ)% fuzz, within the SMOKE_MAX_DIFF_PIXELS ceiling of $(SMOKE_MAX_DIFF_PIXELS)."; \
+	rm -f "$$diff_image"; \
+	elif [ -n "$$count" ] && [ $$rc -le 1 ]; then \
+	echo "gate: smoke scene $$scene: the capture differs from $$reference in $$count pixels (AE at $(SMOKE_DIFF_FUZZ)% fuzz), above the SMOKE_MAX_DIFF_PIXELS ceiling of $(SMOKE_MAX_DIFF_PIXELS)." >&2; \
+	echo "gate: smoke scene $$scene: diff image $$diff_image; the run evaluates the remaining scenes before exiting 1." >&2; \
+	compare_failed=1; \
+	elif [ $$rc -eq 124 ] || [ $$rc -eq 137 ]; then \
+	echo "gate: smoke scene $$scene: the reference comparison was killed by its $$left s bound." >&2; \
+	echo "gate: smoke scene $$scene: a comparison timeout is an environment gap, not a display regression, so the run stops here." >&2; \
+	exit 2; \
+	else \
+	echo "gate: smoke scene $$scene: the reference comparison failed with compare exit $$rc: $$ae" >&2; \
+	echo "gate: smoke scene $$scene: SMOKE_MAX_DIFF_PIXELS is $(SMOKE_MAX_DIFF_PIXELS); diff image $$diff_image." >&2; \
+	compare_failed=1; \
+	fi; \
+	done; \
 	cleanup; \
-	exit $$rc
+	if [ $$compare_failed -ne 0 ]; then exit 1; fi; \
+	exit 0
 
 clean:
 	rm -rf build .pytest_cache .ruff_cache
