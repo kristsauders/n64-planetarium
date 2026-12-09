@@ -2,12 +2,12 @@
 
 The per-bead tests each hold one piece of the ticket: the ``SMOKE_SCENE`` build
 knob and its four scene rows (tests/test_smoke_scene_knob.py), the smoke
-recipe's named constants, tool guard, RDP guard and the single-scene compare
-verdicts (tests/test_make_gate_smoke.py), the capture chain and the real
+recipe's tool guard, RDP guard and the compare verdict replays
+(tests/test_make_gate.py), the capture chain and the real
 ``compare`` binary on synthetic pairs (tests/test_smoke_gate_integration.py),
 the checker's per-scene statistical profile (tests/test_screenshot_checker.py),
 and the committed references' size and count
-(tests/test_make_gate_smoke.py::test_the_four_committed_references_are_320x240_pngs).
+(tests/test_make_gate.py::test_the_four_committed_references_are_320x240_pngs).
 
 This module is the ticket's end-to-end host proof for the two acceptance
 criteria of docs/specs/N64P-17-prd.yaml US-4 that no single-bead gate holds
@@ -30,7 +30,7 @@ classification, not a stand-in:
   run names the missing path, exits on the environment-gap path, stops before
   the next scene, and does not blame the display.
 
-The emulator side is stubbed exactly as tests/test_make_gate_smoke.py's
+The emulator side is stubbed exactly as tests/test_make_gate.py's
 compare replays stub it: ``ares`` reports a healthy RDP, ``Xvfb`` and ``sleep``
 stay out of the way, ``xwininfo`` answers the window and geometry queries with
 the surface rectangle the replayed capture was built for, and ``import``
@@ -71,9 +71,9 @@ if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
 
 # The stub builders, the lit capture replay and the make runner the gate
-# replays in tests/test_make_gate_smoke.py carry, reused rather than restated
+# replays in tests/test_make_gate.py carry, reused rather than restated
 # so this file adds verdict coverage, not a second harness.
-import test_make_gate_smoke as gate_replays  # noqa: E402
+import test_make_gate as gate_replays  # noqa: E402
 
 _NEEDS_IMAGEMAGICK = shutil.which("convert") is None
 

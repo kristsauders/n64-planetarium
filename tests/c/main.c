@@ -62,9 +62,29 @@
  * Exit status 0 only when every committed field landed inside its published
  * band; any violation prints the field, instant, body, site, computed value,
  * committed value and band, and makes the run fail.
+ *
+ * With an argv the harness is a mode runner: each recognised mode (time,
+ * stars, sun, twilight, moon, planets, kepler, speed, jdlocal) prints only
+ * that mode's rows, then the checks tally and a `result PASS|FAIL` line; an
+ * unknown mode names itself on stderr and exits 1.  Argument-free it prints
+ * the fixed sections above, unchanged.
+ *
+ * On top of those nine modes the harness carries the N64P-8 final acceptance
+ * emitter modes -- ladder, advance, fromjd, flow and offsetstep.  They are
+ * workload-driven: the workload rides on the command line after the mode name,
+ * each mode prints one deterministic row per input in the exact format the
+ * folded per-ticket acceptance emitter used, since deleted (so the pytest
+ * oracles that judge the rows keep their parse shape), a few invariants the C
+ * side can state without the model are checked, and the run ends with the
+ * checks tally and the result line like every other mode.  A malformed
+ * workload or a size mismatch names the mode on stderr and exits 2, the
+ * emitter convention; an unknown mode keeps the harness's own exit 1.  The
+ * rows are not part of the fixed sections and the argument-free run is
+ * unchanged by them.
  */
 
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -385,104 +405,140 @@ static void check_committed(const char *field, const struct RunSite *site, const
     check_numeric(field, site->label, instant, body, got, committed[index]);
 }
 
+/* Which committed-field family run_instant checks.  The argument-free run
+ * checks every family; each vector argv mode checks exactly one, so the six
+ * vector modes partition the fixed run's vector comparisons. */
+#define FIELD_TIME 0x001u
+#define FIELD_STARS 0x002u
+#define FIELD_SUN 0x004u
+#define FIELD_TWILIGHT 0x008u
+#define FIELD_MOON 0x010u
+#define FIELD_PLANETS 0x020u
+#define FIELD_ALL (FIELD_TIME | FIELD_STARS | FIELD_SUN | FIELD_TWILIGHT | FIELD_MOON | \
+                   FIELD_PLANETS)
+
 /* Every committed field of one instant at one site, the frame built through
  * sky_time_build and therefore through skytime_jd_from_utc on the calendar
- * components of the header. */
-static void run_instant(const struct RunSite *site, int instant) {
+ * components of the header.  `fields` selects which families run; the
+ * argument-free run passes FIELD_ALL and the order of the checks is the one
+ * the fixed sections have always printed. */
+static void run_instant(const struct RunSite *site, int instant, unsigned fields) {
     const SkyInstant *entry = &SKY_INSTANTS[instant];
     const char *instant_label = SKY_INSTANT_STRINGS[instant];
     struct sky_time frame;
     sky_time_build(entry->year, entry->month, entry->day, entry->hour, entry->minute,
                    entry->second, &site->observer, &frame);
 
-    check_committed("jd", site, instant_label, "-", site->jd, instant, frame.jd);
-    check_committed("gmst_hours", site, instant_label, "-", site->gmst_hours, instant,
-                    frame.gmst_hours);
-    check_committed("lst_hours", site, instant_label, "-", site->lst_hours, instant,
-                    frame.lst_hours);
-
-    for (int star = 0; star < STAR_COUNT; ++star) {
-        char body[40];
-        snprintf(body, sizeof(body), "hr %d", SKY_STAR_INPUT_HRS[star]);
-        const int slot = SKY_STAR_INDEX(instant, star);
-        struct sky_radec place;
-        sky_precess((float)SKY_STAR_INPUT_RA_HOURS[star], (float)SKY_STAR_INPUT_DEC_DEGREES[star],
-                    &frame, &place);
-        const struct sky_altaz horizon =
-            sky_altaz_from_equatorial(place.ra_hours, place.dec_degrees, &frame, &site->observer);
-        check_committed("stars.ra_hours", site, instant_label, body, site->stars_ra_hours, slot,
-                        place.ra_hours);
-        check_committed("stars.dec_degrees", site, instant_label, body, site->stars_dec_degrees,
-                        slot, place.dec_degrees);
-        check_committed("stars.altitude_degrees", site, instant_label, body,
-                        site->stars_altitude_degrees, slot, horizon.altitude_degrees);
-        check_committed("stars.azimuth_degrees", site, instant_label, body,
-                        site->stars_azimuth_degrees, slot, horizon.azimuth_degrees);
-        check_committed("stars.vmag", site, instant_label, body, site->stars_vmag, slot,
-                        SKY_STAR_INPUT_VMAG[star]);
+    if (fields & FIELD_TIME) {
+        check_committed("jd", site, instant_label, "-", site->jd, instant, frame.jd);
+        check_committed("gmst_hours", site, instant_label, "-", site->gmst_hours, instant,
+                        frame.gmst_hours);
+        check_committed("lst_hours", site, instant_label, "-", site->lst_hours, instant,
+                        frame.lst_hours);
     }
 
-    const struct sky_radec sun = sky_sun_apparent_position(&frame);
-    const float sun_altitude = sky_sun_altitude(&frame, &site->observer);
-    const struct sky_altaz sun_horizon =
-        sky_altaz_from_equatorial(sun.ra_hours, sun.dec_degrees, &frame, &site->observer);
-    check_committed("sun.ra_hours", site, instant_label, "sun", site->sun_ra_hours, instant,
-                    sun.ra_hours);
-    check_committed("sun.dec_degrees", site, instant_label, "sun", site->sun_dec_degrees, instant,
-                    sun.dec_degrees);
-    check_committed("sun.altitude_degrees", site, instant_label, "sun", site->sun_altitude_degrees,
-                    instant, sun_altitude);
-    check_committed("sun.azimuth_degrees", site, instant_label, "sun", site->sun_azimuth_degrees,
-                    instant, sun_horizon.azimuth_degrees);
-    check_committed("sun.distance_au", site, instant_label, "sun", site->sun_distance_au, instant,
-                    sky_sun_distance_au(&frame));
-    check_committed("twilight.sun_altitude_degrees", site, instant_label, "sun",
-                    site->twilight_sun_altitude_degrees, instant, sun_altitude);
-    check_string("twilight.class", site->label, instant_label, "sun",
-                 sky_twilight_class_at(&frame, &site->observer), site->twilight_class[instant]);
-
-    const struct sky_radec moon = sky_moon_geocentric_position(&frame);
-    const struct sky_altaz moon_horizon = sky_moon_altaz(&frame, &site->observer);
-    check_committed("moon.ra_hours", site, instant_label, "moon", site->moon_ra_hours, instant,
-                    moon.ra_hours);
-    check_committed("moon.dec_degrees", site, instant_label, "moon", site->moon_dec_degrees,
-                    instant, moon.dec_degrees);
-    check_committed("moon.altitude_degrees", site, instant_label, "moon",
-                    site->moon_altitude_degrees, instant, moon_horizon.altitude_degrees);
-    check_committed("moon.azimuth_degrees", site, instant_label, "moon",
-                    site->moon_azimuth_degrees, instant, moon_horizon.azimuth_degrees);
-    check_committed("moon.distance_km", site, instant_label, "moon", site->moon_distance_km,
-                    instant, sky_moon_distance_km(&frame));
-    check_committed("moon.parallax_degrees", site, instant_label, "moon",
-                    site->moon_parallax_degrees, instant, sky_moon_parallax_degrees(&frame));
-    check_committed("moon.phase_angle_degrees", site, instant_label, "moon",
-                    site->moon_phase_angle_degrees, instant, sky_moon_phase_angle_degrees(&frame));
-    check_committed("moon.illuminated_fraction", site, instant_label, "moon",
-                    site->moon_illuminated_fraction, instant, sky_moon_illuminated_fraction(&frame));
-    check_committed("moon.age_days", site, instant_label, "moon", site->moon_age_days, instant,
-                    sky_moon_age_days(&frame));
-    if (site->moon_phase_name != NULL) {
-        check_string("moon.phase_name", site->label, instant_label, "moon",
-                     sky_moon_phase_name(&frame), site->moon_phase_name[instant]);
+    if (fields & FIELD_STARS) {
+        for (int star = 0; star < STAR_COUNT; ++star) {
+            char body[40];
+            snprintf(body, sizeof(body), "hr %d", SKY_STAR_INPUT_HRS[star]);
+            const int slot = SKY_STAR_INDEX(instant, star);
+            struct sky_radec place;
+            sky_precess((float)SKY_STAR_INPUT_RA_HOURS[star],
+                        (float)SKY_STAR_INPUT_DEC_DEGREES[star], &frame, &place);
+            const struct sky_altaz horizon =
+                sky_altaz_from_equatorial(place.ra_hours, place.dec_degrees, &frame,
+                                          &site->observer);
+            check_committed("stars.ra_hours", site, instant_label, body, site->stars_ra_hours,
+                            slot, place.ra_hours);
+            check_committed("stars.dec_degrees", site, instant_label, body,
+                            site->stars_dec_degrees, slot, place.dec_degrees);
+            check_committed("stars.altitude_degrees", site, instant_label, body,
+                            site->stars_altitude_degrees, slot, horizon.altitude_degrees);
+            check_committed("stars.azimuth_degrees", site, instant_label, body,
+                            site->stars_azimuth_degrees, slot, horizon.azimuth_degrees);
+            check_committed("stars.vmag", site, instant_label, body, site->stars_vmag, slot,
+                            SKY_STAR_INPUT_VMAG[star]);
+        }
     }
 
-    for (int planet = 0; planet < PLANET_COUNT; ++planet) {
-        const char *name = SKY_PLANET_NAMES[planet];
-        const int slot = SKY_PLANET_INDEX(instant, planet);
-        const struct sky_radec place = sky_planet_geocentric_radec(name, &frame);
-        const struct sky_altaz horizon = sky_planet_altaz(name, &frame, &site->observer);
-        struct sky_geocentric geocentric;
-        sky_geocentric_state_vector(name, &frame, &geocentric);
-        check_committed("planets.ra_hours", site, instant_label, name, site->planets_ra_hours, slot,
-                        place.ra_hours);
-        check_committed("planets.dec_degrees", site, instant_label, name,
-                        site->planets_dec_degrees, slot, place.dec_degrees);
-        check_committed("planets.altitude_degrees", site, instant_label, name,
-                        site->planets_altitude_degrees, slot, horizon.altitude_degrees);
-        check_committed("planets.azimuth_degrees", site, instant_label, name,
-                        site->planets_azimuth_degrees, slot, horizon.azimuth_degrees);
-        check_committed("planets.distance_au", site, instant_label, name,
-                        site->planets_distance_au, slot, geocentric.distance_au);
+    struct sky_radec sun = {0.0f, 0.0f};
+    float sun_altitude = 0.0f;
+    struct sky_altaz sun_horizon = {0.0f, 0.0f};
+    if (fields & (FIELD_SUN | FIELD_TWILIGHT)) {
+        sun = sky_sun_apparent_position(&frame);
+        sun_altitude = sky_sun_altitude(&frame, &site->observer);
+        sun_horizon = sky_altaz_from_equatorial(sun.ra_hours, sun.dec_degrees, &frame,
+                                                &site->observer);
+    }
+    if (fields & FIELD_SUN) {
+        check_committed("sun.ra_hours", site, instant_label, "sun", site->sun_ra_hours, instant,
+                        sun.ra_hours);
+        check_committed("sun.dec_degrees", site, instant_label, "sun", site->sun_dec_degrees,
+                        instant, sun.dec_degrees);
+        check_committed("sun.altitude_degrees", site, instant_label, "sun",
+                        site->sun_altitude_degrees, instant, sun_altitude);
+        check_committed("sun.azimuth_degrees", site, instant_label, "sun",
+                        site->sun_azimuth_degrees, instant, sun_horizon.azimuth_degrees);
+        check_committed("sun.distance_au", site, instant_label, "sun", site->sun_distance_au,
+                        instant, sky_sun_distance_au(&frame));
+    }
+    if (fields & FIELD_TWILIGHT) {
+        check_committed("twilight.sun_altitude_degrees", site, instant_label, "sun",
+                        site->twilight_sun_altitude_degrees, instant, sun_altitude);
+        check_string("twilight.class", site->label, instant_label, "sun",
+                     sky_twilight_class_at(&frame, &site->observer),
+                     site->twilight_class[instant]);
+    }
+
+    if (fields & FIELD_MOON) {
+        const struct sky_radec moon = sky_moon_geocentric_position(&frame);
+        const struct sky_altaz moon_horizon = sky_moon_altaz(&frame, &site->observer);
+        check_committed("moon.ra_hours", site, instant_label, "moon", site->moon_ra_hours, instant,
+                        moon.ra_hours);
+        check_committed("moon.dec_degrees", site, instant_label, "moon", site->moon_dec_degrees,
+                        instant, moon.dec_degrees);
+        check_committed("moon.altitude_degrees", site, instant_label, "moon",
+                        site->moon_altitude_degrees, instant, moon_horizon.altitude_degrees);
+        check_committed("moon.azimuth_degrees", site, instant_label, "moon",
+                        site->moon_azimuth_degrees, instant, moon_horizon.azimuth_degrees);
+        check_committed("moon.distance_km", site, instant_label, "moon", site->moon_distance_km,
+                        instant, sky_moon_distance_km(&frame));
+        check_committed("moon.parallax_degrees", site, instant_label, "moon",
+                        site->moon_parallax_degrees, instant,
+                        sky_moon_parallax_degrees(&frame));
+        check_committed("moon.phase_angle_degrees", site, instant_label, "moon",
+                        site->moon_phase_angle_degrees, instant,
+                        sky_moon_phase_angle_degrees(&frame));
+        check_committed("moon.illuminated_fraction", site, instant_label, "moon",
+                        site->moon_illuminated_fraction, instant,
+                        sky_moon_illuminated_fraction(&frame));
+        check_committed("moon.age_days", site, instant_label, "moon", site->moon_age_days, instant,
+                        sky_moon_age_days(&frame));
+        if (site->moon_phase_name != NULL) {
+            check_string("moon.phase_name", site->label, instant_label, "moon",
+                         sky_moon_phase_name(&frame), site->moon_phase_name[instant]);
+        }
+    }
+
+    if (fields & FIELD_PLANETS) {
+        for (int planet = 0; planet < PLANET_COUNT; ++planet) {
+            const char *name = SKY_PLANET_NAMES[planet];
+            const int slot = SKY_PLANET_INDEX(instant, planet);
+            const struct sky_radec place = sky_planet_geocentric_radec(name, &frame);
+            const struct sky_altaz horizon = sky_planet_altaz(name, &frame, &site->observer);
+            struct sky_geocentric geocentric;
+            sky_geocentric_state_vector(name, &frame, &geocentric);
+            check_committed("planets.ra_hours", site, instant_label, name,
+                            site->planets_ra_hours, slot, place.ra_hours);
+            check_committed("planets.dec_degrees", site, instant_label, name,
+                            site->planets_dec_degrees, slot, place.dec_degrees);
+            check_committed("planets.altitude_degrees", site, instant_label, name,
+                            site->planets_altitude_degrees, slot, horizon.altitude_degrees);
+            check_committed("planets.azimuth_degrees", site, instant_label, name,
+                            site->planets_azimuth_degrees, slot, horizon.azimuth_degrees);
+            check_committed("planets.distance_au", site, instant_label, name,
+                            site->planets_distance_au, slot, geocentric.distance_au);
+        }
     }
 }
 
@@ -1104,6 +1160,475 @@ static void run_jd_local_readout_checks(void) {
 }
 
 /* ---------------------------------------------------------------------------
+ * The N64P-8 final acceptance emitter modes, folded in from the per-ticket
+ * acceptance emitter -- since deleted, its oracles living on in the feature
+ * files -- so `make test-c` genuinely builds and runs them.  They are
+ * workload-driven: the workload rides on the command line
+ * after the mode name, each mode prints one deterministic row per input in the
+ * exact format the emitter printed -- so the pytest oracles moved into the
+ * feature files keep their parse shape -- the invariants the C side can state
+ * without the model are checked, and the run ends through run_mode's checks
+ * tally and result line like every other mode.  A malformed workload or a size
+ * mismatch names the mode on stderr and exits 2, the emitter convention; an
+ * unknown mode keeps this harness's own exit 1.
+ *
+ * The flow mode's colour and fade columns walk the twilight ramp and the
+ * per-star fade the render side owns (starfield_twilight_rgb and
+ * starfield_star_fade, src/render/starfield.c).  This harness links no render
+ * unit -- Makefile's SKY_SRCS is the src/sky/ set alone -- so those two are
+ * restated below from the same constants and windows, not re-derived: the
+ * restatement is the documented ramp and window (docs/specs/N64P-8-prd.yaml
+ * EPIC-3's Decision), the render harness holds the originals, and the pytest
+ * side re-derives both independently and judges the rows.
+ * ------------------------------------------------------------------------- */
+
+/* The twilight ramp's four rung limits, in degrees of geometric Sun altitude,
+ * and its five rung colours in red-green-blue order: the numbers
+ * starfield_twilight_rgb walks (src/render/starfield.c), restated because this
+ * harness links no render unit. */
+#define FLOW_RAMP_NIGHT_LIMIT_DEGREES (-18.0f)
+#define FLOW_RAMP_ASTRONOMICAL_LIMIT_DEGREES (-12.0f)
+#define FLOW_RAMP_NAUTICAL_LIMIT_DEGREES (-6.0f)
+#define FLOW_RAMP_DAY_LIMIT_DEGREES (-0.8333f)
+
+static const uint8_t FLOW_RAMP_NIGHT_RGB[3] = {0u, 0u, 0u};
+static const uint8_t FLOW_RAMP_ASTRONOMICAL_RGB[3] = {2u, 4u, 12u};
+static const uint8_t FLOW_RAMP_NAUTICAL_RGB[3] = {6u, 12u, 32u};
+static const uint8_t FLOW_RAMP_CIVIL_RGB[3] = {24u, 52u, 104u};
+static const uint8_t FLOW_RAMP_DAY_RGB[3] = {96u, 152u, 216u};
+
+/* The fade window's vmag ends: the packed magnitude range the fade clamps
+ * onto, bright 0 to faint 6.5 (STARFIELD_MAG_DIM and STARFIELD_MAG_BRIGHT in
+ * src/render/starfield.c). */
+#define FLOW_FADE_VMAG_BRIGHT 0.0f
+#define FLOW_FADE_VMAG_FAINTEST 6.5f
+
+/* The ramp, restated: the background colour the Sun's altitude walks through
+ * the five rungs, piecewise-linear inside the band and clamped to night and
+ * day outside it.  Same numbers, same windows, same byte conversion as
+ * starfield_twilight_rgb. */
+static void flow_twilight_rgb(float sun_altitude_degrees, uint8_t out[3]) {
+    const uint8_t *low_rung;
+    const uint8_t *high_rung;
+    float low_limit_degrees;
+    float high_limit_degrees;
+    float fraction;
+
+    if (!(sun_altitude_degrees >= FLOW_RAMP_NIGHT_LIMIT_DEGREES)) {
+        out[0] = FLOW_RAMP_NIGHT_RGB[0];
+        out[1] = FLOW_RAMP_NIGHT_RGB[1];
+        out[2] = FLOW_RAMP_NIGHT_RGB[2];
+        return;
+    }
+    if (sun_altitude_degrees >= FLOW_RAMP_DAY_LIMIT_DEGREES) {
+        out[0] = FLOW_RAMP_DAY_RGB[0];
+        out[1] = FLOW_RAMP_DAY_RGB[1];
+        out[2] = FLOW_RAMP_DAY_RGB[2];
+        return;
+    }
+
+    if (sun_altitude_degrees < FLOW_RAMP_ASTRONOMICAL_LIMIT_DEGREES) {
+        low_rung = FLOW_RAMP_NIGHT_RGB;
+        high_rung = FLOW_RAMP_ASTRONOMICAL_RGB;
+        low_limit_degrees = FLOW_RAMP_NIGHT_LIMIT_DEGREES;
+        high_limit_degrees = FLOW_RAMP_ASTRONOMICAL_LIMIT_DEGREES;
+    } else if (sun_altitude_degrees < FLOW_RAMP_NAUTICAL_LIMIT_DEGREES) {
+        low_rung = FLOW_RAMP_ASTRONOMICAL_RGB;
+        high_rung = FLOW_RAMP_NAUTICAL_RGB;
+        low_limit_degrees = FLOW_RAMP_ASTRONOMICAL_LIMIT_DEGREES;
+        high_limit_degrees = FLOW_RAMP_NAUTICAL_LIMIT_DEGREES;
+    } else {
+        low_rung = FLOW_RAMP_NAUTICAL_RGB;
+        high_rung = FLOW_RAMP_CIVIL_RGB;
+        low_limit_degrees = FLOW_RAMP_NAUTICAL_LIMIT_DEGREES;
+        high_limit_degrees = FLOW_RAMP_DAY_LIMIT_DEGREES;
+    }
+
+    fraction = (sun_altitude_degrees - low_limit_degrees)
+               / (high_limit_degrees - low_limit_degrees);
+    for (int channel = 0; channel < 3; ++channel) {
+        float value = (float)low_rung[channel]
+                      + fraction * ((float)high_rung[channel]
+                                    - (float)low_rung[channel]);
+        if (value < 0.0f) {
+            value = 0.0f;
+        }
+        if (value > 255.0f) {
+            value = 255.0f;
+        }
+        out[channel] = (uint8_t)(value + 0.5f);
+    }
+}
+
+/* The per-star fade factor, restated: the linear 1-to-0 walk across the
+ * star's own window, whose edges run between the ramp's limits -- the faint
+ * end over the night-to-astronomical band, the bright end over the
+ * nautical-to-day band, so faint stars vanish first.  Same numbers, same
+ * windows, same clamps as starfield_star_fade. */
+static float flow_star_fade(float sun_altitude_degrees, float vmag) {
+    float clamped_vmag;
+    float faint_fraction;
+    float lower_edge_degrees;
+    float upper_edge_degrees;
+    float factor;
+
+    clamped_vmag = vmag;
+    if (clamped_vmag < FLOW_FADE_VMAG_BRIGHT) {
+        clamped_vmag = FLOW_FADE_VMAG_BRIGHT;
+    }
+    if (clamped_vmag > FLOW_FADE_VMAG_FAINTEST) {
+        clamped_vmag = FLOW_FADE_VMAG_FAINTEST;
+    }
+    faint_fraction = (clamped_vmag - FLOW_FADE_VMAG_BRIGHT)
+                     / (FLOW_FADE_VMAG_FAINTEST - FLOW_FADE_VMAG_BRIGHT);
+
+    lower_edge_degrees = FLOW_RAMP_NAUTICAL_LIMIT_DEGREES
+        + faint_fraction * (FLOW_RAMP_NIGHT_LIMIT_DEGREES
+                            - FLOW_RAMP_NAUTICAL_LIMIT_DEGREES);
+    upper_edge_degrees = FLOW_RAMP_DAY_LIMIT_DEGREES
+        + faint_fraction * (FLOW_RAMP_ASTRONOMICAL_LIMIT_DEGREES
+                            - FLOW_RAMP_DAY_LIMIT_DEGREES);
+
+    if (!(sun_altitude_degrees >= lower_edge_degrees)) {
+        return 1.0f;
+    }
+    if (sun_altitude_degrees >= upper_edge_degrees) {
+        return 0.0f;
+    }
+
+    factor = 1.0f - (sun_altitude_degrees - lower_edge_degrees)
+                    / (upper_edge_degrees - lower_edge_degrees);
+    if (factor < 0.0f) {
+        factor = 0.0f;
+    }
+    if (factor > 1.0f) {
+        factor = 1.0f;
+    }
+    return factor;
+}
+
+/* One whole-number workload field: strtoll over the whole token, rejecting
+ * anything that is not a bare integer. */
+static int mode_parse_long(const char *text, long *value) {
+    char *end = NULL;
+    long long parsed;
+
+    if (text == NULL || *text == '\0') {
+        return 0;
+    }
+    parsed = strtoll(text, &end, 10);
+    if (end == NULL || *end != '\0') {
+        return 0;
+    }
+    *value = (long)parsed;
+    return 1;
+}
+
+/* One float workload field: strtof over the whole token. */
+static int mode_parse_float(const char *text, float *value) {
+    char *end = NULL;
+    float parsed;
+
+    if (text == NULL || *text == '\0') {
+        return 0;
+    }
+    parsed = strtof(text, &end);
+    if (end == NULL || *end != '\0') {
+        return 0;
+    }
+    *value = parsed;
+    return 1;
+}
+
+/* One double workload field: strtod over the whole token. */
+static int mode_parse_double(const char *text, double *value) {
+    char *end = NULL;
+    double parsed;
+
+    if (text == NULL || *text == '\0') {
+        return 0;
+    }
+    parsed = strtod(text, &end);
+    if (end == NULL || *end != '\0') {
+        return 0;
+    }
+    *value = parsed;
+    return 1;
+}
+
+/* A malformed workload or a size mismatch: name the mode and the problem on
+ * stderr and exit 2, the emitter convention the folded modes keep. */
+static int mode_malformed(const char *mode, const char *problem) {
+    fprintf(stderr, "harness: %s %s\n", mode, problem);
+    return 2;
+}
+
+/* One invariant the C side can state without the model: the row it belongs
+ * to, and whether it holds.  A failed invariant prints a FAIL row naming the
+ * input and feeds the checks tally run_mode ends with. */
+static void mode_check(const char *row, int ok) {
+    total_checks += 1;
+    if (!ok) {
+        total_failures += 1;
+        printf("FAIL field %s invariant\n", row);
+    }
+}
+
+/* The speed ladder's clamp over every index: one row per (index, direction)
+ * pair the workload names, the rung the press lands on. */
+static int run_ladder_mode(int argc, char **argv) {
+    long count;
+    long index;
+    int position;
+
+    if (argc < 3 || !mode_parse_long(argv[2], &count) || count < 0) {
+        return mode_malformed("ladder", "needs a count");
+    }
+    if ((long)(argc - 3) != count * 2) {
+        return mode_malformed("ladder", "workload size mismatch");
+    }
+
+    printf("steps v0=%.9g v1=%.9g v2=%.9g v3=%.9g\n",
+           (double)skytime_speed_steps[0], (double)skytime_speed_steps[1],
+           (double)skytime_speed_steps[2], (double)skytime_speed_steps[3]);
+
+    position = 3;
+    for (index = 0; index < count; ++index) {
+        long fields[2];
+        char row[48];
+        char problem[64];
+        int next;
+        long stepped;
+        int expected;
+
+        if (!mode_parse_long(argv[position], &fields[0])
+            || !mode_parse_long(argv[position + 1], &fields[1])) {
+            snprintf(problem, sizeof(problem), "row %ld malformed", index);
+            return mode_malformed("ladder", problem);
+        }
+        position += 2;
+
+        next = skytime_speed_index_step((int)fields[0], (int)fields[1]);
+        printf("spd i=%ld index=%ld dir=%ld next=%d\n",
+               index, fields[0], fields[1], next);
+        snprintf(row, sizeof(row), "ladder row %ld", index);
+        stepped = fields[0] + fields[1];
+        expected = stepped < 0 ? 0 : (stepped > 3 ? 3 : (int)stepped);
+        mode_check(row, next == expected);
+    }
+    return 0;
+}
+
+/* The DE421-bounded advance: one row per (jd, speed, delta) triple, the
+ * instant the clamp lands on, with the window's bounds stated first. */
+static int run_advance_mode(int argc, char **argv) {
+    long count;
+    long index;
+    int position;
+    const double min_jd = /* double: JD spacing at 2.4e6 */
+        skytime_jd_from_utc(1900, 1, 1, 0, 0, 0);
+    const double max_jd = /* double: JD spacing at 2.4e6 */
+        skytime_jd_from_utc(2050, 1, 1, 0, 0, 0);
+
+    if (argc < 3 || !mode_parse_long(argv[2], &count) || count < 0) {
+        return mode_malformed("advance", "needs a count");
+    }
+    if ((long)(argc - 3) != count * 3) {
+        return mode_malformed("advance", "workload size mismatch");
+    }
+
+    printf("bounds min=%.12f max=%.12f\n", min_jd, max_jd);
+
+    position = 3;
+    for (index = 0; index < count; ++index) {
+        double jd;
+        float speed;
+        float delta;
+        double out;
+        char row[48];
+        char problem[64];
+
+        if (!mode_parse_double(argv[position], &jd)
+            || !mode_parse_float(argv[position + 1], &speed)
+            || !mode_parse_float(argv[position + 2], &delta)) {
+            snprintf(problem, sizeof(problem), "row %ld malformed", index);
+            return mode_malformed("advance", problem);
+        }
+        position += 3;
+
+        out = skytime_advance_jd(jd, speed, delta, min_jd, max_jd);
+        printf("adv i=%ld out=%.12f\n", index, out);
+        snprintf(row, sizeof(row), "advance row %ld", index);
+        mode_check(row, out >= min_jd && out <= max_jd);
+    }
+    return 0;
+}
+
+/* The JD-to-local readout: one row per (jd, offset) pair, the civil fields
+ * the readout shows for that instant. */
+static int run_fromjd_mode(int argc, char **argv) {
+    long count;
+    long index;
+    int position;
+
+    if (argc < 3 || !mode_parse_long(argv[2], &count) || count < 0) {
+        return mode_malformed("fromjd", "needs a count");
+    }
+    if ((long)(argc - 3) != count * 2) {
+        return mode_malformed("fromjd", "workload size mismatch");
+    }
+
+    position = 3;
+    for (index = 0; index < count; ++index) {
+        double jd;
+        float offset;
+        struct sky_local_time local;
+        char row[48];
+        char problem[64];
+
+        if (!mode_parse_double(argv[position], &jd)
+            || !mode_parse_float(argv[position + 1], &offset)) {
+            snprintf(problem, sizeof(problem), "row %ld malformed", index);
+            return mode_malformed("fromjd", problem);
+        }
+        position += 2;
+
+        sky_local_time_from_jd(jd, offset, &local);
+        printf("fjd i=%ld y=%d mo=%d d=%d h=%d mi=%d s=%d\n",
+               index, local.year, local.month, local.day,
+               local.hour, local.minute, local.second);
+        snprintf(row, sizeof(row), "fromjd row %ld", index);
+        mode_check(row, local.month >= 1 && local.month <= 12
+                   && local.day >= 1 && local.day <= 31
+                   && local.hour >= 0 && local.hour <= 23
+                   && local.minute >= 0 && local.minute <= 59
+                   && local.second >= 0 && local.second <= 59);
+    }
+    return 0;
+}
+
+/* The daylight twilight-class flow: one row per step of the running clock --
+ * the start instant, then each advanced instant -- with the Sun's altitude,
+ * its twilight class, the ramp's background colour and the three faint-first
+ * fade factors the flow draws. */
+static int run_flow_mode(int argc, char **argv) {
+    long fields[6];
+    long steps;
+    float speed;
+    float delta;
+    double jd;
+    double min_jd;
+    double max_jd;
+    struct sky_time time;
+    long step;
+    int i;
+
+    if (argc != 11) {
+        return mode_malformed("flow",
+                              "needs an instant, a speed, a delta and a step count");
+    }
+    for (i = 0; i < 6; ++i) {
+        if (!mode_parse_long(argv[2 + i], &fields[i])) {
+            return mode_malformed("flow", "workload malformed");
+        }
+    }
+    if (!mode_parse_float(argv[8], &speed) || !mode_parse_float(argv[9], &delta)
+        || !mode_parse_long(argv[10], &steps) || steps < 0) {
+        return mode_malformed("flow", "workload malformed");
+    }
+
+    sky_time_build((int)fields[0], (int)fields[1], (int)fields[2],
+                   (int)fields[3], (int)fields[4], (int)fields[5],
+                   &SKY_OBSERVER_BEACON, &time);
+    min_jd = skytime_jd_from_utc(1900, 1, 1, 0, 0, 0); /* double: JD spacing at 2.4e6 */
+    max_jd = skytime_jd_from_utc(2050, 1, 1, 0, 0, 0); /* double: JD spacing at 2.4e6 */
+    jd = time.jd; /* double: JD spacing at 2.4e6 */
+
+    for (step = -1; step <= steps; ++step) {
+        float altitude;
+        uint8_t colour[3];
+        const char *class_name;
+        float f65;
+        float f25;
+        float f0;
+        char row[48];
+
+        if (step >= 0) {
+            jd = skytime_advance_jd(jd, speed, delta, min_jd, max_jd);
+            time.jd = /* double: JD spacing at 2.4e6 */ jd;
+            time.t_centuries = skytime_julian_centuries(jd, HARNESS_J2000_JD);
+            {
+                double gmst = skytime_gmst_hours(jd); /* double: wrap before the downcast */
+                time.gmst_hours = (float)gmst;
+                time.lst_hours = (float)skytime_lst_hours(gmst,
+                                  SKY_OBSERVER_BEACON.longitude_degrees);
+            }
+        }
+
+        altitude = sky_sun_altitude(&time, &SKY_OBSERVER_BEACON);
+        class_name = sky_twilight_class(altitude);
+        flow_twilight_rgb(altitude, colour);
+        f65 = flow_star_fade(altitude, 6.5f);
+        f25 = flow_star_fade(altitude, 2.5f);
+        f0 = flow_star_fade(altitude, 0.0f);
+        printf("fl i=%ld jd=%.12f alt=%.9g class=%s r=%u g=%u b=%u "
+               "f65=%.9g f25=%.9g f0=%.9g\n",
+               step, time.jd, (double)altitude, class_name,
+               (unsigned)colour[0], (unsigned)colour[1], (unsigned)colour[2],
+               (double)f65, (double)f25, (double)f0);
+        snprintf(row, sizeof(row), "flow row %ld", step);
+        mode_check(row, jd >= min_jd && jd <= max_jd
+                   && class_name != NULL
+                   && f65 >= 0.0f && f65 <= 1.0f
+                   && f25 >= 0.0f && f25 <= 1.0f
+                   && f0 >= 0.0f && f0 <= 1.0f);
+    }
+    return 0;
+}
+
+/* The offsetstep clamp: one row per (hours, steps) pair, the session offset
+ * the whole-hour step lands on, clamped to the civil range UTC-12..UTC+14. */
+static int run_offsetstep_mode(int argc, char **argv) {
+    long count;
+    long index;
+    int position;
+
+    if (argc < 3 || !mode_parse_long(argv[2], &count) || count < 0) {
+        return mode_malformed("offsetstep", "needs a count");
+    }
+    if ((long)(argc - 3) != count * 2) {
+        return mode_malformed("offsetstep", "workload size mismatch");
+    }
+
+    position = 3;
+    for (index = 0; index < count; ++index) {
+        float hours;
+        long steps;
+        float out;
+        float stepped;
+        float expected;
+        char row[48];
+        char problem[64];
+
+        if (!mode_parse_float(argv[position], &hours)
+            || !mode_parse_long(argv[position + 1], &steps)) {
+            snprintf(problem, sizeof(problem), "row %ld malformed", index);
+            return mode_malformed("offsetstep", problem);
+        }
+        position += 2;
+
+        out = sky_local_step_offset_hours(hours, (int)steps);
+        printf("offs i=%ld in=%.9g steps=%ld out=%.9g\n",
+               index, (double)hours, steps, (double)out);
+        snprintf(row, sizeof(row), "offsetstep row %ld", index);
+        stepped = hours + (float)steps;
+        expected = stepped < -12.0f ? -12.0f : (stepped > 14.0f ? 14.0f : stepped);
+        mode_check(row, out == expected);
+    }
+    return 0;
+}
+
+/* ---------------------------------------------------------------------------
  * The worst-error table: one row per committed quantity, sorted by how much of
  * its published band the worst observed error used, printed and written to
  * build/worst_errors.txt so a pass reports its margins and a failure reports
@@ -1160,7 +1685,11 @@ static int write_worst_error_report(const struct Quantity *const *ordered, int c
     return 1;
 }
 
-int main(void) {
+/* The fixed sections, in the order and with the row formats the argument-free
+ * run has always printed: the header, every committed vector at every site,
+ * the Kepler diagnostics, the speed ladder and JD-to-local rows, the
+ * worst-error table and the checks tally. */
+static int run_fixed_report(void) {
     printf("model_version %s\n", SKY_VECTORS_MODEL_VERSION);
     printf("harness %s: %d instants at %d sites: %d stars, sun, twilight, moon, %d planets\n",
            SKY_VECTORS_GENERATED_BY, INSTANT_COUNT, SITE_COUNT + 1, STAR_COUNT, PLANET_COUNT);
@@ -1175,12 +1704,12 @@ int main(void) {
 
     const struct RunSite beacon = beacon_site();
     for (int instant = 0; instant < INSTANT_COUNT; ++instant) {
-        run_instant(&beacon, instant);
+        run_instant(&beacon, instant, FIELD_ALL);
     }
     for (int site = 0; site < SITE_COUNT; ++site) {
         const struct RunSite cross_check = cross_check_site(site);
         for (int instant = 0; instant < INSTANT_COUNT; ++instant) {
-            run_instant(&cross_check, instant);
+            run_instant(&cross_check, instant, FIELD_ALL);
         }
     }
 
@@ -1209,4 +1738,82 @@ int main(void) {
         return 1;
     }
     return written ? 0 : 2;
+}
+
+/* One vector mode: only that family's checks at every site and instant.  The
+ * six vector modes together compare exactly the fields the fixed run compares
+ * in its vector loop, so their checks tally to the fixed run's vector share. */
+static void run_vector_mode(unsigned fields) {
+    const struct RunSite beacon = beacon_site();
+    for (int instant = 0; instant < INSTANT_COUNT; ++instant) {
+        run_instant(&beacon, instant, fields);
+    }
+    for (int site = 0; site < SITE_COUNT; ++site) {
+        const struct RunSite cross_check = cross_check_site(site);
+        for (int instant = 0; instant < INSTANT_COUNT; ++instant) {
+            run_instant(&cross_check, instant, fields);
+        }
+    }
+}
+
+/* One argv mode: print only that mode's rows, then the checks tally and the
+ * result PASS|FAIL line -- the shape the fixed run ends with, minus the header,
+ * the other sections and the worst-error report, which a partial table must not
+ * overwrite.  An unknown mode names itself on stderr and exits 1, the
+ * harness's failure status.  The five emitter modes (ladder, advance, fromjd,
+ * flow, offsetstep) take their workload on the command line and print the
+ * N64P-8 final acceptance rows in their original formats; a malformed workload
+ * exits 2 without the tally, the emitter convention. */
+static int run_mode(int argc, char **argv) {
+    const char *mode = argv[1];
+    unsigned fields = 0;
+    int emitter_status = 0;
+    if (strcmp(mode, "time") == 0) {
+        fields = FIELD_TIME;
+    } else if (strcmp(mode, "stars") == 0) {
+        fields = FIELD_STARS;
+    } else if (strcmp(mode, "sun") == 0) {
+        fields = FIELD_SUN;
+    } else if (strcmp(mode, "twilight") == 0) {
+        fields = FIELD_TWILIGHT;
+    } else if (strcmp(mode, "moon") == 0) {
+        fields = FIELD_MOON;
+    } else if (strcmp(mode, "planets") == 0) {
+        fields = FIELD_PLANETS;
+    } else if (strcmp(mode, "kepler") == 0) {
+        print_kepler_diagnostics();
+    } else if (strcmp(mode, "speed") == 0) {
+        run_speed_ladder_checks();
+    } else if (strcmp(mode, "jdlocal") == 0) {
+        run_jd_local_readout_checks();
+    } else if (strcmp(mode, "ladder") == 0) {
+        emitter_status = run_ladder_mode(argc, argv);
+    } else if (strcmp(mode, "advance") == 0) {
+        emitter_status = run_advance_mode(argc, argv);
+    } else if (strcmp(mode, "fromjd") == 0) {
+        emitter_status = run_fromjd_mode(argc, argv);
+    } else if (strcmp(mode, "flow") == 0) {
+        emitter_status = run_flow_mode(argc, argv);
+    } else if (strcmp(mode, "offsetstep") == 0) {
+        emitter_status = run_offsetstep_mode(argc, argv);
+    } else {
+        fprintf(stderr, "harness: unknown mode %s\n", mode);
+        return 1;
+    }
+    if (emitter_status != 0) {
+        return emitter_status;
+    }
+    if (fields != 0) {
+        run_vector_mode(fields);
+    }
+    printf("checks %d failures %d\n", total_checks, total_failures);
+    printf("result %s\n", total_failures == 0 ? "PASS" : "FAIL");
+    return total_failures != 0 ? 1 : 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1) {
+        return run_mode(argc, argv);
+    }
+    return run_fixed_report();
 }

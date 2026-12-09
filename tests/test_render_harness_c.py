@@ -86,12 +86,32 @@ without paying for the whole sky library:
   band turns the rung-4 off-band segment drawable, fails exactly the
   off-band check and is reproduced by the widened-band oracle.
 
+* the N64P-7 final acceptance fold's tonight sweep: the list contract at nine
+  swept instants through tests/c/final_acceptance_main.c -- built once per
+  session through tests/oracle.py, never here -- held to the PRD's list
+  numbers restated below as named constants, to the eight-point compass rule
+  re-derived from the header, and to the committed Python sky model's own Moon
+  and planet places inside the bands tests/vectors/model_outputs.json commits;
+  the per-name committed-name check is held C-side by this harness's own
+  tonight rows, and the emitter's tonight refusals are asserted here too.
+
+* the N64P-11 final acceptance fold's sweep: the deleted gate's 93-view
+  workload now rides tests/c/render_main.c's `sweep` and `guard` argv modes --
+  the workload, the witness table and the fin-row half live in
+  tests/test_horizon_harness_c.py, imported below -- and this file holds the
+  sweep's compass, readout and guard half against the double oracles the fixed
+  compass and readout rows are held against -- the same gnomonic chain with
+  the anchor and the cull rules named, the same formatter arithmetic -- at the
+  sweep's wider conditioning band, with the deleted gate's ambiguity skips,
+  cross-stage invariants, witness verdicts and anti-vacuity floors.
+
 Run with `python3 -m pytest -q tests/test_render_harness_c.py` or as part of `make test`.
 The harness itself is built and run with only the host C compiler; the body placement
 oracle additionally asks Skyfield, with the committed ephemeris and no network.
 """
 
 import itertools
+import json
 import math
 import re
 import shutil
@@ -101,7 +121,33 @@ from pathlib import Path
 
 import pytest
 
-from skymodel import coordinates, timeutils
+from oracle import (  # noqa: F401
+    TONIGHT_ENTRY_ROW_RE,
+    TONIGHT_ROW_RE,
+    TONIGHT_SWEEP_DAY_INSTANTS,
+    TONIGHT_SWEEP_NIGHT_INSTANTS,
+    final_acceptance_harness,
+    run_final_acceptance_mode,
+)
+from skymodel import coordinates, moon, observer, planets, timeutils, twilight
+
+# The folded N64P-11 sweep's workload, witness table, fin-row parser and
+# horizon oracle live in tests/test_horizon_harness_c.py -- the file that owns
+# the sweep's fin half -- imported here so the 93 views are committed once and
+# the two halves of the sweep cannot drift apart.  Specific names only, so
+# importing the gate does not re-collect its tests; folded_sweep_output is a
+# fixture, imported so the sweep runs once for both halves -- pytest resolves
+# it by name, which is why the import carries F401 and the fixture parameter
+# below carries F811, the arrangement tests/test_sky_moon_c.py sets.
+from test_horizon_harness_c import (  # noqa: F401
+    AMBIGUITY_MARGIN_PX,
+    EXPLICIT_VIEW_TABLE,
+    FINAL_VIEWS,
+    TOL_SWEEP_POS_PX,
+    _folded_fin_rows,
+    _horizon_reference,
+    folded_sweep_output,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD_DIR = ROOT / "build" / "c"
@@ -1050,19 +1096,26 @@ def _tint_reference(
 
 
 @pytest.fixture(scope="session")
-def harness_output() -> str:
-    """Build and run tests/c/render_main.c once per session, into build/c/.
+def harness_build() -> Path:
+    """Build tests/c/render_main.c once per session, into build/c/, and return the
+    harness path.
 
     The objects and the binary land in the same directory and under the same names
     `make test-c` uses -- coords.o, time.o, observer.o, sun.o, moon.o, planets.o,
     starfield.o, render_main.o and render_harness -- so the gate compiles exactly the
-    translation units the console render layer is made of, with the same flags.  The
-    assertion carries both streams, so a failing check prints its own measured numbers.
+    translation units the console render layer is made of, with the same flags.
     """
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     executable = _build(BUILD_DIR)
     assert executable == HARNESS, executable
-    run = _run(executable)
+    return executable
+
+
+@pytest.fixture(scope="session")
+def harness_output(harness_build: Path) -> str:
+    """Run the session build argument-free and return its stdout.  The assertion
+    carries both streams, so a failing check prints its own measured numbers."""
+    run = _run(harness_build)
     assert run.returncode == 0, f"the render harness failed:\n{run.stdout}\n{run.stderr}"
     assert not run.stderr.strip(), f"the render harness writes stderr:\n{run.stderr}"
     return run.stdout
@@ -1671,6 +1724,73 @@ def test_body_placement_rows_match_skyfield(oracle, beacon, harness_output: str)
             f"{name}: harness azimuth {azimuth:.6f} deg is more than {tolerance} deg "
             f"from the Skyfield reference {want_azimuth:.6f} deg at {BODY_INSTANT}"
         )
+
+
+def test_body_planet_names_are_accepted_by_planets_c() -> None:
+    """The five planet names the harness places are names src/sky/planets.c
+    accepts, so a catalog/library drift fails here and not only on screen.
+
+    The harness's BODY_NAMES carry the Sun, the Moon and the five visible
+    planets; the five planets (mercury, venus, mars, jupiter, saturn) are the
+    names the harness passes to sky_planet_altaz, and src/sky/planets.c's
+    BODY_NAMES is the table those entry points validate against.  A planet name
+    the harness asks for but the library does not carry would fail the body
+    placement rows above, but this check pins the contract explicitly: the five
+    planet names are a subset of the library's accepted names.
+    """
+    planets_c = ROOT / "src" / "sky" / "planets.c"
+    text = planets_c.read_text(encoding="utf-8")
+    match = re.search(r"BODY_NAMES\[\w+\]\s*=\s*\{([^}]*)\}", text)
+    assert match is not None, "src/sky/planets.c names no BODY_NAMES array"
+    library_names = set(re.findall(r'"([a-z]+)"', match.group(1)))
+    harness_planets = set(BODY_NAMES[2:])
+    assert harness_planets.issubset(library_names), (
+        f"the harness asks sky_planet_altaz for {sorted(harness_planets)}, "
+        f"which src/sky/planets.c's accepted names {sorted(library_names)} "
+        f"do not all carry"
+    )
+
+
+def test_body_instant_matches_the_harness_source() -> None:
+    """The instant test_body_placement computes the body rows at is BODY_INSTANT.
+
+    The body placement rows are computed at BODY_INSTANT (2026-11-29 03:00 UTC).
+    This check extracts the sky_time_build call from test_body_placement's function
+    body and asserts it matches BODY_INSTANT, so the instant the gate holds the
+    rows to is the instant the body-placement path actually builds.  A harness that
+    moved its clock would print body rows at a different instant, and the Skyfield
+    comparison above would fail; this check catches the drift at the source.
+    """
+    text = MAIN_C.read_text(encoding="utf-8")
+
+    # Extract test_body_placement function body
+    body_pattern = re.compile(
+        r"static void test_body_placement\(void\)\s*\{(.*?)^\}",
+        re.DOTALL | re.MULTILINE
+    )
+    match = body_pattern.search(text)
+    assert match is not None, "tests/c/render_main.c has no test_body_placement function"
+
+    body_text = match.group(1)
+
+    # Find the sky_time_build call within this function
+    instant_pattern = re.compile(
+        r"sky_time_build\(\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+),"
+    )
+    instant_match = instant_pattern.search(body_text)
+    assert instant_match is not None, (
+        "tests/c/render_main.c's test_body_placement builds no instant with a literal date"
+    )
+
+    harness_instant = tuple(int(v) for v in instant_match.groups())
+    expected = (
+        BODY_INSTANT.year, BODY_INSTANT.month, BODY_INSTANT.day,
+        BODY_INSTANT.hour, BODY_INSTANT.minute, BODY_INSTANT.second
+    )
+    assert harness_instant == expected, (
+        f"tests/c/render_main.c's test_body_placement builds an instant at {harness_instant}, "
+        f"but the body placement gate holds the rows to {expected}"
+    )
 
 
 def test_title_safe_rows_are_the_double_rectangle(harness_output: str) -> None:
@@ -3144,3 +3264,1012 @@ def test_widened_segment_guard_band_breaks_the_harness(tmp_path: Path) -> None:
     failed = [row["name"] for row in _rows(run.stdout) if row["state"] == "FAIL"]
     assert failed == [ZOOM_EDGE_ROW_CHECKS[3]], failed
     _assert_zoom_edge_rows_match(run.stdout, guard_max_x=SEGMENT_GUARD_BAND_WIDEN_MAX_X)
+
+
+# The argv modes of tests/c/render_main.c: one per fixed section, named for it.
+# The mapping to the check groups above is what makes the mode runs checkable --
+# a mode prints exactly its section's rows, so its check rows are exactly the
+# group's documented names and the 24 modes partition ALL_CHECKS between them.
+MODE_CHECK_GROUPS = {
+    "centre": "centre",
+    "fov-span": "fov",
+    "zoom-ladder": "zoom",
+    "zoom-rows": "zoom rows",
+    "zoom-edge": "zoom edge rows",
+    "cull": "cull",
+    "off-screen": "off-screen",
+    "magnitude": "magnitude",
+    "tint": "tint",
+    "bv-oracle": None,  # the B-V cases are data rows, not checks
+    "luma-order": "luma order",
+    "apply-view": "apply_view",
+    "bodies": "bodies",
+    "labels": "label",
+    "tonight": "tonight",
+    "rotation": "rotation",
+    "sidereal-parity": "sidereal parity",
+    "twilight": "twilight",
+    "fade": "fade",
+    "moon": "moon phase",
+    "title-safe": "title-safe",
+    "horizon": "horizon",
+    "compass": "compass",
+    "readout": "readout",
+}
+
+GROUP_CHECK_NAMES = dict(CHECK_GROUPS)
+
+
+def _run_mode(executable: Path, mode: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([str(executable), mode], capture_output=True, text=True,
+                          check=False, cwd=ROOT)
+
+
+def test_unknown_render_mode_names_itself_on_stderr_and_exits_one(
+    harness_build: Path,
+) -> None:
+    """The harness's own convention: an unknown mode is named on stderr and exits
+    with the failure status, printing nothing on stdout."""
+    run = _run_mode(harness_build, "nosuchmode")
+    assert run.returncode == 1, f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}"
+    assert "unknown mode nosuchmode" in run.stderr, run.stderr
+    assert run.stdout == "", run.stdout
+
+
+@pytest.mark.parametrize("mode", sorted(MODE_CHECK_GROUPS))
+def test_each_render_mode_prints_only_its_own_section(
+    harness_build: Path, harness_output: str, mode: str
+) -> None:
+    """A mode run prints exactly its section: its check rows are the group's
+    documented names and nothing else, every row it prints occurs in the
+    argument-free run's output, and it ends with the result PASS line."""
+    run = _run_mode(harness_build, mode)
+    assert run.returncode == 0, f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}"
+    assert not run.stderr.strip(), run.stderr
+    checks, failures, result = _counters(run.stdout)
+    assert (failures, result) == (0, "PASS"), run.stdout
+
+    group = MODE_CHECK_GROUPS[mode]
+    expected = GROUP_CHECK_NAMES[group] if group is not None else ()
+    rows = _rows(run.stdout)
+    assert sorted(row["name"] for row in rows) == sorted(expected), (
+        f"the {mode} mode printed {[row['name'] for row in rows]}, "
+        f"its section documents {list(expected)}"
+    )
+    assert len(rows) == len(expected), run.stdout
+    assert checks == len(expected), run.stdout
+
+    fixed_lines = harness_output.splitlines()
+    position = 0
+    for line in run.stdout.splitlines():
+        if line.startswith(("render harness checks ", "result ")):
+            continue
+        while position < len(fixed_lines) and fixed_lines[position] != line:
+            position += 1
+        assert position < len(fixed_lines), (
+            f"the {mode} mode printed a row the fixed run does not carry: {line!r}"
+        )
+        position += 1
+
+
+def test_the_render_modes_partition_the_documented_check_set(
+    harness_build: Path,
+) -> None:
+    """The 24 modes together run exactly the fixed run's checks: their counters
+    sum to the documented check set, so no mode drops or duplicates one."""
+    total = 0
+    for mode in sorted(MODE_CHECK_GROUPS):
+        run = _run_mode(harness_build, mode)
+        assert run.returncode == 0, f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}"
+        checks, failures, _result = _counters(run.stdout)
+        assert failures == 0, run.stdout
+        total += checks
+    assert total == len(ALL_CHECKS), (total, len(ALL_CHECKS))
+
+
+# ---- the N64P-7 final acceptance tonight sweep ---------------------------------
+
+MODEL_OUTPUTS_JSON = ROOT / "tests" / "vectors" / "model_outputs.json"
+
+#: The PRD's three tonight numbers, restated here so the gate can hold the
+#: swept rows against them rather than trusting the harness -- the way the
+#: screen centre and the size bounds above are: one Moon + five planets + ten
+#: stars fill the sixteen slots, the uniform gate is strictly above ten
+#: degrees, and the star source is the committed table's first ten rows
+#: (docs/specs/N64P-7-prd.yaml).
+TONIGHT_LIST_CAPACITY = 16
+TONIGHT_ALTITUDE_GATE_DEGREES = 10.0
+TONIGHT_STAR_ROW_CAP = 10
+
+#: The six committed body labels the tonight list may name outside the star
+#: table, the set tests/c/render_main.c's own tonight rows hold: the Moon and
+#: the five committed planets, in the order rom/main.c's body table draws them.
+#: A swept entry whose name is not one of these carries a star table name,
+#: which is how the sweep counts star entries without reading the generated
+#: table.
+TONIGHT_BODY_LABELS = ("Moon", "Mercury", "Venus", "Mars", "Jupiter", "Saturn")
+
+#: The five committed planets as label-to-catalog pairs: the labels the list
+#: carries and the catalog names skymodel.planets' places take.
+TONIGHT_PLANET_CATALOGS = {
+    "Mercury": "mercury",
+    "Venus": "venus",
+    "Mars": "mars",
+    "Jupiter": "jupiter",
+    "Saturn": "saturn",
+}
+
+#: The eight compass points, from north through east, and the bucketing the
+#: header documents: nearest 45-degree bucket, boundaries at 22.5 + 45*k.
+COMPASS_POINTS = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+
+#: The Sun-side margin the scenario check keeps: a night instant must sit at
+#: least this many degrees below the horizon and a day instant above it, so
+#: the reason contract reads a side the horizon maths cannot flip.
+TONIGHT_SUN_SIDE_MARGIN_DEGREES = 1.0
+
+
+def _model_document() -> dict[str, object]:
+    return json.loads(MODEL_OUTPUTS_JSON.read_text(encoding="utf-8"))
+
+
+def _tonight_jd(instant: tuple[int, int, int, int, int, int]) -> float:
+    """The UTC Julian date of a swept instant, the way the committed vectors
+    build it."""
+    return timeutils.julian_date_from_utc(datetime(*instant))
+
+
+def _python_moon_altaz(jd: float, lst: float) -> tuple[float, float]:
+    """The Moon's geocentric altitude and azimuth at Beacon, the chain
+    tools/generate_vectors.py's moon block commits: the geocentric place
+    through the same horizon conversion everything else uses, no parallax
+    applied (docs/ACCURACY.md's Moon section)."""
+    ra_hours, dec_degrees, _distance = moon.moon_geocentric_position(jd)
+    altitude, azimuth = coordinates.altaz_from_equatorial(
+        ra_hours, dec_degrees, lst, observer.BEACON.latitude_degrees
+    )
+    return altitude, azimuth
+
+
+def _compass_point(azimuth_degrees: float) -> str:
+    """The eight-point compass name re-derived from the header's rule:
+    normalise into [0, 360), add half a bucket, divide one bucket out, and
+    wrap the top bucket back to north."""
+    normalised = azimuth_degrees % 360.0
+    bucket = int((normalised + 22.5) / 45.0)
+    if bucket >= len(COMPASS_POINTS):
+        bucket -= len(COMPASS_POINTS)
+    return COMPASS_POINTS[bucket]
+
+
+def _int_args(rows: list[tuple[int, ...]]) -> list[str]:
+    """Flatten int rows into command-line arguments."""
+    args: list[str] = []
+    for row in rows:
+        args.extend(str(value) for value in row)
+    return args
+
+
+def _parse_tonight(out: str) -> tuple[list[re.Match[str]], dict[int, list[re.Match[str]]]]:
+    """Split the emitter's tonight output into its per-instant header rows
+    and its per-instant entry rows, in print order."""
+    headers: list[re.Match[str]] = []
+    entries: dict[int, list[re.Match[str]]] = {}
+    for line in out.splitlines():
+        header = TONIGHT_ROW_RE.match(line)
+        if header is not None:
+            headers.append(header)
+            continue
+        entry = TONIGHT_ENTRY_ROW_RE.match(line)
+        if entry is not None:
+            entries.setdefault(int(entry.group(1)), []).append(entry)
+    return headers, entries
+
+
+def test_the_tonight_sweep_holds_the_list_contract_at_every_instant(
+    final_acceptance_harness: Path,  # noqa: F811
+) -> None:
+    """At every swept instant the gathered list holds the PRD's contract:
+    the count inside the fixed capacity, the uniform strictly-above-gate rule,
+    the descending-altitude order, no body twice, at most ten star entries,
+    and every compass direction equal to the eight-point bucket the header's
+    rule names for that azimuth.  A non-empty build carries no reason.  The
+    PRD's three numbers are restated above as named constants, so a silently
+    changed constant cannot walk through the sweep unchallenged.  Per-name
+    membership -- every name a committed body or one of the committed table's
+    first ten star rows -- is held C-side by this harness's own tonight rows,
+    "every name is a committed body or star name" at its three committed
+    instants, the ROM fallback among them; the builder may only draw from the
+    committed planet table and the generated star name table, so those three
+    instants witness the contract at every instant.  The instants are not
+    vacuous: the scenario rows put the Sun a full degree to the side they
+    claim, and with the committed sixteen-body set the list is never empty, so
+    every property row here is walked on real entries."""
+    instants = [*TONIGHT_SWEEP_NIGHT_INSTANTS, *TONIGHT_SWEEP_DAY_INSTANTS]
+    out = run_final_acceptance_mode(
+        final_acceptance_harness, "tonight", str(len(instants)), *_int_args(instants)
+    )
+    headers, entries_by_instant = _parse_tonight(out)
+    assert len(headers) == len(instants), f"{len(headers)} of {len(instants)} headers"
+
+    total_entries = 0
+    for index, (header, instant) in enumerate(zip(headers, instants, strict=True)):
+        assert int(header.group(1)) == index
+        count = int(header.group(2))
+        reason = header.group(4).strip()
+        assert 0 <= count <= TONIGHT_LIST_CAPACITY, f"instant {instant}: count {count}"
+        entries = entries_by_instant.get(index, [])
+        assert len(entries) == count, f"instant {instant}: {len(entries)} of {count} entries"
+
+        altitudes: list[float] = []
+        names: list[str] = []
+        star_entries = 0
+        for position, entry in enumerate(entries):
+            assert int(entry.group(2)) == position
+            name = entry.group(3)
+            altitude = float(entry.group(4))
+            azimuth = float(entry.group(5))
+            direction = entry.group(6)
+            assert altitude > TONIGHT_ALTITUDE_GATE_DEGREES, (
+                f"instant {instant} entry {position} {name}: altitude {altitude} "
+                f"is not strictly above the {TONIGHT_ALTITUDE_GATE_DEGREES} degree gate"
+            )
+            if name not in TONIGHT_BODY_LABELS:
+                star_entries += 1
+            expected_direction = _compass_point(azimuth)
+            assert direction == expected_direction, (
+                f"instant {instant} entry {position} {name}: azimuth {azimuth} "
+                f"names {expected_direction}, the list carries {direction}"
+            )
+            altitudes.append(altitude)
+            names.append(name)
+        assert star_entries <= TONIGHT_STAR_ROW_CAP, (
+            f"instant {instant}: {star_entries} star entries, cap {TONIGHT_STAR_ROW_CAP}"
+        )
+        assert len(set(names)) == len(names), f"instant {instant}: a body is listed twice"
+        assert altitudes == sorted(altitudes, reverse=True), (
+            f"instant {instant}: altitudes are not non-increasing: {altitudes}"
+        )
+        assert count > 0, (
+            f"instant {instant}: the committed sixteen-body set never leaves the "
+            "list empty, so an empty build here is a regression"
+        )
+        assert reason == "-", f"instant {instant}: a non-empty build carries reason {reason!r}"
+        total_entries += count
+
+    # The scenario rows: the Sun sits the claimed side of the horizon by a
+    # full degree at every instant, in the Python model the reason contract
+    # reads.
+    for instant in TONIGHT_SWEEP_NIGHT_INSTANTS:
+        altitude = twilight.sun_altitude(_tonight_jd(instant), observer.BEACON)
+        assert altitude < -TONIGHT_SUN_SIDE_MARGIN_DEGREES, (
+            f"night instant {instant}: the Python Sun stands at {altitude} degrees"
+        )
+    for instant in TONIGHT_SWEEP_DAY_INSTANTS:
+        altitude = twilight.sun_altitude(_tonight_jd(instant), observer.BEACON)
+        assert altitude > TONIGHT_SUN_SIDE_MARGIN_DEGREES, (
+            f"day instant {instant}: the Python Sun stands at {altitude} degrees"
+        )
+
+    # The anti-vacuity floor for the sweep as a whole: of the sixteen bodies
+    # gathered, an instant with the Sun down still lists several above the
+    # gate, so require an average of four entries per instant across the
+    # nine -- a harness that printed empty or truncated lists fails here even
+    # though every single-instant row above would pass.
+    assert total_entries >= 4 * len(instants), (
+        f"the sweep gathered only {total_entries} entries across {len(instants)} "
+        "instants, under the four-per-instant floor"
+    )
+
+
+def test_the_tonight_entries_sit_where_the_python_sky_model_puts_them(
+    final_acceptance_harness: Path,  # noqa: F811
+) -> None:
+    """Where the list places the bodies it names outside the star table:
+    every Moon and planet entry sits at the altitude and azimuth the
+    committed Python model computes for that instant, inside the bands
+    tests/vectors/model_outputs.json commits for the C port against this
+    model -- ``moon.altitude_degrees``/``moon.azimuth_degrees`` (1e-2
+    degrees) and ``planets.altitude_degrees``/``planets.azimuth_degrees``
+    (5e-2 degrees), the same bands the committed vectors judge the C port by.
+    Azimuth is compared as the smaller arc between the two values, through
+    the same oracle the body placement rows use.  The sweep is not vacuous:
+    the Moon appears, every one of the five committed planets appears at least
+    once, and the banded entries number in the dozens."""
+    tolerances = _model_document()["tolerances_degrees"]
+    assert isinstance(tolerances, dict)
+    moon_band = float(tolerances["moon.altitude_degrees"])
+    moon_az_band = float(tolerances["moon.azimuth_degrees"])
+    planet_band = float(tolerances["planets.altitude_degrees"])
+    planet_az_band = float(tolerances["planets.azimuth_degrees"])
+
+    instants = [*TONIGHT_SWEEP_NIGHT_INSTANTS, *TONIGHT_SWEEP_DAY_INSTANTS]
+    out = run_final_acceptance_mode(
+        final_acceptance_harness, "tonight", str(len(instants)), *_int_args(instants)
+    )
+    headers, entries_by_instant = _parse_tonight(out)
+    assert len(headers) == len(instants)
+
+    moon_entries = 0
+    planet_labels_seen: set[str] = set()
+    banded = 0
+    for index, (header, instant) in enumerate(zip(headers, instants, strict=True)):
+        count = int(header.group(2))
+        jd = _tonight_jd(instant)
+        lst = timeutils.lst_hours(timeutils.gmst_hours(jd), observer.BEACON.longitude_degrees)
+        moon_altitude, moon_azimuth = _python_moon_altaz(jd, lst)
+        entries = entries_by_instant.get(index, [])
+        assert len(entries) == count
+        for entry in entries:
+            name = entry.group(3)
+            altitude = float(entry.group(4))
+            azimuth = float(entry.group(5))
+            if name == "Moon":
+                moon_entries += 1
+                banded += 1
+                assert abs(altitude - moon_altitude) <= moon_band, (
+                    f"instant {instant} Moon altitude {altitude}, the model says "
+                    f"{moon_altitude}, band {moon_band}"
+                )
+                assert _azimuth_gap_degrees(azimuth, moon_azimuth) <= moon_az_band, (
+                    f"instant {instant} Moon azimuth {azimuth}, the model says "
+                    f"{moon_azimuth}, band {moon_az_band}"
+                )
+            elif name in TONIGHT_PLANET_CATALOGS:
+                planet_labels_seen.add(name)
+                banded += 1
+                py_altitude, py_azimuth, _distance = planets.planet_altaz(
+                    TONIGHT_PLANET_CATALOGS[name], jd, observer.BEACON
+                )
+                assert abs(altitude - py_altitude) <= planet_band, (
+                    f"instant {instant} {name} altitude {altitude}, the model says "
+                    f"{py_altitude}, band {planet_band}"
+                )
+                assert _azimuth_gap_degrees(azimuth, py_azimuth) <= planet_az_band, (
+                    f"instant {instant} {name} azimuth {azimuth}, the model says "
+                    f"{py_azimuth}, band {planet_az_band}"
+                )
+
+    assert moon_entries >= 1, "the sweep never listed the Moon"
+    assert planet_labels_seen == set(TONIGHT_PLANET_CATALOGS), (
+        f"the sweep never listed every committed planet: {sorted(planet_labels_seen)}"
+    )
+    assert banded >= 20, f"only {banded} entries were checked against the model"
+
+
+def test_the_tonight_mode_refuses_a_malformed_row_and_a_size_mismatch(
+    final_acceptance_harness: Path,  # noqa: F811
+) -> None:
+    """The tonight mode fails loudly instead of printing a plausible walk: a
+    field that is not an integer and a workload whose size does not match its
+    count each exit 2 and name the problem on stderr, so the sweeps above
+    cannot pass on a harness that silently dropped their input.  The unknown
+    mode and the localtime and wrap refusals are asserted in
+    tests/test_localtime.py, the offsetstep refusals in tests/test_sky_utc_c.py."""
+    malformed = subprocess.run(
+        [
+            str(final_acceptance_harness),
+            "tonight",
+            "1",
+            "2026",
+            "11",
+            "not-a-number",
+            "3",
+            "0",
+            "0",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert malformed.returncode == 2, malformed.stdout + malformed.stderr
+    assert "malformed" in malformed.stderr
+
+    short = subprocess.run(
+        [
+            str(final_acceptance_harness),
+            "tonight",
+            "2",
+            "2026",
+            "11",
+            "29",
+            "3",
+            "0",
+            "0",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert short.returncode == 2, short.stdout + short.stderr
+    assert "mismatch" in short.stderr
+
+
+# ---- the folded N64P-11 sweep: compass, readout and guard -------------------------
+#
+# tests/c/render_main.c carries the render half of the N64P-11 final acceptance
+# fold as argv emitter modes beside the fixed section modes: `sweep <n>` walks
+# the deleted final acceptance gate's 93-view workload -- the workload, the
+# witness table and the fin-row half live in tests/test_horizon_harness_c.py,
+# imported above -- printing one `cmp` row per compass bucket and one `rdo`
+# row per view beside the `fin` rows, and `guard <az> <alt>` exercises the
+# readout buffer guard.  The rows are read from the build/c binary `make test-c`
+# builds and counted explicitly below, and held against the double oracles the
+# fixed compass and readout rows are held against -- the same gnomonic chain
+# with the anchor and the cull rules named, the same formatter arithmetic -- at
+# the sweep's wider conditioning band, with the deleted gate's ambiguity skips
+# and anti-vacuity floors.
+
+#: The folded sweep mode's compass row shape, as the gate pins it: the view's
+#: own az/alt echo, the bucket and its character count, the raw projected
+#: anchor (ax, ay, av) the placement offsets, the placement itself and the
+#: verdict.  The regex only matches finite decimals, so a NaN or an infinity
+#: fails the row count first rather than parsing.
+SWEEP_CMP_ROW_RE = re.compile(
+    r"^cmp view=(?P<view>\d+) az=(?P<az>-?[0-9.]+) alt=(?P<alt>-?[0-9.]+) "
+    r"b=(?P<b>\d+) chars=(?P<chars>\d+) ax=(?P<ax>-?[0-9.]+) "
+    r"ay=(?P<ay>-?[0-9.]+) av=(?P<av>[01]) x=(?P<x>-?[0-9.]+) "
+    r"y=(?P<y>-?[0-9.]+) visible=(?P<visible>[01])$",
+    re.MULTILINE,
+)
+
+#: The folded sweep mode's readout row shape: the view's own az/alt echo and
+#: the direction line starfield_view_readout wrote.
+SWEEP_RDO_ROW_RE = re.compile(
+    r"^rdo view=(?P<view>\d+) az=(?P<az>-?[0-9.]+) alt=(?P<alt>-?[0-9.]+) "
+    r"text=(?P<text>.*)$",
+    re.MULTILINE,
+)
+
+#: The folded guard mode's row shape: the too-small buffer's untouched verdict
+#: and the full line the exact-size buffer received.
+GUARD_ROW_RE = re.compile(
+    r"^guard small_untouched=(?P<untouched>[01]) exact=(?P<exact>.*)$",
+    re.MULTILINE,
+)
+
+# The compass bucketing, the point count and the readout buffer's maximum, read
+# back out of the sources rather than restated, so the oracles below hold the
+# printed rows to the committed rules -- the same way the zoom oracle reads its
+# ladder out of the source.
+COMPASS_BUCKET_DEGREES = _source_define(STARFIELD_C, "STARFIELD_COMPASS_BUCKET_DEGREES")
+COMPASS_FIRST_BOUNDARY_DEGREES = _source_define(
+    STARFIELD_C, "STARFIELD_COMPASS_FIRST_BOUNDARY_DEGREES")
+COMPASS_POINT_COUNT = _source_int_define(STARFIELD_C, "STARFIELD_COMPASS_POINT_COUNT")
+READOUT_MAX_BYTES = _source_int_define(STARFIELD_H, "STARFIELD_READOUT_MAX_BYTES")
+
+# The compass names, read out of the one table the render layer has rather than
+# restated here, so the readout oracle's bucket order is the source's own.
+_COMPASS_POINTS_RE = re.compile(
+    r"static const char \*const starfield_compass_points\[[^\]]+\]\s*=\s*\{(?P<names>[^}]*)\}",
+    re.DOTALL,
+)
+
+
+def _compass_point_names() -> tuple[str, ...]:
+    """The compass point table of src/render/starfield.c, in bucket order."""
+    text = STARFIELD_C.read_text(encoding="utf-8")
+    match = _COMPASS_POINTS_RE.search(text)
+    assert match is not None, "starfield.c names no starfield_compass_points table"
+    names = tuple(re.findall(r'"([^"]+)"', match["names"]))
+    assert len(names) == COMPASS_POINT_COUNT, (
+        f"the table carries {len(names)} names, the define says {COMPASS_POINT_COUNT}"
+    )
+    return names
+
+
+COMPASS_NAMES = _compass_point_names()
+
+# The asymptote band on the forward component: at or below it the direction is
+# at or past the 90-degree asymptote in both precisions (the band is a hundred
+# times the cull threshold's float32 rounding and far below the sweep's
+# smallest well-conditioned component), so both paths must cull to the zeroed
+# record.
+ASYMPTOTE_FORWARD = 1e-4
+
+# The field every sweep view projects through: the mode builds a
+# zero-initialised view, which carries no rung, so starfield_fov_degrees
+# answers the rung-0 default field -- the fixed 90 x 67.5 degree view every
+# fixed section projects through -- and the sweep's tangents are that field's.
+SWEEP_TAN_HALF_FOV_X = math.tan(math.radians(FOV_X_DEGREES / 2.0))
+SWEEP_TAN_HALF_FOV_Y = math.tan(math.radians(FOV_Y_DEGREES / 2.0))
+
+
+def _sweep_compass_reference(altitude_degrees: float, azimuth_degrees: float,
+                             bucket: int, chars: int) -> dict[str, object]:
+    """The compass placement in double: the bucket's horizon direction
+    projected through the look basis, the behind-view and screen culls, the
+    glyph-height anchor offset, the reserved readout rectangle and the
+    title-safe rectangle.  Returns a dict with the anchor (ax, ay, av) and
+    the placement (x, y, visible); `asymptote` when the forward component is
+    inside the band both precisions cull at, `forward_cull` when the
+    direction is unambiguously behind the view and the star path zeroes the
+    record."""
+    point_azimuth = COMPASS_BUCKET_DEGREES * bucket
+    direction = _unit_vector(0.0, point_azimuth)
+    forward, right, up = _look_basis(altitude_degrees, azimuth_degrees)
+    a = _dot(direction, forward)
+    b = _dot(direction, right)
+    c = _dot(direction, up)
+
+    zeroed = {"asymptote": False, "forward_cull": False, "a": a,
+              "ax": 0.0, "ay": 0.0, "av": 0, "x": 0.0, "y": 0.0, "visible": 0}
+    if abs(a) <= ASYMPTOTE_FORWARD:
+        return {"asymptote": True}
+    if a <= CULL_FORWARD_EPSILON:
+        # Behind the view, unambiguously: the float32 chain's dot product
+        # carries at most a few times 1e-7 of rounding, so a component this
+        # far under the threshold culls in both precisions and the star path
+        # leaves the zeroed record.
+        return {**zeroed, "forward_cull": True}
+
+    ax = ORACLE_SCREEN_HALF_WIDTH + (b / a) * (
+        ORACLE_SCREEN_HALF_WIDTH / SWEEP_TAN_HALF_FOV_X)
+    ay = ORACLE_SCREEN_HALF_HEIGHT - (c / a) * (
+        ORACLE_SCREEN_HALF_HEIGHT / SWEEP_TAN_HALF_FOV_Y)
+    av = 1 if (0.0 <= ax <= SCREEN_MAX_X and 0.0 <= ay <= SCREEN_MAX_Y) else 0
+    result = {"asymptote": False, "forward_cull": False, "a": a,
+              "ax": ax, "ay": ay, "av": av, "x": 0.0, "y": 0.0, "visible": 0}
+    if av == 0:
+        return result
+
+    # The anchor offset: the baseline one glyph height above the horizon
+    # point, the column the horizon point's own.
+    y = ay - ORACLE_GLYPH_HEIGHT
+    result["y"] = y
+    result["x"] = ax
+
+    # The two label rules, decided on the offset placement, then the zeroed
+    # record for anything culled.
+    if ax < LABEL_RESERVED_MAX_X and y < LABEL_RESERVED_MAX_Y:
+        return result
+    safe_max_x = ORACLE_SCREEN_WIDTH - ORACLE_TITLE_SAFE_MARGIN_X
+    safe_max_y = ORACLE_SCREEN_HEIGHT - ORACLE_TITLE_SAFE_MARGIN_Y
+    if not (ax >= ORACLE_TITLE_SAFE_MARGIN_X
+            and ax + chars * ORACLE_GLYPH_ADVANCE <= safe_max_x
+            and y - ORACLE_GLYPH_HEIGHT >= ORACLE_TITLE_SAFE_MARGIN_Y
+            and y <= safe_max_y):
+        return result
+    result["visible"] = 1
+    return result
+
+
+def _normalize_deg(angle: float) -> float:
+    """The wrap skytime_normalize_deg states: fmod into [0, 360)."""
+    wrapped = math.fmod(angle, 360.0)
+    if wrapped < 0.0:
+        wrapped += 360.0
+    if wrapped >= 360.0:
+        wrapped = 0.0
+    return wrapped
+
+
+def _readout_reference(azimuth_degrees: float, altitude_degrees: float) -> str:
+    """The panel's direction line in double: the bucket name, the wrapped
+    three-digit azimuth, the clamped integer altitude in the %02d forms the
+    formatter's own branches state -- exact string, no tolerance."""
+    normalised = _normalize_deg(azimuth_degrees)
+    bucket = int((normalised + COMPASS_FIRST_BOUNDARY_DEGREES)
+                 / COMPASS_BUCKET_DEGREES)
+    if bucket >= COMPASS_POINT_COUNT:
+        bucket -= COMPASS_POINT_COUNT
+    name = COMPASS_NAMES[bucket]
+    az_digits = int(normalised)  # truncation towards zero, [0, 359]
+    altitude = min(max(altitude_degrees, -90.0), 90.0)
+    alt_digits = int(altitude)  # truncation towards zero, [-90, 90]
+    if alt_digits < 0:
+        alt_field = f"-{-alt_digits}"
+    elif alt_digits < 10:
+        alt_field = f"0{alt_digits}"
+    else:
+        alt_field = f"{alt_digits}"
+    return f"{name} {az_digits:03d} / {alt_field}"
+
+
+def _is_ambiguous_compass(ref: dict[str, object], chars: int) -> bool:
+    """True when any cull decision the placement made sits within the
+    ambiguity margin of its bound, so the float32 chain could land on the
+    other side and the strict comparison would not be about the rule.  A
+    behind-view record is decided: the component is unambiguously under the
+    threshold in both precisions."""
+    if ref["asymptote"] or ref["forward_cull"]:
+        return bool(ref["asymptote"])
+    ax, ay, y = float(ref["ax"]), float(ref["ay"]), float(ref["y"])
+    safe_max_x = ORACLE_SCREEN_WIDTH - ORACLE_TITLE_SAFE_MARGIN_X
+    safe_max_y = ORACLE_SCREEN_HEIGHT - ORACLE_TITLE_SAFE_MARGIN_Y
+    bounds = (
+        (ax, 0.0), (ax, SCREEN_MAX_X),
+        (ay, 0.0), (ay, SCREEN_MAX_Y),
+        (ax, LABEL_RESERVED_MAX_X), (y, LABEL_RESERVED_MAX_Y),
+        (ax, ORACLE_TITLE_SAFE_MARGIN_X),
+        (ax + chars * ORACLE_GLYPH_ADVANCE, safe_max_x),
+        (y - ORACLE_GLYPH_HEIGHT, ORACLE_TITLE_SAFE_MARGIN_Y),
+        (y, safe_max_y),
+    )
+    return any(abs(value - bound) <= AMBIGUITY_MARGIN_PX for value, bound in bounds)
+
+
+def _run_emitter_mode(executable: Path, *args: str) -> str:
+    """Run one folded emitter mode and return its stdout.  The emitter modes
+    print their rows, the checks tally and the result line, and nothing else:
+    no stderr on success, exit 1 on an unknown mode, exit 2 on a malformed
+    workload."""
+    run = subprocess.run([str(executable), *args], capture_output=True, text=True,
+                         check=False, cwd=ROOT)
+    assert run.returncode == 0, f"the mode failed:\n{run.stdout}\n{run.stderr}"
+    assert not run.stderr.strip(), run.stderr
+    assert run.stdout.rstrip().endswith("result PASS"), run.stdout
+    return run.stdout
+
+
+@pytest.fixture(scope="session")
+def folded_sweep_rows(folded_sweep_output: str) -> dict[str, object]:  # noqa: F811
+    """The folded sweep's printed rows, parsed once per session: the fin rows
+    by view index through the horizon gate's parser, the cmp rows by view as a
+    bucket-ordered list and the rdo rows by view.  Every count is held to the
+    workload -- eight cmp rows per view in bucket order 0..7, one rdo row per
+    view, no duplicates -- so a truncated or duplicated walk fails here before
+    any row is judged."""
+    fins = _folded_fin_rows(folded_sweep_output)
+
+    comps: dict[int, list[dict[str, str]]] = {view: [] for view in range(len(FINAL_VIEWS))}
+    cmp_rows = [match.groupdict() for match in SWEEP_CMP_ROW_RE.finditer(folded_sweep_output)]
+    assert len(cmp_rows) == len(FINAL_VIEWS) * COMPASS_POINT_COUNT, (
+        f"{len(cmp_rows)} of {len(FINAL_VIEWS) * COMPASS_POINT_COUNT} cmp rows parsed"
+    )
+    for row in cmp_rows:
+        view = int(row["view"])
+        bucket = int(row["b"])
+        assert 0 <= bucket < COMPASS_POINT_COUNT, f"cmp row carries bucket {bucket}"
+        assert not any(int(entry["b"]) == bucket for entry in comps[view]), (
+            f"view {view} printed bucket {bucket} twice"
+        )
+        comps[view].append(row)
+    for entries in comps.values():
+        entries.sort(key=lambda row: int(row["b"]))
+        assert [int(entry["b"]) for entry in entries] == list(range(COMPASS_POINT_COUNT)), (
+            f"view carries buckets {[int(entry['b']) for entry in entries]}"
+        )
+
+    rdos: dict[int, dict[str, str]] = {}
+    rdo_rows = [match.groupdict() for match in SWEEP_RDO_ROW_RE.finditer(folded_sweep_output)]
+    assert len(rdo_rows) == len(FINAL_VIEWS), (
+        f"{len(rdo_rows)} of {len(FINAL_VIEWS)} rdo rows parsed"
+    )
+    for row in rdo_rows:
+        view = int(row["view"])
+        assert view not in rdos, f"view {view} printed twice"
+        rdos[view] = row
+    return {"fins": fins, "comps": comps, "rdos": rdos}
+
+
+def test_the_folded_sweep_compass_rows_match_the_double_oracle(
+    folded_sweep_rows: dict[str, object],
+) -> None:
+    """Every cmp row of the 93-view sweep lands where the independent double
+    oracle says: the placement at its anchor plus glyph offset within
+    TOL_SWEEP_POS_PX with the same cull verdicts, the asymptote rows culled
+    to the zeroed record, the not-visible placements carrying the zeroed
+    record -- rows the float32 chain could decide either way are held to the
+    finite and zeroed rules and counted, with minimum counts asserted so the
+    sweep cannot pass by skipping."""
+    comps = folded_sweep_rows["comps"]
+    counts = {"cmp_strict": 0, "cmp_skipped": 0, "cmp_asymptote": 0, "cmp_visible": 0}
+
+    for view, (azimuth, altitude) in enumerate(FINAL_VIEWS):
+        for entry in comps[view]:
+            bucket = int(entry["b"])
+            chars = int(entry["chars"])
+            assert chars == len(COMPASS_NAMES[bucket]), (
+                f"view {view} bucket {bucket}: {chars} characters, the bucket "
+                f"name {COMPASS_NAMES[bucket]!r} carries {len(COMPASS_NAMES[bucket])}"
+            )
+            ref = _sweep_compass_reference(altitude, azimuth, bucket, chars)
+            got_place_visible = int(entry["visible"])
+            if got_place_visible == 1:
+                counts["cmp_visible"] += 1
+            else:
+                assert float(entry["x"]) == 0.0 and float(entry["y"]) == 0.0, (
+                    f"view {view} bucket {bucket}: the not-visible placement "
+                    f"carries ({entry['x']}, {entry['y']}), the zeroed record "
+                    "is the contract"
+                )
+
+            if ref["asymptote"]:
+                counts["cmp_asymptote"] += 1
+                assert got_place_visible == 0 and int(entry["av"]) == 0, (
+                    f"view {view} bucket {bucket}: the asymptote direction is "
+                    "not culled to the zeroed record"
+                )
+                assert float(entry["ax"]) == 0.0 and float(entry["ay"]) == 0.0, (
+                    f"view {view} bucket {bucket}: the culled anchor carries "
+                    "coordinates, the star path zeroes them"
+                )
+                continue
+            if _is_ambiguous_compass(ref, chars):
+                counts["cmp_skipped"] += 1
+                continue
+
+            counts["cmp_strict"] += 1
+            assert int(entry["av"]) == ref["av"], (
+                f"view {view} bucket {bucket} (az {azimuth} alt {altitude}): "
+                f"anchor visible {entry['av']}, the oracle says {ref['av']}"
+            )
+            if ref["av"] == 1:
+                # Tolerance: TOL_SWEEP_POS_PX on the printed %.6f anchor values.
+                assert abs(float(entry["ax"]) - float(ref["ax"])) <= TOL_SWEEP_POS_PX, (
+                    f"view {view} bucket {bucket}: anchor x {entry['ax']}, the "
+                    f"oracle says {ref['ax']}, band {TOL_SWEEP_POS_PX}"
+                )
+                assert abs(float(entry["ay"]) - float(ref["ay"])) <= TOL_SWEEP_POS_PX, (
+                    f"view {view} bucket {bucket}: anchor y {entry['ay']}, the "
+                    f"oracle says {ref['ay']}, band {TOL_SWEEP_POS_PX}"
+                )
+            assert got_place_visible == ref["visible"], (
+                f"view {view} bucket {bucket} (az {azimuth} alt {altitude}): "
+                f"harness says visible {got_place_visible}, the oracle says "
+                f"{ref['visible']}"
+            )
+            if ref["visible"] == 1:
+                # Tolerance: TOL_SWEEP_POS_PX on the placement's own coordinates.
+                assert abs(float(entry["x"]) - float(ref["x"])) <= TOL_SWEEP_POS_PX, (
+                    f"view {view} bucket {bucket}: placement x {entry['x']}, "
+                    f"the oracle says {ref['x']}, band {TOL_SWEEP_POS_PX}"
+                )
+                assert abs(float(entry["y"]) - float(ref["y"])) <= TOL_SWEEP_POS_PX, (
+                    f"view {view} bucket {bucket}: placement y {entry['y']}, "
+                    f"the oracle says {ref['y']}, band {TOL_SWEEP_POS_PX}"
+                )
+
+    # The anti-vacuity counts: the sweep must actually decide most rows.
+    assert counts["cmp_strict"] >= 400, (
+        f"only {counts['cmp_strict']} compass rows strictly compared"
+    )
+    assert counts["cmp_asymptote"] >= 10, (
+        f"only {counts['cmp_asymptote']} asymptote rows witnessed"
+    )
+    assert counts["cmp_visible"] >= 20, (
+        f"only {counts['cmp_visible']} visible compass placements"
+    )
+
+
+def test_the_folded_sweep_readout_rows_are_the_exact_direction_lines(
+    folded_sweep_rows: dict[str, object],
+) -> None:
+    """Every rdo row of the 93-view sweep is the oracle's direction line at
+    exact string equality: the bucket name, the wrapped three-digit azimuth,
+    the clamped integer altitude -- the panel's two-line contract, with no
+    tolerance to hide a rounding behind."""
+    rdos = folded_sweep_rows["rdos"]
+    for view, (azimuth, altitude) in enumerate(FINAL_VIEWS):
+        want_text = _readout_reference(azimuth, altitude)
+        assert rdos[view]["text"] == want_text, (
+            f"view {view} (az {azimuth} alt {altitude}): harness prints "
+            f"{rdos[view]['text']!r}, the oracle says {want_text!r} -- exact "
+            "string equality, the panel's two-line contract"
+        )
+
+
+def test_the_folded_sweep_cross_stage_invariants_hold_for_every_view(
+    folded_sweep_rows: dict[str, object],
+) -> None:
+    """The invariants no single stage owns: a not-visible horizon leaves no
+    compass label visible anywhere -- the rule the ROM's pass gate mirrors;
+    every visible label sits one glyph height above the very line the fin rows
+    print, at the line's own columns, its text rectangle inside the title-safe
+    box and clear of the reserved readout rectangle.  The horizon line's own
+    levelness and frame span are held in tests/test_horizon_harness_c.py."""
+    fins = folded_sweep_rows["fins"]
+    comps = folded_sweep_rows["comps"]
+    safe_min_x = ORACLE_TITLE_SAFE_MARGIN_X
+    safe_max_x = ORACLE_SCREEN_WIDTH - ORACLE_TITLE_SAFE_MARGIN_X
+    safe_min_y = ORACLE_TITLE_SAFE_MARGIN_Y
+    safe_max_y = ORACLE_SCREEN_HEIGHT - ORACLE_TITLE_SAFE_MARGIN_Y
+
+    for view in range(len(FINAL_VIEWS)):
+        fin = fins[view]
+        entries = comps[view]
+
+        if int(fin["visible"]) == 1:
+            horizon_y = (float(fin["y0"]) + float(fin["y1"])) / 2.0
+        else:
+            horizon_y = None
+
+        for entry in entries:
+            bucket = int(entry["b"])
+            chars = int(entry["chars"])
+            place_visible = int(entry["visible"])
+            if horizon_y is None:
+                assert place_visible == 0, (
+                    f"view {view} bucket {bucket}: the horizon is not visible "
+                    "but the label is -- the compass pass gates on the horizon"
+                )
+                continue
+            if place_visible == 0:
+                continue
+            # Tolerance: TOL_SWEEP_POS_PX, the sweep band.
+            assert (abs(float(entry["y"]) + ORACLE_GLYPH_HEIGHT - horizon_y)
+                    <= TOL_SWEEP_POS_PX), (
+                f"view {view} bucket {bucket}: the label's baseline row "
+                f"{entry['y']} plus one glyph height does not land on the "
+                f"horizon row {horizon_y} -- the two stages compute one "
+                "geometry"
+            )
+            assert (abs(float(entry["y"])
+                        - (float(entry["ay"]) - ORACLE_GLYPH_HEIGHT))
+                    <= TOL_SWEEP_POS_PX), (
+                f"view {view} bucket {bucket}: the placement is not one glyph "
+                "height above its own anchor"
+            )
+            assert abs(float(entry["x"]) - float(entry["ax"])) <= TOL_SWEEP_POS_PX, (
+                f"view {view} bucket {bucket}: the placement's column is not "
+                "its anchor's own"
+            )
+            x, y = float(entry["x"]), float(entry["y"])
+            assert x >= min(float(fin["x0"]), float(fin["x1"])) - TOL_SWEEP_POS_PX, (
+                f"view {view} bucket {bucket}: the label's column {x} is left "
+                "of the horizon line's span"
+            )
+            assert x <= max(float(fin["x0"]), float(fin["x1"])) + TOL_SWEEP_POS_PX, (
+                f"view {view} bucket {bucket}: the label's column {x} is right "
+                "of the horizon line's span"
+            )
+            # The title-safe and reserved rules, recomputed from the printed
+            # rectangle: the label the draw stage would print lies inside the
+            # safe box and clear of the readout band.
+            assert x >= safe_min_x and x + chars * ORACLE_GLYPH_ADVANCE <= safe_max_x, (
+                f"view {view} bucket {bucket}: the visible label's text column "
+                f"span [{x}, {x + chars * ORACLE_GLYPH_ADVANCE}] leaves the "
+                f"title-safe columns [{safe_min_x}, {safe_max_x}]"
+            )
+            assert y - ORACLE_GLYPH_HEIGHT >= safe_min_y and y <= safe_max_y, (
+                f"view {view} bucket {bucket}: the visible label's text row "
+                f"span [{y - ORACLE_GLYPH_HEIGHT}, {y}] leaves the title-safe "
+                f"rows [{safe_min_y}, {safe_max_y}]"
+            )
+            assert not (x < LABEL_RESERVED_MAX_X and y < LABEL_RESERVED_MAX_Y), (
+                f"view {view} bucket {bucket}: the visible label lands inside "
+                "the reserved readout rectangle"
+            )
+
+
+def test_the_folded_sweep_witness_views_hold_their_compass_verdicts(
+    folded_sweep_rows: dict[str, object],
+) -> None:
+    """The views the ticket and the PRD name, held to their exact verdicts on
+    the render side: the PRD's four views show exactly S, E, none and W, and
+    the example view's S label sits at the view's own column one glyph height
+    above the oracle's horizon line; the reserved-rectangle witness's NW label
+    is culled by the reserved rule alone -- its anchor on screen, in front of
+    the view and title-safe inside.  The fin_visible half of the table is
+    held in tests/test_horizon_harness_c.py."""
+    fins = folded_sweep_rows["fins"]
+    comps = folded_sweep_rows["comps"]
+    rdos = folded_sweep_rows["rdos"]
+
+    for (azimuth, altitude), want in EXPLICIT_VIEW_TABLE.items():
+        view = FINAL_VIEWS.index((azimuth, altitude))
+        visible_buckets = tuple(
+            int(entry["b"]) for entry in comps[view]
+            if int(entry["visible"]) == 1
+        )
+        assert visible_buckets == want["visible_buckets"], (
+            f"view (az {azimuth} alt {altitude}): visible buckets "
+            f"{visible_buckets}, the table says {want['visible_buckets']}"
+        )
+        assert rdos[view]["text"] == want["readout"], (
+            f"view (az {azimuth} alt {altitude}): readout "
+            f"{rdos[view]['text']!r}, the table says {want['readout']!r}"
+        )
+
+    # The example view's S label sits at the view's own column, one glyph
+    # height above the horizon line the same view prints.
+    view = FINAL_VIEWS.index((180.0, 30.0))
+    fin = fins[view]
+    s_row = next(entry for entry in comps[view] if int(entry["b"]) == 4)
+    want_line = _horizon_reference(30.0, 180.0)
+    assert int(fin["visible"]) == 1 and want_line[4] == 1
+    # Tolerance: TOL_SWEEP_POS_PX on the printed values.
+    assert (abs(float(s_row["x"]) - ORACLE_SCREEN_HALF_WIDTH) <= TOL_SWEEP_POS_PX), (
+        f"the S label's column {s_row['x']} is not the view's own centre"
+    )
+    assert (abs(float(s_row["y"]) - (want_line[1] - ORACLE_GLYPH_HEIGHT))
+            <= TOL_SWEEP_POS_PX), (
+        f"the S label's baseline {s_row['y']} is not one glyph height above "
+        f"the oracle's horizon row {want_line[1]}"
+    )
+    assert abs(float(fin["y0"]) - want_line[1]) <= TOL_SWEEP_POS_PX, (
+        f"the example view's horizon row {fin['y0']} is not the oracle's "
+        f"{want_line[1]}"
+    )
+
+    # The reserved-rectangle witness: view az 345 alt -21 puts the NW point's
+    # horizon inside the reserved rectangle, on screen, in front of the view
+    # and title-safe inside -- so the reserved rule is the only one left that
+    # can cull it, and a build that dropped the rule shows the label here.
+    view = FINAL_VIEWS.index((345.0, -21.0))
+    nw = next(entry for entry in comps[view] if int(entry["b"]) == 7)
+    assert int(nw["av"]) == 1, (
+        f"the witness anchor is not on screen and in front (av={nw['av']}), "
+        "so the reserved rule is not the deciding one"
+    )
+    ax, ay = float(nw["ax"]), float(nw["ay"])
+    assert 0.0 <= ax <= SCREEN_MAX_X and 0.0 <= ay <= SCREEN_MAX_Y
+    assert ax >= ORACLE_TITLE_SAFE_MARGIN_X and ax < LABEL_RESERVED_MAX_X, (
+        f"the witness anchor's column {ax} is not inside the reserved band"
+    )
+    assert (ay - ORACLE_GLYPH_HEIGHT >= ORACLE_TITLE_SAFE_MARGIN_Y
+            and ay - ORACLE_GLYPH_HEIGHT < LABEL_RESERVED_MAX_Y), (
+        f"the witness anchor's offset row {ay - ORACLE_GLYPH_HEIGHT} is not "
+        "inside the reserved band and title-safe"
+    )
+    assert int(nw["visible"]) == 0 and float(nw["x"]) == 0.0 and float(nw["y"]) == 0.0, (
+        "the witness label is not culled to the zeroed record"
+    )
+
+
+def test_the_readout_buffer_guard_holds(harness_build: Path) -> None:
+    """The formatter's error state: a buffer one byte short of
+    STARFIELD_READOUT_MAX_BYTES is left untouched -- not one byte written --
+    and a buffer of exactly the maximum receives the full line, on the
+    longest line the formatter can build and on a short one."""
+    for azimuth, altitude in ((135.0, -95.0), (0.0, 0.0)):
+        out = _run_emitter_mode(harness_build, "guard", repr(azimuth), repr(altitude))
+        match = GUARD_ROW_RE.search(out)
+        assert match is not None, f"the guard run printed no row:\n{out}"
+        assert match["untouched"] == "1", (
+            f"the too-small buffer was written for (az {azimuth} alt "
+            f"{altitude}): the guard must leave it untouched"
+        )
+        want = _readout_reference(azimuth, altitude)
+        assert match["exact"] == want, (
+            f"(az {azimuth} alt {altitude}): the exact-size buffer carries "
+            f"{match['exact']!r}, the oracle says {want!r}"
+        )
+        assert len(match["exact"]) + 1 <= READOUT_MAX_BYTES, (
+            f"the line {match['exact']!r} plus its terminator does not fit the "
+            f"{READOUT_MAX_BYTES}-byte maximum"
+        )
+
+
+def test_the_folded_sweep_mode_refuses_a_malformed_row_and_a_size_mismatch(
+    harness_build: Path,
+) -> None:
+    """The sweep mode fails loudly instead of printing a plausible walk: a
+    field that is not a number and a workload whose size does not match its
+    count each exit 2 and name the problem on stderr, so the sweeps above
+    cannot pass on a harness that silently dropped its input."""
+    malformed = subprocess.run(
+        [str(harness_build), "sweep", "1", "180.0", "not-a-number"],
+        capture_output=True, text=True, check=False,
+    )
+    assert malformed.returncode == 2, malformed.stdout + malformed.stderr
+    assert "malformed" in malformed.stderr
+
+    short = subprocess.run(
+        [str(harness_build), "sweep", "2", "180.0", "30.0"],
+        capture_output=True, text=True, check=False,
+    )
+    assert short.returncode == 2, short.stdout + short.stderr
+    assert "mismatch" in short.stderr
+
+
+def test_the_folded_guard_mode_refuses_a_missing_or_malformed_pair(
+    harness_build: Path,
+) -> None:
+    """The guard mode fails loudly instead of guessing: a missing altitude and
+    an azimuth that is not a number each exit 2 with the problem named on
+    stderr."""
+    missing = subprocess.run(
+        [str(harness_build), "guard", "180.0"],
+        capture_output=True, text=True, check=False,
+    )
+    assert missing.returncode == 2, missing.stdout + missing.stderr
+    assert "guard" in missing.stderr
+
+    malformed = subprocess.run(
+        [str(harness_build), "guard", "not-a-number", "30.0"],
+        capture_output=True, text=True, check=False,
+    )
+    assert malformed.returncode == 2, malformed.stdout + malformed.stderr
+    assert "guard" in malformed.stderr

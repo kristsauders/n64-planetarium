@@ -1,0 +1,629 @@
+schema_version: 1
+ticket_id: N64P-18
+artifact: prd
+status: approved
+source_interview:
+  content_sha256: f555c1ef8d5e084b6b330535d1b18d100ab6519acea8d6b0a4f3e5cf1fb61d35
+product:
+  problem_statement: >-
+    tests/ has grown to roughly 65K lines against about 20K lines of product code, and a large share of it asserts
+    strings found in rom/main.c, src/, README.md, docs/ACCURACY.md and docs/reviews/ rather than observable behaviour.
+    Those gates break on every refactor without detecting a defect, and each ticket added its own pytest file and its
+    own C harness main, so later tickets copy instead of extend. This ticket shrinks tests/ to a behavioural suite with
+    feature-named files and one shared C render/pipeline harness, changing no product behaviour.
+  target_users:
+    - >-
+      The agent implementing the next feature ticket, which needs a feature-named test file and a shared C harness to
+      extend.
+    - Reviewers, who must see that no behavioural coverage was lost and which named test replaces each deleted one.
+    - The operator, who runs make test, make cross and make smoke and expects identical results before and after.
+scope:
+  in_scope:
+    - >-
+      Delete or replace every pytest gate whose assertions read source or documentation text: tests/test_rom_source.py,
+      tests/test_readme.py, tests/test_c_source_rules.py, tests/test_accuracy_doc.py,
+      tests/test_n64p13_review_record.py, and the source/doc-grep halves of tests/test_n64p5_end_to_end.py,
+      test_n64p6_end_to_end.py, test_n64p7_end_to_end.py, test_n64p7_final_acceptance.py,
+      test_n64p8_final_acceptance.py, test_n64p10_round_coloured_stars.py, test_n64p11_final_acceptance.py,
+      test_n64p12_final_acceptance.py and tests/test_n64p9_frame_cost.py.
+    - >-
+      Behavioural replacements only where the property matters: C harness rows, build/ares_stdout.log lines captured by
+      make smoke, the committed scene references through tools/check_screenshot.py, real make runs, or a build that must
+      fail.
+    - A small retained set of structural checks observable only through make, each carrying a one-line reason.
+    - >-
+      Fold the per-ticket pytest gates into existing feature-named files (tests/test_sky_time.py,
+      tests/test_localtime.py, tests/test_sky_utc_c.py, tests/test_twilight.py, tests/test_moon.py,
+      tests/test_sky_moon_c.py, tests/test_render_harness_c.py, tests/test_render_starfield_c.py,
+      tests/test_horizon_harness_c.py, tests/test_label_harness_c.py, tests/test_constellation_pack.py,
+      tests/test_constellation_clip.py, tests/test_catalog_render_pipeline.py, tests/test_time_speed_knob.py,
+      tests/test_zoom_knob.py, tests/test_vectors.py) and delete the duplicates.
+    - >-
+      Fold tests/c/n64p8_final_main.c, tests/c/n64p11_final_main.c and tests/c/n64p9_cost_main.c modes into the shared C
+      harnesses (tests/c/render_main.c and tests/c/pipeline_main.c) or their feature harnesses (tests/c/time_main.c,
+      utc_main.c, moon_main.c, twilight_main.c), then delete the per-ticket mains.
+    - >-
+      Keep the N64P-9 frame-cost gate's behaviour, renamed by feature: cached-vs-reference projection parity at 0.05 px
+      and the `stage: frame timing:` tick budgets parsed from build/ares_stdout.log.
+    - >-
+      Merge tests/test_make_gate.py, test_make_gate_c.py, test_make_gate_cross.py and test_make_gate_smoke.py into one
+      make-gate feature file.
+    - >-
+      Reduce tests/test_spec_records.py to two checks: every docs/specs/<ID>-prd.yaml parses as YAML, and every such
+      file is listed in docs/specs/README.md. Delete the hand-maintained RECORDED_TICKETS, EXPECTED_TITLE,
+      EXPECTED_SUMMARY and SHA-256 digest tables.
+    - Update the stale comment at rom/Makefile:142 that names tests/test_rom_source.py.
+    - >-
+      Record in docs/reviews/N64P-18-gardening.md each removed or replaced test with its reason and named replacement,
+      plus tests/ line counts before and after.
+  out_of_scope:
+    - Any change to rom/main.c, src/, tools/, data/, tests/vectors/ or tests/references/.
+    - Any change to product behaviour, gate verdicts, tolerance bands, SMOKE_* constants or the Makefile recipes.
+    - Regenerating the four committed smoke references.
+    - New test targets, new Makefile targets, new tooling or CI.
+    - >-
+      tests/test_n64p12_final_acceptance.py, tests/test_n64p17_final_acceptance.py, tests/c/final_acceptance_main.c,
+      tests/c/n64p12_final_main.c and tests/c/star_colour_main.c are not on the ticket's delete list; only their
+      cross-ticket artifact-bookkeeping tests are swept.
+    - Editing GitHub or remote Git state, and the LoopTroop-side record-spec expectation.
+technical_requirements:
+  architecture_constraints:
+    - >-
+      Decision: the shared C harnesses remain tests/c/render_main.c (built by RENDER_HARNESS_SOURCES) and
+      tests/c/pipeline_main.c; folded modes are added as argv modes to those mains or to the existing feature mains,
+      because Makefile already links those sets and folded emitters need no new link inputs.
+    - >-
+      Decision: pytest gates are named by feature, never by ticket; per-ticket files on the ticket's delete list are
+      removed outright, not left as thin shims that delegate to the feature file.
+    - >-
+      Harness mains keep the emitter-not-checker pattern: the C side prints deterministic rows and result PASS|FAIL;
+      pytest holds the oracle.
+    - >-
+      Declared per-section row counts in the render harness must not shrink silently: a folded mode adds rows, and the
+      pytest side keeps asserting the counts it declares.
+    - >-
+      tests/oracle.py and the conftest.py session fixtures (catalog, beacon, oracle) stay the shared oracle entry
+      points; folded oracles import them rather than duplicating Skyfield calls.
+    - >-
+      tests/vectors/ (instants.json, model_outputs.json, sky_vectors.h) stays the committed contract; make vectors-check
+      must still show no drift.
+    - >-
+      Decision: tests/test_c_source_rules.py is deleted outright with no residual file-set or include-list check,
+      because make cross already proves the console link has no undefined symbols and no libdragon reach, and the host
+      harnesses prove no-stdio and no-allocation behaviour at runtime.
+  data_model:
+    - >-
+      No new data files. Committed inputs stay: tests/vectors/*, tests/references/scene0..3.png, data/bsc5.dat.gz,
+      data/constellations/constellations.lines.json, data/de421.bsp.
+    - >-
+      Build outputs the behavioural gates read stay: build/c/sky_harness, build/c/render_harness,
+      build/worst_errors.txt, build/mips/mips_stub.elf, build/ares_stdout.log, build/smoke_scene<n>.png,
+      rom/build/rom.dfs.
+    - >-
+      Decision: the gardening record is one new markdown file, docs/reviews/N64P-18-gardening.md, matching the house
+      style of existing docs/reviews/*-final-review.md files; no new machine-parsed artifact.
+  api_contracts:
+    - >-
+      Gate commands are unchanged: make test (lint, vectors-check, python3 -m pytest -q tests, test-c), make test-c,
+      make cross, make smoke.
+    - >-
+      build/ares_stdout.log keeps emitting the `stage: frame timing:` lines and the STAGE_LOG_* stage lines that the
+      retained frame-cost and startup checks parse.
+    - >-
+      tools/check_screenshot.py keeps its --image/--scene interface and its classify_pixels thresholds that folded
+      colour checks call.
+    - >-
+      tests/c mains keep their argv-mode and result PASS|FAIL conventions so pytest parsing of their output is unchanged
+      in shape.
+  security_constraints:
+    - 'No gate may reach the network: no pip, curl, wget, http(s) URLs, urllib or git clone in any retained or new gate.'
+    - No ROM binaries or build directories are committed.
+  performance_constraints:
+    - >-
+      Decision: make test must not grow a new emulator boot. The frame-cost and startup checks parse the
+      build/ares_stdout.log left by make smoke and skip cleanly when no emulator ran.
+    - >-
+      One real run per gate target per session: the merged make-gate and cross-gate checks share a single make cross and
+      make test-c build rather than each rebuilding.
+    - Folded catalog-wide sweeps keep their current input size and must not add a second full-catalog pass.
+    - make test, make cross and make smoke finish after the change in no more wall time than before.
+  reliability_constraints:
+    - >-
+      Every behavioural assertion removed must have a named replacement recorded in docs/reviews/N64P-18-gardening.md;
+      if none exists, the assertion is kept.
+    - >-
+      Decision: retained structural checks are capped at what make alone can prove — target existence and ordering (make
+      -n test, make -n cross), the host C flags including the absence of -ffast-math/-Ofast, the cross ABI flags and
+      --no-undefined link, the absence of -DNDEBUG in ROM flags via make -n -C rom (because it silently disables
+      assert-based guards), the CC_PROBE failure with a bogus CC, the smoke tool guard naming missing tools, and the
+      four 320x240 reference PNGs read from their headers — each with a one-line reason.
+    - >-
+      Environment gaps stay environment gaps: a Vulkan-less make smoke run exits 2 and the frame-cost gate skips rather
+      than failing the ROM.
+  error_handling_rules:
+    - >-
+      Merging must not change exit codes: guard failures keep exit 2, reference mismatches keep exit 1, harness failures
+      keep nonzero with their report printed.
+    - >-
+      A folded harness mode that receives unknown argv keeps the existing 'unknown mode' exit 1 behaviour of the main it
+      lands in.
+    - >-
+      Decision: where a deleted gate's property cannot be observed and is not covered by a build failure or a harness
+      row, it is deleted and listed as 'deleted, not observable' rather than replaced by a new source grep.
+    - Any test that a change makes obsolete is deleted or rewritten in place, not kept beside its replacement.
+    - >-
+      If a fold reveals a genuine coverage gap rather than a duplicate, add the missing check to the feature home
+      instead of keeping the per-ticket file.
+  tooling_assumptions:
+    - >-
+      python3 3.11 with pytest, ruff, numpy and skyfield are installed system-wide; pytest runs as python3 -m pytest -q
+      tests from the repository root, with conftest.py providing sys.path and session fixtures.
+    - Host gcc and make drive make test-c and make cross; the MIPS toolchain lives at N64_INST=/opt/libdragon.
+    - >-
+      ares, Xvfb, ImageMagick (import, convert, compare), xwininfo and coreutils timeout are on PATH for make smoke;
+      coreutils wc and find are available for the line-count record.
+epics:
+  - id: EPIC-1
+    title: Delete source- and doc-grepping gates
+    objective: >-
+      Remove assertions that read rom/main.c, src/, README.md, docs/ACCURACY.md and docs/reviews/ as text, keeping only
+      properties observable through harness output, emulator logs, screenshots or build failure.
+    implementation_steps:
+      - >-
+        Classify every test in the five named files plus the grep halves of the per-ticket files into: behavioural
+        replacement, retained structural check, or delete.
+      - >-
+        Move replacements to the feature-named file that already owns the area, extending that file rather than adding a
+        new one.
+      - >-
+        Delete the module-level path constants and regex machinery (ROM_MAIN, STARFIELD_C, MAKE_TARGET_RE, TABLE_HEADER,
+        digest tables) once no test in the file reads them.
+      - Update the rom/Makefile:142 comment to reference the new observable check instead of tests/test_rom_source.py.
+      - Record every deletion or replacement, with its reason and its named replacement, for the gardening record.
+    user_stories:
+      - id: US-1
+        title: ROM source and README gates reduced to observable behaviour
+        acceptance_criteria:
+          - tests/test_rom_source.py no longer exists and no retained test reads rom/main.c or src/render/*.c as text.
+          - >-
+            Startup stage lines and frame timing are asserted from build/ares_stdout.log produced by make smoke, skipped
+            when no emulator ran.
+          - >-
+            Picture properties (opening view, disc-vs-single-pixel stars, hue counts) are asserted through the scene
+            captures and tools/check_screenshot.py.
+          - >-
+            tests/test_readme.py no longer exists; its target-existence keeper lives in the merged make-gate file with a
+            one-line reason.
+          - Absence of -DNDEBUG in ROM build flags is verified via make -n -C rom.
+        implementation_steps:
+          - >-
+            Triage each of the 68 ROM-source gates against the observable sources: harness rows, ares log, screenshots,
+            or a failing build.
+          - >-
+            Move the tint, magnitude, disc-geometry and body-placement assertions into tests/test_render_harness_c.py
+            and tests/test_render_starfield_c.py where equivalent rows already exist.
+          - >-
+            Fold the README make-target existence checks into the merged make-gate file via make -n dry runs; delete the
+            wording, section and number-matching tests.
+          - >-
+            Update the rom/Makefile:142 comment that references tests/test_rom_source.py to name the retained make -n -C
+            rom structural check instead.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests
+            - cwd: .
+              env: {}
+              mode: process
+              program: sh
+              args:
+                - -c
+                - test ! -e tests/test_rom_source.py && test ! -e tests/test_readme.py
+      - id: US-2
+        title: C source-rule, accuracy-doc and review-record gates removed
+        acceptance_criteria:
+          - >-
+            tests/test_c_source_rules.py, tests/test_accuracy_doc.py and tests/test_n64p13_review_record.py no longer
+            exist.
+          - >-
+            No-undefined-symbol, no-libdragon-reach and one-entry-point-per-area are proven by the real make cross run
+            and its ELF inspection.
+          - >-
+            No-allocation and no-stdio behaviour remain proven by the host harnesses' successful compile and run with
+            the frozen flags.
+          - >-
+            The committed band values in tests/vectors/sky_vectors.h are still compared with the live make test-c
+            worst-error table.
+          - >-
+            Render-layer constants stay pinned by tests/test_render_harness_c.py and tests/test_render_starfield_c.py
+            rows.
+        implementation_steps:
+          - >-
+            Confirm each banned-token rule is already implied by a gate that runs for real: make cross links with -lm
+            --no-undefined and fails on nm -u output; make test-c compiles with -std=c99 -Wall -Wextra -Werror -O2.
+          - Move the worst-error-table-versus-bands comparison beside the vector harness tests as a data comparison.
+          - >-
+            Delete the docs/ACCURACY.md table-shape, doubles-table and review-verdict tests; keep no doc-parsing
+            replacement.
+          - Record the deletions and the gate that now covers each property.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - cross
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test-c
+  - id: EPIC-2
+    title: Merge per-ticket gates into feature-named files and one shared C harness
+    objective: One behavioural home per feature, so the next ticket extends a file instead of copying a ticket-shaped one.
+    implementation_steps:
+      - For each per-ticket file, list the checks that no feature file already holds; move only those.
+      - >-
+        Move unique argv modes out of the per-ticket C mains into the shared or feature harness mains, keeping row
+        formats and declared counts.
+      - Delete the per-ticket pytest files and the three named per-ticket C mains.
+      - Name each moved check and its destination file in the gardening record.
+    user_stories:
+      - id: US-3
+        title: End-to-end chain gates folded into feature files
+        acceptance_criteria:
+          - tests/test_n64p5_end_to_end.py, test_n64p6_end_to_end.py and test_n64p7_end_to_end.py no longer exist.
+          - >-
+            Packed-bytes-in-rom/build/rom.dfs search, tampered-header refusal and clip behaviour remain asserted in
+            tests/test_constellation_pack.py, tests/test_catalog_pack.py and tests/test_constellation_clip.py.
+          - >-
+            Body placement, label and readout rows remain asserted in tests/test_render_harness_c.py and
+            tests/test_label_harness_c.py.
+          - The SKY_* fallback define-to-JD trace remains in tests/test_sky_utc_c.py or tests/test_localtime.py.
+          - No retained test imports an out-of-repository path.
+        implementation_steps:
+          - >-
+            Diff each end-to-end file's checks against the feature files' existing assertions and mark duplicates for
+            deletion.
+          - >-
+            Port the unique packer, clip and pipeline checks into the feature files, reusing the existing scratch-build
+            and harness-run helpers.
+          - Port the unique body/label/tonight rows into the render feature files using the existing row oracles.
+          - Delete the three end-to-end files once nothing unique remains.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - rom
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests
+      - id: US-4
+        title: Final-acceptance gates and their C mains folded into the shared render harness
+        acceptance_criteria:
+          - >-
+            tests/test_n64p8_final_acceptance.py, test_n64p11_final_acceptance.py and
+            test_n64p10_round_coloured_stars.py no longer exist, and tests/c/n64p8_final_main.c and
+            tests/c/n64p11_final_main.c no longer exist.
+          - >-
+            Speed-ladder, DE421-bounded advance, DST readout, twilight-class daylight flow, rotation, parity, moon-phase
+            and tonight sweeps each have a named feature-file home.
+          - >-
+            The 93-view horizon/compass/readout sweep keeps its clipped horizon, asymptote and reserved-rectangle culls,
+            the 32..288 x 24..216 title-safe box, the exact readout string and its counted ambiguous rows.
+          - >-
+            Catalog-wide tint, luma-order and hue-count checks remain against the existing double tint reference and
+            tools/check_screenshot.py.
+          - Folded harness modes run under make test-c with a warning-free build and result PASS.
+        implementation_steps:
+          - >-
+            Add the unique modes (ladder/advance/fromjd/flow into tests/c/main.c or the time, utc, twilight, moon mains;
+            sweep/guard into tests/c/render_main.c) following each main's existing row and count conventions.
+          - >-
+            Move the pytest oracles into tests/test_time_speed_knob.py, tests/test_sky_time.py, tests/test_sky_utc_c.py,
+            tests/test_twilight.py, tests/test_moon.py, tests/test_horizon_harness_c.py and
+            tests/test_render_harness_c.py.
+          - >-
+            Extend tests/test_catalog_render_pipeline.py with the catalog-wide colour and ordering checks, reusing the
+            tint reference it can already import.
+          - Delete the three per-ticket pytest files and the two per-ticket mains.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test-c
+            - cwd: .
+              env: {}
+              mode: process
+              program: sh
+              args:
+                - -c
+                - test ! -e tests/c/n64p8_final_main.c && test ! -e tests/c/n64p11_final_main.c
+      - id: US-5
+        title: Step-1 and step-2 integration gates folded into vector and make gates
+        acceptance_criteria:
+          - tests/test_ticket_integration.py and tests/test_ticket_c_integration.py no longer exist.
+          - >-
+            Committed model_outputs.json numbers remain re-derived against Skyfield inside their bands by the oracle and
+            vector tests.
+          - >-
+            Cross-record consistency (twilight class from its own Sun altitude, horizon from RA/Dec through the
+            committed LST, LST from GMST plus longitude) survives in tests/test_vectors.py, tests/test_coordinates.py
+            and tests/test_twilight.py.
+          - >-
+            The MIPS ELF inspection (o64 big-endian, no undefined symbols, libm trig in text, one entry point per area)
+            survives in the merged make gate after one real make cross run.
+          - No test reads docs/ACCURACY.md or README.md to validate a live gate result.
+        implementation_steps:
+          - >-
+            Move the band-satisfiability and consistency checks next to the existing vector tests that already load
+            instants.json and model_outputs.json.
+          - Move the ELF and nm -u inspection into the merged make gate, sharing its single make cross run.
+          - >-
+            Keep the GMST precession-sign probe as a harness row printed by tests/c/time_main.c rather than a compiled
+            source read.
+          - Delete both files after their unique checks land.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test-c
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests
+  - id: EPIC-3
+    title: Frame-cost gate renamed by feature
+    objective: >-
+      Keep the projection-parity and tick-budget guarantees under a feature name, without the measurement-table and
+      rom/main.c greps.
+    implementation_steps:
+      - >-
+        Create tests/test_frame_cost.py carrying the ares-log stage timing parse and the tick budgets; delete
+        tests/test_n64p9_frame_cost.py and tests/c/n64p9_cost_main.c.
+      - >-
+        Rely on the cached-versus-reference parity rows already held by tests/test_render_starfield_c.py and
+        tests/c/pipeline_main.c's pair_pass, adding only unique forward-cull witnesses.
+      - >-
+        Keep the 781250 and 1562500 tick budgets as the gate's own named Python constants and skip when no emulator log
+        exists.
+      - Record the rename and the parity de-duplication in the gardening record.
+    user_stories:
+      - id: US-6
+        title: Cached projection parity and per-stage frame budgets survive under a feature name
+        acceptance_criteria:
+          - tests/test_frame_cost.py exists and tests/test_n64p9_frame_cost.py and tests/c/n64p9_cost_main.c do not.
+          - >-
+            Cached basis projection matches reference projection within 0.05 px at the opening view and the pan-walked
+            views, with cull counts asserted.
+          - >-
+            Parsed stage: frame timing: lines stay within 781250 ticks for 60 fps and 1562500 for 30 fps, or the test
+            skips when build/ares_stdout.log is absent.
+          - No retained frame-cost test reads docs/specs/N64P-9-measurements.md or rom/main.c as text.
+        implementation_steps:
+          - Port the log parser, the budget constants and the skip rule verbatim in behaviour into the renamed file.
+          - >-
+            Delete the C parity main after confirming pipeline_main.c's pair_pass and tests/test_render_starfield_c.py's
+            PAIR_TOL_PX rows cover the same views and stars.
+          - Add any cull witness from the deleted main as a new row in tests/c/pipeline_main.c.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_frame_cost.py
+                - tests/test_render_starfield_c.py
+                - tests/test_catalog_render_pipeline.py
+  - id: EPIC-4
+    title: Consolidated make gate and reduced spec-record gate
+    objective: One file proving what only make can prove, and a spec gate that no longer carries hand-maintained tables.
+    implementation_steps:
+      - >-
+        Merge tests/test_make_gate.py, test_make_gate_c.py, test_make_gate_cross.py and test_make_gate_smoke.py into one
+        make-gate file whose checks run make, make -n or a harness, never recipe-text regexes.
+      - >-
+        Keep the reference-PNG header checks and the stubbed guard replays; drop the constant-value pins whose values
+        the real runs already exercise.
+      - >-
+        Reduce tests/test_spec_records.py to YAML parseability of every docs/specs/<ID>-prd.yaml plus presence in the
+        docs/specs/README.md index.
+      - Write docs/reviews/N64P-18-gardening.md with before and after line counts and the removed/replaced table.
+    user_stories:
+      - id: US-7
+        title: One make gate file of structural checks with one-line reasons
+        acceptance_criteria:
+          - >-
+            tests/test_make_gate_c.py, tests/test_make_gate_cross.py and tests/test_make_gate_smoke.py no longer exist
+            and their keepers are in tests/test_make_gate.py.
+          - >-
+            Each retained check is driven by make, make -n, a real gate run or a stubbed guard replay, not by matching
+            recipe text.
+          - >-
+            make -n test shows lint, then vectors-check, then pytest, then test-c; test-c is never a prerequisite of
+            test.
+          - A bogus CC and a missing smoke tool make their gate fail with exit 2 naming the missing thing.
+          - The four tests/references/scene<n>.png files are read as 320x240 PNGs from their headers.
+        implementation_steps:
+          - >-
+            Convert target-existence, .PHONY and ordering pins into make -n dry-run assertions; add a one-line reason
+            per check.
+          - >-
+            Convert compiler-flag pins into make -n cross and make -n test-c output checks for the ABI flags and the -lm
+            --no-undefined link, and for the absence of -ffast-math and -Ofast.
+          - Merge the CC_PROBE and SMOKE_PROBE failure replays into the same file, keeping their exit-code expectations.
+          - Delete the four files' regex helpers (_makefile_text, _recipes, _unquoted) and token lists no check uses.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - -n
+                - test
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - -n
+                - cross
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_make_gate.py
+      - id: US-8
+        title: Spec-record gate reduced to parse-and-list
+        acceptance_criteria:
+          - >-
+            tests/test_spec_records.py contains no RECORDED_TICKETS, EXPECTED_TITLE, EXPECTED_SUMMARY or digest tables
+            and no test reads .ticket/ copies.
+          - >-
+            Every docs/specs/<ID>-prd.yaml in the directory parses as YAML with a non-empty artifact and ticket_id
+            matching its filename.
+          - >-
+            Every docs/specs/<ID>-prd.yaml basename appears in docs/specs/README.md, and the test discovers tickets from
+            the directory rather than a list.
+          - Adding a new spec file requires only adding its README row; no hash or summary table changes.
+        implementation_steps:
+          - >-
+            Replace the three gating modes with a directory scan plus a YAML parse and an index-membership check against
+            docs/specs/README.md.
+          - Delete the byte-identity and text-ness checks over .ticket/ artifacts.
+          - >-
+            Decision: this repository contains no record-spec script or in-repo expectation, so no in-repo call site is
+            updated; the LoopTroop-side record-spec expectation is adjusted there.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_spec_records.py
+      - id: US-9
+        title: Gardening record with removed tests and before/after line counts
+        acceptance_criteria:
+          - >-
+            docs/reviews/N64P-18-gardening.md exists and lists every removed or replaced test with its reason and its
+            named replacement.
+          - It lists the retained structural checks each with a one-line reason for being unobservable otherwise.
+          - It records tests/ line counts before and after from the same command over tests/**/*.py and tests/c/*.c.
+          - >-
+            It records make test, make cross and make smoke results before and after, with identical behavioural
+            verdicts.
+        implementation_steps:
+          - >-
+            Capture the before count with a find-and-wc pass over tests/ before any deletion, and the after count with
+            the identical pass.
+          - Build the removed/replaced table incrementally per bead so a cut-off run loses little.
+          - >-
+            Decision: the ~65K-line figure quoted by the ticket is re-measured by the recorded command rather than
+            copied from the ticket.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: sh
+              args:
+                - -c
+                - find tests -name '*.py' -o -name '*.c' | xargs wc -l | tail -1
+            - cwd: .
+              env: {}
+              mode: process
+              program: sh
+              args:
+                - -c
+                - test -f docs/reviews/N64P-18-gardening.md
+  - id: EPIC-5
+    title: Gate parity verification
+    objective: >-
+      Prove the refactor lost no behaviour: the three gates pass before and after with the same verdicts and the same
+      tolerance results.
+    implementation_steps:
+      - Run the full gate chain at the starting commit and record its results as the baseline.
+      - Run it again after each fold bead; any changed verdict is a coverage loss and stops the bead.
+      - Confirm no reference PNG, vector file or tolerance band changed between the baseline run and the final run.
+    user_stories:
+      - id: US-10
+        title: Baseline and final gate runs match
+        acceptance_criteria:
+          - make test, make cross and make smoke all pass after the final bead.
+          - >-
+            The worst-error table, the vectors-check result and the four scene comparisons give the same pass/fail
+            verdicts as the baseline.
+          - tests/references/scene0..3.png, tests/vectors/ and docs/MEASUREMENTS.md are byte-identical to the baseline.
+          - The after line count of tests/ is materially below the before count.
+        implementation_steps:
+          - >-
+            Take the baseline snapshots (gate results plus checksums of tests/vectors/ and tests/references/) before the
+            first deletion.
+          - Re-run the gate chain after each fold and compare against the snapshot.
+          - Record both runs in the gardening record; do not regenerate any reference to make a comparison pass.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+risks: []
+approval:
+  approved_by: user
+  approved_at: '2026-12-08T21:47:31.416Z'

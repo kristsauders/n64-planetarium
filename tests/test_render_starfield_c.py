@@ -2437,8 +2437,9 @@ def bvcase_run(tmp_path_factory: pytest.TempPathFactory) -> str:
     src/render/starfield.c, the src/sky/ units it reaches, and tests/c/render_main.c -- with
     the same flags, but into a binary named render_bv_oracle under a temporary directory, so
     it neither clobbers nor depends on the render gate's build/c/render_harness.  render_main.c
-    takes no argv: it prints its fixed B-V cases (and its own PASS/FAIL checks) on stdout, and
-    only exits 0 once those checks pass.
+    takes an optional mode argv, but this fixture runs it argument-free, as the fixed gate does:
+    it prints its fixed B-V cases (and its own PASS/FAIL checks) on stdout, and only exits 0
+    once those checks pass.
 
     The imported oracle is anchored to the compiled source here -- the packed B-V range and the
     chroma boost read back out of src/render/starfield.c -- so the byte comparison below is
@@ -3564,6 +3565,405 @@ def test_rotate_keeps_the_output_length_at_one(bvcase_run: str) -> None:
             f"the {kind} row's output length is {row['norm']}, not 1 within"
             f" {TOL_ROTATE_NORM}"
         )
+
+
+# ---- the folded N64P-8 emitter modes: rotate, parity and moon-rows ---------------
+#
+# tests/c/render_main.c carries the render half of the N64P-8 final acceptance
+# fold as argv emitter modes beside the 24 fixed section modes: rotate, parity
+# and moon-rows take a workload on the command line and print the acceptance
+# rows in the format the folded acceptance gate used, a malformed workload or a
+# size mismatch exiting 2 with the problem named on stderr.  The rows are held
+# here against the oracles the fixed rows of the same code are held against --
+# the double Rodrigues rotation, the sky model the parity chain walks through,
+# the phase state and analytic area of the fixed moonarea rows -- so the
+# deleted tests/c/n64p8_final_main.c gate's EPIC-2 checks and its EPIC-4 moon
+# check have a home in the feature file that owns the code under test.  The
+# gate's EPIC-4 phase chain, which walks the C sky chain rather than
+# starfield.c, lives in tests/test_sky_moon_c.py.
+
+#: The folded rotate mode's row shape, as the gate pins it.
+_FOLDED_ROT_RE = re.compile(
+    r"^rot i=(\d+) n=([0-9.eE+-]+) e=([0-9.eE+-]+) u=([0-9.eE+-]+) "
+    r"len=([0-9.eE+-]+)$",
+    re.MULTILINE,
+)
+
+#: The folded parity mode's row shape, as the gate pins it.
+_FOLDED_PAR_RE = re.compile(
+    r"^par i=(\d+) fn=([0-9.eE+-]+) fe=([0-9.eE+-]+) fu=([0-9.eE+-]+) "
+    r"rn=([0-9.eE+-]+) re=([0-9.eE+-]+) ru=([0-9.eE+-]+) "
+    r"dn=([0-9.eE+-]+) de=([0-9.eE+-]+) du=([0-9.eE+-]+)$",
+    re.MULTILINE,
+)
+
+
+@pytest.fixture(scope="session")
+def render_modes_harness(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Build tests/c/render_main.c the way `make test-c` builds it -- the same
+    units, the same flags -- into its own temporary directory and return the
+    executable, for the folded N64P-8 emitter modes.  Like the bvcase_run
+    fixture above it neither clobbers nor depends on the render gate's
+    build/c/render_harness, so a pytest-only run builds what it needs and a
+    mode run writes no report."""
+    build = tmp_path_factory.mktemp("render_modes")
+    objects = [build / f"{name}.o"
+               for name in ("starfield", "coords", "time", "observer",
+                            "sun", "moon", "planets", "render_main")]
+    for source, object_file in zip((STARFIELD_C, *RENDER_LINK_SRCS, RENDER_MAIN_C),
+                                   objects, strict=True):
+        _compile(build, source, object_file)
+    executable = build / "render_modes"
+    link = subprocess.run(
+        [_compiler(), *HOST_CFLAGS, "-o", str(executable), *[str(o) for o in objects], "-lm"],
+        capture_output=True, text=True, check=False,
+    )
+    assert link.returncode == 0, f"linking the emitter-mode harness failed:\n{link.stderr}"
+    return executable
+
+
+def _run_render_mode(executable: Path, *args: str) -> str:
+    """Run one folded emitter mode and return its stdout.  The emitter modes
+    print their rows, the checks tally and the result line, and nothing else:
+    no stderr on success, exit 1 on an unknown mode, exit 2 on a malformed
+    workload."""
+    run = subprocess.run([str(executable), *args], capture_output=True, text=True,
+                         check=False, cwd=ROOT)
+    assert run.returncode == 0, f"the mode failed:\n{run.stdout}\n{run.stderr}"
+    assert not run.stderr.strip(), run.stderr
+    assert run.stdout.rstrip().endswith("result PASS"), run.stdout
+    return run.stdout
+
+
+def _folded_rotation_cases() -> list[tuple[tuple[float, float, float],
+                                           tuple[float, float, float], float]]:
+    """The rotation workload the folded gate swept: the pole axis itself, three
+    equatorial-frame vectors and two inclined ones, at the identity, 15,
+    quarter, obtuse and half-turn angles, around the north-celestial-pole axis
+    of the project's observer and around a tilted axis."""
+    latitude_radians = math.radians(OBSERVER_LATITUDE_DEGREES)
+    pole = (math.cos(latitude_radians), 0.0, math.sin(latitude_radians))
+    tilted = (0.3, 0.6, math.sqrt(1.0 - 0.3 * 0.3 - 0.6 * 0.6))
+    vectors = (
+        pole,
+        (1.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0),
+        (0.0, 0.0, 1.0),
+        (math.sqrt(0.5), math.sqrt(0.5), 0.0),
+        (0.25, -math.sqrt(1.0 - 0.0625), math.sqrt(0.0625)),
+    )
+    cases: list[tuple[tuple[float, float, float], tuple[float, float, float], float]] = []
+    for vector in vectors:
+        for angle in (0.0, 15.0, 90.0, -30.0, 180.0):
+            cases.append((vector, pole, angle))
+    for angle in (45.0, -90.0):
+        cases.append(((math.sqrt(0.5), 0.0, math.sqrt(0.5)), tilted, angle))
+    return cases
+
+
+def test_the_folded_rotation_rows_match_the_double_rodrigues_oracle(
+    render_modes_harness: Path,
+) -> None:
+    """The rotate mode's swept workload matches the double Rodrigues oracle
+    _oracle_rotate already holds the fixed rotate rows against -- the two
+    formulations of the formula agree exactly on this workload, checked at the
+    fold -- per component within TOL_ROTATE_COMPONENT, the band the per-bead
+    rows are judged at; the identity angle reproduces the input, the axis
+    itself is unchanged, and the printed length stays at the input's within
+    TOL_ROTATE_NORM.  The folded acceptance gate's EPIC-2 rotation check."""
+    latitude_radians = math.radians(OBSERVER_LATITUDE_DEGREES)
+    pole_north = math.cos(latitude_radians)
+    pole_up = math.sin(latitude_radians)
+    assert abs(pole_north * pole_north + pole_up * pole_up - 1.0) <= 1e-12
+
+    cases = _folded_rotation_cases()
+    args: list[str] = [str(len(cases))]
+    for vector, axis, angle in cases:
+        args.extend(repr(value) for value in (*vector, *axis, angle))
+    out = _run_render_mode(render_modes_harness, "rotate", *args)
+    rows = list(_FOLDED_ROT_RE.finditer(out))
+    assert len(rows) == len(cases), f"{len(rows)} of {len(cases)} rows parsed"
+
+    for row, (vector, axis, angle) in zip(rows, cases, strict=True):
+        want = _oracle_rotate(vector, axis, angle)
+        got = tuple(float(row.group(k)) for k in range(2, 5))
+        for component, (got_value, want_value) in enumerate(zip(got, want, strict=True)):
+            assert abs(got_value - want_value) <= TOL_ROTATE_COMPONENT, (
+                f"vector {vector} axis {axis} angle {angle}: component {component}"
+                f" is {got_value}, the double oracle says {want_value}"
+            )
+        length = float(row.group(5))
+        input_length = math.sqrt(sum(value * value for value in vector))
+        assert abs(length - input_length) <= TOL_ROTATE_NORM, (
+            f"vector {vector} angle {angle}: length {length}, in {input_length}"
+        )
+        if angle == 0.0:
+            for got_value, want_value in zip(got, vector, strict=True):
+                assert abs(got_value - want_value) <= 1e-6, (
+                    f"the identity angle moved {vector} to {got}"
+                )
+        on_axis = all(abs(vector[k] - axis[k]) <= 1e-6 for k in range(3))
+        if on_axis:
+            for got_value, want_value in zip(got, vector, strict=True):
+                assert abs(got_value - want_value) <= TOL_ROTATE_COMPONENT, (
+                    f"the axis vector {vector} moved to {got} under its own rotation"
+                )
+
+
+#: The parity rows: fixed equatorial places at the fixed instant and the
+#: June morning, at sidereal deltas from nothing to six hours.  The zero
+#: delta row is the identity witness; the six-hour row moves the vector a
+#: quarter turn, so the parity check cannot pass on a rotation that did
+#: nothing.
+PARITY_PLACES = ((10.5, 30.0), (3.2, -45.0), (0.0, 60.0), (12.0, 5.0), (6.0, -10.0))
+PARITY_INSTANTS = ((2026, 11, 29, 3, 0, 0), (2026, 6, 6, 6, 0, 0))
+PARITY_DELTAS_HOURS = (0.0, 0.25, 1.5, 6.0)
+
+
+def test_the_folded_parity_chain_rotates_the_frozen_vector_to_where_the_sky_puts_it(
+    render_modes_harness: Path,
+) -> None:
+    """The two paths the ROM's running frame takes must land on the same
+    vector: a place precessed at the instant, written as a site-frame vector
+    at the instant's LST, and rotated around the north-celestial-pole axis
+    by the sidereal delta, versus the same place converted through the
+    horizon at the LST the delta later.  They agree within 1e-4 per
+    component at every swept delta, the zero delta is the identity, and the
+    six-hour row moved the vector a quarter turn -- the parity cannot pass
+    on a rotation that did nothing.  The folded acceptance gate's EPIC-2
+    parity check."""
+    rows_in: list[tuple[float, ...]] = []
+    for place, instant, delta in (
+        (place, instant, delta)
+        for place in PARITY_PLACES
+        for instant in PARITY_INSTANTS
+        for delta in PARITY_DELTAS_HOURS
+    ):
+        rows_in.append((place[0], place[1], *instant, delta))
+
+    args: list[str] = [str(len(rows_in))]
+    for row in rows_in:
+        for value in row:
+            args.append(str(int(value)) if float(value).is_integer() else repr(value))
+    out = _run_render_mode(render_modes_harness, "parity", *args)
+    rows = list(_FOLDED_PAR_RE.finditer(out))
+    assert len(rows) == len(rows_in), f"{len(rows)} of {len(rows_in)} rows parsed"
+
+    moved_rows = 0
+    latitude_radians = math.radians(OBSERVER_LATITUDE_DEGREES)
+    pole = (math.cos(latitude_radians), 0.0, math.sin(latitude_radians))
+    for row, workload in zip(rows, rows_in, strict=True):
+        delta = workload[-1]
+        frozen = tuple(float(row.group(k)) for k in range(2, 5))
+        rotated = tuple(float(row.group(k)) for k in range(5, 8))
+        direct = tuple(float(row.group(k)) for k in range(8, 11))
+        for component in range(3):
+            assert abs(rotated[component] - direct[component]) <= 1e-4, (
+                f"row {workload}: rotated component {component} {rotated[component]}"
+                f" versus the direct {direct[component]}"
+            )
+        if delta == 0.0:
+            for component in range(3):
+                assert abs(rotated[component] - frozen[component]) <= 1e-6, (
+                    f"row {workload}: the zero delta moved the vector"
+                )
+            continue
+        # The rotation carries the vector around the pole axis on a circle of
+        # radius sin(angle between the vector and the axis), so the chord is
+        # 2 sin(turn/2) sin(alpha): the arc witness, not a fixed number.
+        dot = sum(frozen[k] * pole[k] for k in range(3))
+        sin_alpha = math.sqrt(max(0.0, 1.0 - dot * dot))
+        turn = math.radians(delta * 15.0)
+        expected_chord = 2.0 * math.sin(turn / 2.0) * sin_alpha
+        displacement = math.sqrt(sum((rotated[k] - frozen[k]) ** 2 for k in range(3)))
+        assert abs(displacement - expected_chord) <= 0.02, (
+            f"row {workload}: the displacement {displacement} is not the "
+            f"sidereal arc's chord {expected_chord}"
+        )
+        if delta >= 1.5:
+            assert displacement > 0.1, (
+                f"row {workload}: the {delta} h delta moved the vector only "
+                f"{displacement}"
+            )
+            moved_rows += 1
+    assert moved_rows >= 10, f"only {moved_rows} rows moved a witnessable arc"
+
+
+def test_the_folded_rotate_mode_refuses_a_malformed_row_and_a_size_mismatch(
+    render_modes_harness: Path,
+) -> None:
+    """The rotate mode fails loudly instead of printing a plausible walk: a
+    field that is not a number and a workload whose size does not match its
+    count each exit 2 and name the problem on stderr, so the sweep above
+    cannot pass on a harness that silently dropped its input."""
+    malformed = subprocess.run(
+        [str(render_modes_harness), "rotate", "1", "1", "not-a-number", "0", "0",
+         "0", "0.7071067811865476", "15"],
+        capture_output=True, text=True, check=False,
+    )
+    assert malformed.returncode == 2, malformed.stdout + malformed.stderr
+    assert "malformed" in malformed.stderr
+
+    short = subprocess.run(
+        [str(render_modes_harness), "rotate", "2", "1", "0", "0", "0", "0", "0", "15"],
+        capture_output=True, text=True, check=False,
+    )
+    assert short.returncode == 2, short.stdout + short.stderr
+    assert "mismatch" in short.stderr
+
+
+def test_the_folded_parity_mode_refuses_a_malformed_row_and_a_size_mismatch(
+    render_modes_harness: Path,
+) -> None:
+    """The parity mode fails loudly instead of printing a plausible walk: a
+    field that is not a number and a workload whose size does not match its
+    count each exit 2 and name the problem on stderr, so the sweep above
+    cannot pass on a harness that silently dropped its input."""
+    malformed = subprocess.run(
+        [str(render_modes_harness), "parity", "1", "not-a-number", "30", "2026",
+         "11", "29", "3", "0", "0", "1.5"],
+        capture_output=True, text=True, check=False,
+    )
+    assert malformed.returncode == 2, malformed.stdout + malformed.stderr
+    assert "malformed" in malformed.stderr
+
+    short = subprocess.run(
+        [str(render_modes_harness), "parity", "2", "10.5", "30", "2026", "11",
+         "29", "3", "0", "0", "1.5"],
+        capture_output=True, text=True, check=False,
+    )
+    assert short.returncode == 2, short.stdout + short.stderr
+    assert "mismatch" in short.stderr
+
+
+#: The folded moon-rows mode's summary and span row shapes, as the gate pins
+#: them: one mn row per workload row -- the index, the span count, the summed
+#: lit area and the radius -- then the ms rows of that row's spans.
+_FOLDED_MN_RE = re.compile(
+    r"^mn i=(\d+) count=(\d+) area=(-?\d+) r=(\d+)$", re.MULTILINE
+)
+_FOLDED_MS_RE = re.compile(
+    r"^ms i=(\d+) row=(-?\d+) x0=(-?\d+) x1=(-?\d+)$", re.MULTILINE
+)
+
+
+def test_the_folded_moon_rows_at_the_phase_state_hold_the_area_side_and_span_contract(
+    render_modes_harness: Path,
+) -> None:
+    """At each committed instant's own fraction and side, the lit rows at the
+    ROM's marker radius hold the contract the draw stage feeds on: the summed
+    lit area within 5 percent of the analytic pi*r^2*f, the lit side's centre
+    of mass on the side the position angle names, every span at least 1 px
+    wide, every row and column inside the disc's 2*radius box, and the clamps
+    exact -- a fraction below 0 emits no span at all and one above 1 lights
+    the full chord.  The folded acceptance gate's EPIC-4 moon check, at the
+    marker radius and the area band the fixed moonarea rows are held at."""
+    moon_rows_in: list[tuple[float, int, int]] = []
+    for inst in MOON_INSTANT_ORDER:
+        fraction, _phase, side = _moon_phase_oracle(inst)
+        moon_rows_in.append((fraction, side, MOON_ROW_RADIUS_PX))
+    # The clamp rows: below the dark end, above the full end, and the exact
+    # ends themselves.
+    moon_rows_in.extend(
+        [(-0.2, 1, MOON_ROW_RADIUS_PX), (1.2, 0, MOON_ROW_RADIUS_PX),
+         (0.0, 1, MOON_ROW_RADIUS_PX), (1.0, 1, MOON_ROW_RADIUS_PX)]
+    )
+
+    args: list[str] = [str(len(moon_rows_in))]
+    for fraction, side, radius in moon_rows_in:
+        args.extend((repr(fraction), str(side), str(radius)))
+    out = _run_render_mode(render_modes_harness, "moon-rows", *args)
+    summary = list(_FOLDED_MN_RE.finditer(out))
+    assert len(summary) == len(moon_rows_in), f"{len(summary)} of {len(moon_rows_in)} rows"
+    spans: dict[int, list[re.Match[str]]] = {}
+    for match in _FOLDED_MS_RE.finditer(out):
+        spans.setdefault(int(match.group(1)), []).append(match)
+
+    for index, (fraction, side, radius) in enumerate(moon_rows_in):
+        row = summary[index]
+        assert int(row.group(1)) == index
+        count = int(row.group(2))
+        area = int(row.group(3))
+        got_radius = int(row.group(4))
+        assert got_radius == radius, f"row {index}: radius {got_radius}, asked {radius}"
+        entries = spans.get(index, [])
+        assert len(entries) == count, f"row {index}: {len(entries)} spans, count {count}"
+
+        clamped = min(max(fraction, 0.0), 1.0)
+        want_area = math.pi * radius * radius * clamped
+        if clamped == 0.0:
+            assert count == 0 and area == 0, (
+                f"row {index} at fraction {fraction}: the dark end must emit no "
+                f"span at all, got count {count} area {area}"
+            )
+            continue
+        assert abs(area - want_area) <= MOON_AREA_TOL * want_area, (
+            f"row {index} at fraction {fraction}: lit area {area}, the analytic "
+            f"area says {want_area}, tolerance {MOON_AREA_TOL}"
+        )
+        centre_sum = 0
+        for entry in entries:
+            span_row = int(entry.group(2))
+            x0 = int(entry.group(3))
+            x1 = int(entry.group(4))
+            assert x1 >= x0, f"row {index} row {span_row}: span [{x0}, {x1}] is inverted"
+            assert x1 - x0 + 1 >= 1, (
+                f"row {index} row {span_row}: a span narrower than 1 px would be "
+                "dropped by the rdpq subpixel rule"
+            )
+            assert -radius <= span_row <= radius - 1, (
+                f"row {index} row {span_row}: outside the disc's row box"
+            )
+            assert -radius <= x0 and x1 <= radius - 1, (
+                f"row {index} row {span_row}: span [{x0}, {x1}] outside the "
+                "disc's column box"
+            )
+            centre_sum += x0 + x1
+        if clamped == 1.0:
+            # At the full end the fraction shows on no limb (the ROM's phase
+            # state comment says the same): the side check is meaningless
+            # there, the area and box rules above are the contract.
+            continue
+        if side == 1:
+            assert centre_sum > 0, (
+                f"row {index} at fraction {fraction}: the right-lit disc's centre "
+                f"of mass is {centre_sum}, not on the right"
+            )
+        else:
+            assert centre_sum < 0, (
+                f"row {index} at fraction {fraction}: the left-lit disc's centre "
+                f"of mass is {centre_sum}, not on the left"
+            )
+
+    # The full chord: fraction 1.2 lights exactly what fraction 1 lights.
+    full = summary[-1]
+    over = summary[-3]
+    assert int(over.group(3)) == int(full.group(3)), (
+        f"fraction 1.2 lights {over.group(3)} px, fraction 1 lights "
+        f"{full.group(3)} px"
+    )
+
+
+def test_the_folded_moon_rows_mode_refuses_a_malformed_row_and_a_size_mismatch(
+    render_modes_harness: Path,
+) -> None:
+    """The moon-rows mode fails loudly instead of printing a plausible walk: a
+    field that is not a number and a workload whose size does not match its
+    count each exit 2 and name the problem on stderr, so the sweep above
+    cannot pass on a harness that silently dropped its input."""
+    malformed = subprocess.run(
+        [str(render_modes_harness), "moon-rows", "1", "not-a-number", "1", "6"],
+        capture_output=True, text=True, check=False,
+    )
+    assert malformed.returncode == 2, malformed.stdout + malformed.stderr
+    assert "malformed" in malformed.stderr
+
+    short = subprocess.run(
+        [str(render_modes_harness), "moon-rows", "2", "0.5", "1", "6"],
+        capture_output=True, text=True, check=False,
+    )
+    assert short.returncode == 2, short.stdout + short.stderr
+    assert "mismatch" in short.stderr
 
 
 # ---- the twilight background ramp (starfield_twilight_rgb) -----------------------

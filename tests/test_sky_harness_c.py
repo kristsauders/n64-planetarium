@@ -7,7 +7,9 @@ what the Makefile cannot see:
 - the harness compiles warning-free with -std=c99 -Wall -Wextra -Werror -O2 against
   every src/sky/ translation unit, links, and exits zero on the committed vectors.
 - every band the generated header publishes appears in the harness's worst-error
-  table, with its worst error inside the band, so no committed field is skipped.
+  table, with its worst error inside the band, so no committed field is skipped;
+  the comparison holds for the live run's printed table and for the
+  build/worst_errors.txt the real `make test-c` writes.
 - the checks run at Beacon and at both cross-check sites, and the categorical
   fields are compared as exact strings (a perturbed committed class or phase name
   makes the harness fail).
@@ -154,15 +156,24 @@ def _scratch_header(tmp_path: Path, replacements: list[tuple[str, str, str]]) ->
     return scratch
 
 
-def _harness_on_scratch_header(tmp_path: Path, replacements: list[tuple[str, str, str]]) -> str:
-    """Build main.c against a scratch header (library objects reused) and run it."""
+def _harness_on_scratch_header(
+    tmp_path: Path,
+    replacements: list[tuple[str, str, str]],
+    mode: str | None = None,
+) -> str:
+    """Build main.c against a scratch header (library objects reused) and run it,
+    argument-free or with one mode argv."""
     _scratch_header(tmp_path, replacements)
     scratch_objects = [tmp_path / f"{source.stem}.o" for source in LIB_SRCS]
     for source, object_file in zip(LIB_SRCS, scratch_objects, strict=True):
         _compile(tmp_path, source, object_file, (ROOT,))
     _compile(tmp_path, MAIN_C, tmp_path / "main.o", (tmp_path, ROOT))
     executable = _link(tmp_path, [*scratch_objects, tmp_path / "main.o"])
-    run = _run(executable, tmp_path)
+    if mode is None:
+        run = _run(executable, tmp_path)
+    else:
+        run = subprocess.run([str(executable), mode], capture_output=True, text=True,
+                             check=False, cwd=tmp_path)
     return f"{run.returncode}\n{run.stdout}{run.stderr}"
 
 
@@ -204,18 +215,26 @@ for _name in ("ra_hours", "dec_degrees", "altitude_degrees", "azimuth_degrees", 
 
 
 @pytest.fixture(scope="session")
-def harness_run(tmp_path_factory: pytest.TempPathFactory) -> tuple[str, str, int, Path]:
-    """Build and run tests/c/main.c once per session against the whole library.
+def harness_build(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    """Build tests/c/main.c against the whole library once per session.
 
     It is linked against every src/sky/ unit, so it is the same set of translation
-    units the console ROM will contain.  It runs with the scratch directory as its
-    working directory, so its build/worst_errors.txt is this run's own copy rather
-    than the one `make test-c` writes.  Returns (stdout, report text, exit code,
-    report path); the assertion carries both streams, so a band miss prints its
-    instant, body, site, committed value, computed value and band.
+    units the console ROM will contain.  Returns (executable, build directory);
+    the build directory is the working directory a run needs, so its
+    build/worst_errors.txt is the run's own copy rather than the one `make test-c`
+    writes.
     """
     build = tmp_path_factory.mktemp("sky_harness")
-    executable = _link(build, _objects(build))
+    return _link(build, _objects(build)), build
+
+
+@pytest.fixture(scope="session")
+def harness_run(harness_build: tuple[Path, Path]) -> tuple[str, str, int, Path]:
+    """Run the session build argument-free and return (stdout, report text, exit
+    code, report path).  The assertion carries both streams, so a band miss prints
+    its instant, body, site, committed value, computed value and band.
+    """
+    executable, build = harness_build
     run = _run(executable, build)
     assert run.returncode == 0, f"the whole-library harness failed:\n{run.stdout}\n{run.stderr}"
     report = build / "build" / "worst_errors.txt"
@@ -261,33 +280,79 @@ def test_harness_exits_zero_on_the_committed_vectors(
     assert counts is not None and int(counts.group(2)) == 0, stdout
 
 
+def _band_problems(rows: list[dict[str, str]]) -> list[str]:
+    """Every way a worst-error table misses the committed bands: a published
+    field without a row or a row without a band, a printed band that is not the
+    published one, a worst error outside the band, a wrong error kind, a wrong
+    check count, or a reported failure on a passing run."""
+    bands = _bands()
+    document = json.loads(MODEL_OUTPUTS_JSON.read_text(encoding="utf-8"))
+    relative = set(document["tolerances_relative"])
+    seen = {row["field"] for row in rows}
+    problems = []
+    if seen != set(bands):
+        problems.append(f"bands without a table row: {sorted(set(bands) - seen)}")
+        problems.append(f"table rows without a published band: {sorted(seen - set(bands))}")
+    for row in rows:
+        field = row["field"]
+        if field not in bands:
+            continue
+        worst, band = float(row["error"]), float(row["band"])
+        if abs(band - bands[field]) > 1e-12 * max(1.0, band):
+            problems.append(f"{field}: the band printed is not the published one")
+        elif worst > band:
+            problems.append(f"{field}: the worst error {worst} is outside the band {band}")
+        elif row["kind"] != ("relative" if field in relative else "absolute"):
+            problems.append(f"{field}: wrong error kind {row['kind']}")
+        elif int(row["checks"]) != EXPECTED_CHECKS[field]:
+            problems.append(f"{field}: wrong check count {row['checks']}")
+        elif int(row["failures"]) != 0:
+            problems.append(f"{field}: reported failures {row['failures']} on a passing run")
+    return problems
+
+
 def test_worst_table_covers_every_published_band_inside_its_band(
     harness_run: tuple[str, str, int, Path],
 ) -> None:
     """One row per banded committed field, each worst error inside the published band."""
     stdout, _, _, _ = harness_run
-    rows = _rows(stdout, WORST_ROW)
-    bands = _bands()
-    document = json.loads(MODEL_OUTPUTS_JSON.read_text(encoding="utf-8"))
-    relative = set(document["tolerances_relative"])
-    seen = {row["field"] for row in rows}
-    assert seen == set(bands), f"bands without a table row: {sorted(set(bands) - seen)}"
+    problems = _band_problems(_rows(stdout, WORST_ROW))
+    assert not problems, f"worst-error table problems: {problems}"
 
-    misses = []
-    for row in rows:
-        field = row["field"]
-        worst, band = float(row["error"]), float(row["band"])
-        if abs(band - bands[field]) > 1e-12 * max(1.0, band):
-            misses.append((field, band, bands[field], "the band printed is not the published one"))
-        elif worst > band:
-            misses.append((field, worst, band, "the worst error is outside the band"))
-        elif row["kind"] != ("relative" if field in relative else "absolute"):
-            misses.append((field, row["kind"], field in relative, "wrong error kind"))
-        elif int(row["checks"]) != EXPECTED_CHECKS[field]:
-            misses.append((field, int(row["checks"]), EXPECTED_CHECKS[field], "wrong check count"))
-        elif int(row["failures"]) != 0:
-            misses.append((field, int(row["failures"]), 0, "reported failures on a passing run"))
-    assert not misses, f"worst-error table problems: {misses}"
+
+def test_the_band_comparison_reports_a_perturbed_row(
+    harness_run: tuple[str, str, int, Path],
+) -> None:
+    """The committed-band comparison cannot go vacuous: fed the live worst-error
+    table with one row's band moved off the published value, with one row's worst
+    error pushed outside its band, or with a published field's row removed, it
+    names the affected field.  This is the data comparison the deleted
+    accuracy-doc gate used to hold, judged on its own inputs."""
+    stdout, _, _, _ = harness_run
+    rows = _rows(stdout, WORST_ROW)
+    assert not _band_problems(rows), "the live table should be clean"
+
+    bands = _bands()
+    field = rows[0]["field"]
+    perturbed = [dict(row) for row in rows]
+    perturbed[0]["band"] = repr(bands[field] * 2.0)
+    problems = _band_problems(perturbed)
+    assert any(field in problem and "not the published one" in problem for problem in problems), (
+        f"a band moved off the published value was not reported: {problems}"
+    )
+
+    perturbed = [dict(row) for row in rows]
+    perturbed[0]["error"] = repr(float(perturbed[0]["band"]) * 2.0)
+    problems = _band_problems(perturbed)
+    assert any(field in problem and "outside the band" in problem for problem in problems), (
+        f"a worst error outside its band was not reported: {problems}"
+    )
+
+    perturbed = [row for row in rows if row["field"] != field]
+    problems = _band_problems(perturbed)
+    assert any(field in problem and "without a table row" in problem for problem in problems), (
+        f"a published field missing from the table was not reported: {problems}"
+    )
 
 
 def test_worst_table_is_sorted_by_fraction_of_band_used(
@@ -411,11 +476,140 @@ def test_kepler_diagnostics_follow_the_model_iteration_counts(
 
 
 def test_make_test_c_builds_and_runs_the_harness() -> None:
-    """The target the bead promises: `make test-c` passes and writes build/worst_errors.txt."""
+    """The target the bead promises: `make test-c` passes and writes build/worst_errors.txt,
+    and the committed bands in tests/vectors/sky_vectors.h are the bands of that live
+    worst-error table, each field's worst error inside its band."""
     make = shutil.which("make")
     assert make is not None, "make is not on PATH"
     run = subprocess.run([make, "test-c"], capture_output=True, text=True, check=False, cwd=ROOT)
     assert run.returncode == 0, f"make test-c failed:\n{run.stdout}\n{run.stderr}"
     assert "result PASS" in run.stdout, run.stdout
     assert REPORT.is_file(), "make test-c did not write build/worst_errors.txt"
-    assert _rows(REPORT.read_text(encoding="utf-8"), WORST_ROW) == _rows(run.stdout, WORST_ROW)
+    rows = _rows(REPORT.read_text(encoding="utf-8"), WORST_ROW)
+    assert rows == _rows(run.stdout, WORST_ROW)
+    problems = _band_problems(rows)
+    assert not problems, f"the live worst-error table misses a committed band: {problems}"
+
+
+# The argv modes the harness accepts on top of its fixed sections: the six
+# committed-field families of run_instant, plus the three diagnostic and identity
+# sections.  The modes are how a folded gate runs one family against the real
+# `make test-c` binary instead of scratch-building its own main.
+SKY_VECTOR_MODES = ("time", "stars", "sun", "twilight", "moon", "planets")
+SKY_SECTION_MODES = ("kepler", "speed", "jdlocal")
+
+# The sub-check tallies the argument-free run declares for its two identity
+# sections, as recorded by the baseline-gate snapshot
+# (docs/reviews/N64P-18-gardening.md): a mode run must carry the same declared
+# count its fixed-section run carries.
+SPEED_SECTION_CHECKS = 29
+JD_LOCAL_SECTION_CHECKS = 358
+
+
+def _run_mode(executable: Path, build: Path, mode: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([str(executable), mode], capture_output=True, text=True,
+                          check=False, cwd=build)
+
+
+def test_unknown_mode_names_itself_on_stderr_and_exits_one(
+    harness_build: tuple[Path, Path],
+) -> None:
+    """The harness's own convention: an unknown mode is named on stderr and exits
+    with the failure status, printing nothing on stdout."""
+    executable, build = harness_build
+    run = _run_mode(executable, build, "nosuchmode")
+    assert run.returncode == 1, f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}"
+    assert "unknown mode nosuchmode" in run.stderr, run.stderr
+    assert run.stdout == "", run.stdout
+
+
+@pytest.mark.parametrize("mode", SKY_VECTOR_MODES)
+def test_a_vector_mode_on_committed_vectors_prints_only_its_summary(
+    harness_build: tuple[Path, Path], mode: str
+) -> None:
+    """A vector mode compares its own family and nothing else: on the committed
+    vectors a passing run is the checks tally and the result line, and the tally
+    is not zero, so the mode really compared something."""
+    executable, build = harness_build
+    run = _run_mode(executable, build, mode)
+    assert run.returncode == 0, f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}"
+    assert not run.stderr, run.stderr
+    lines = run.stdout.splitlines()
+    assert len(lines) == 2, f"{mode} printed more than its summary:\n{run.stdout}"
+    assert re.fullmatch(r"checks [1-9]\d* failures 0", lines[0]), run.stdout
+    assert lines[1] == "result PASS", run.stdout
+
+
+@pytest.mark.parametrize("mode", SKY_SECTION_MODES)
+def test_a_section_mode_prints_only_its_own_section(harness_build: tuple[Path, Path],
+                                                    mode: str) -> None:
+    """A section mode prints exactly its section's rows -- the rows the
+    argument-free run prints for that section, in the same order -- then the
+    checks tally and the result line, and the tally is the section's declared
+    count."""
+    executable, build = harness_build
+    run = _run_mode(executable, build, mode)
+    assert run.returncode == 0, f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}"
+    assert not run.stderr, run.stderr
+    lines = run.stdout.splitlines()
+    assert lines[-1] == "result PASS", run.stdout
+    counter = re.fullmatch(r"checks (\d+) failures 0", lines[-2])
+    assert counter is not None, run.stdout
+    body = lines[:-2]
+    assert body, f"{mode} printed no rows of its own:\n{run.stdout}"
+    declared = {
+        "kepler": None,
+        "speed": SPEED_SECTION_CHECKS,
+        "jdlocal": JD_LOCAL_SECTION_CHECKS,
+    }[mode]
+    if declared is not None:
+        assert int(counter.group(1)) == declared, (
+            f"{mode} ran {counter.group(1)} checks, the declared {declared}"
+        )
+        section_row = {
+            "speed": f"speed ladder checks {declared} failures 0",
+            "jdlocal": f"jd-to-local checks {declared} failures 0",
+        }[mode]
+        assert section_row in body, f"{mode} did not declare its own tally:\n{run.stdout}"
+
+
+def test_the_modes_partition_the_fixed_runs_checks(
+    harness_build: tuple[Path, Path], harness_run: tuple[str, str, int, Path]
+) -> None:
+    """The nine modes together compare exactly what the argument-free run
+    compares: their checks tallies sum to the fixed run's total, so no mode
+    silently drops or duplicates a committed comparison."""
+    executable, build = harness_build
+    fixed_stdout, _, _, _ = harness_run
+    fixed = re.search(r"^checks (\d+) failures (\d+)$", fixed_stdout, re.MULTILINE)
+    assert fixed is not None, fixed_stdout
+    assert fixed.group(2) == "0", fixed_stdout
+    total = 0
+    for mode in (*SKY_VECTOR_MODES, *SKY_SECTION_MODES):
+        run = _run_mode(executable, build, mode)
+        assert run.returncode == 0, f"{mode} failed:\n{run.stdout}\n{run.stderr}"
+        counter = re.search(r"^checks (\d+) failures (\d+)$", run.stdout, re.MULTILINE)
+        assert counter is not None, run.stdout
+        assert counter.group(2) == "0", run.stdout
+        total += int(counter.group(1))
+    assert total == int(fixed.group(1)), (
+        f"the modes compared {total} checks, the fixed run {fixed.group(1)}"
+    )
+
+
+def test_a_vector_mode_fails_when_its_committed_field_breaks(tmp_path: Path) -> None:
+    """The vector modes are not vacuous: with the `jd` band broken in a scratch
+    header, the `time` mode -- the mode that owns jd -- exits 1 with result FAIL
+    and names the field, while a mode that does not own it stays green."""
+    replacements = [("SKY_TOLERANCES_DAYS", '"jd", 1e-06', '"jd", 1e-12')]
+    output = _harness_on_scratch_header(tmp_path, replacements, mode="time")
+    exit_code, _, body = output.partition("\n")
+    assert int(exit_code) == 1, body
+    assert "result FAIL" in body, body
+    failures = _rows(body, FAIL_ROW)
+    assert failures and {row["field"] for row in failures} == {"jd"}, body
+
+    output = _harness_on_scratch_header(tmp_path, replacements, mode="moon")
+    exit_code, _, body = output.partition("\n")
+    assert int(exit_code) == 0, body
+    assert "result PASS" in body, body

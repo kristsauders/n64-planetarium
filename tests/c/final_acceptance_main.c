@@ -4,11 +4,14 @@
  * (docs/specs/N64P-7-prd.yaml) put the behaviour in -- src/sky/localtime.c
  * for the local-to-UTC conversion, the set-time editor's field steps and the
  * session-offset step, and src/render/starfield.c for the tonight list --
- * over workloads tests/test_n64p7_final_acceptance.py passes on the command
- * line, prints one deterministic row per input, and lets the pytest side
- * compare the rows against the Python reference and the list contract.  The
- * checker lives in pytest so the expected values come from src/skymodel,
- * never restated here.
+ * over workloads the feature gates pass on the command line
+ * (tests/test_localtime.py drives the localtime and wrap modes,
+ * tests/test_sky_utc_c.py the offsetstep mode and the chain line,
+ * tests/test_render_harness_c.py and tests/test_sky_twilight_c.py the
+ * tonight mode; the shared build lives in tests/oracle.py), prints one
+ * deterministic row per input, and lets the pytest side compare the rows
+ * against the Python reference and the list contract.  The checker lives in
+ * pytest, so the expected values come from src/skymodel, never restated here.
  *
  * Modes (argv[1]):
  *

@@ -10,6 +10,20 @@
  * is documented to produce, printing a pass/fail line per assertion and exiting 0
  * only when every one holds (exit 1 on any failure).
  *
+ * Argument-free it prints the fixed sections below, in order, each with its
+ * declared rows.  With an argv it is a mode runner: each of the 24 section
+ * modes (centre, fov-span, zoom-ladder, zoom-rows, zoom-edge, cull, off-screen,
+ * magnitude, tint, bv-oracle, luma-order, apply-view, bodies, labels, tonight,
+ * rotation, sidereal-parity, twilight, fade, moon, title-safe, horizon, compass,
+ * readout) prints only that section's rows, then the checks tally and a
+ * `result PASS|FAIL` line.  Six further modes are the folded final-acceptance
+ * emitter modes -- rotate, parity, phase and moon-rows from N64P-8, and sweep
+ * and guard from N64P-11 -- which take their workload on the command line
+ * after the mode name and print the acceptance rows in their original formats;
+ * a malformed workload or a size mismatch names the mode on stderr and exits 2,
+ * the emitter convention, and an unknown mode names itself on stderr and exits
+ * 1, the harness's failure status.
+ *
  * What it checks, matching the build-order step 3 part 1 spec:
  *
  *   1. the view centre: a star at exactly the look direction (az 180, alt 30)
@@ -301,16 +315,23 @@
    *      data rows the render gate parses.
    *
    * Everything but the body, labelstar, tonight, siderealpar and moonphase
- * rows is pure geometry; the body, labelstar, tonight, siderealpar and
- * moonphase rows are the places that call sky_time_build (and sky_precess
- * for the body and labelstar places), and they build committed instants
- * rather than advancing a clock. The readout rows are pure string
- * formatting: no place is computed for them.
- */
+   * rows is pure geometry; the body, labelstar, tonight, siderealpar and
+   * moonphase rows are the places that call sky_time_build (and sky_precess
+   * for the body and labelstar places), and they build committed instants
+   * rather than advancing a clock. The readout rows are pure string
+   * formatting: no place is computed for them. The six folded emitter modes
+   * (rotate, parity, phase, moon-rows, sweep, guard) follow the same rule:
+   * the parity and phase rows build the instant they are given through
+   * sky_time_build (and sky_precess for the parity places), and the rotate,
+   * moon-rows, sweep and guard rows are pure geometry or string formatting
+   * over their workload -- the sweep builds its view bases from the azimuth
+   * and altitude it is given, and no place or instant is computed.
+   */
 
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "src/render/starfield.h"
@@ -4542,7 +4563,560 @@ static void test_readout(void)
           "line", exact_ok == 1, detail);
 }
 
-int main(void)
+/* ---------------------------------------------------------------------------
+ * The folded final-acceptance emitter modes, from the N64P-8 and N64P-11
+ * per-ticket emitters, so `make test-c` genuinely builds and runs them.  They
+ * are workload-driven: the workload rides on the command line after the mode
+ * name, each mode prints one deterministic row per input in the exact format
+ * the emitter printed -- so the pytest oracles moved into the feature files
+ * keep their parse shape -- the invariants the C side can state without the
+ * model are checked, and the run ends through run_mode's checks tally and
+ * result line like every other mode.  A malformed workload or a size mismatch
+ * names the mode on stderr and exits 2, the emitter convention; an unknown
+ * mode keeps this harness's own exit 1.
+ *
+ * The four N64P-8 modes are the render-side half of that ticket's fold: the
+ * sidereal rotation rows (the rotation oracle in tests/test_render_starfield_c.py),
+ * the frozen-vector parity chain (the same file), the Moon phase chain at
+ * the committed instants (tests/test_sky_moon_c.py) and the lit-area moon
+ * rows at a phase state (tests/test_render_starfield_c.py, beside the fixed
+ * moonarea cases the code under test owns).  The two N64P-11 modes are the
+ * 93-view horizon/compass/readout sweep and the readout buffer guard, judged
+ * in tests/test_horizon_harness_c.py and tests/test_render_harness_c.py.
+ * The link already reaches every unit they call -- starfield.c for the
+ * rotation, the lit rows and the whole sweep chain, coords.c, time.c and
+ * observer.c for the horizon chain, sun.c and moon.c for the places -- so no
+ * Makefile source list changes.
+ * ------------------------------------------------------------------------- */
+
+/* One whole-number workload field: strtol over the whole token, rejecting
+ * anything that is not a bare integer. */
+static int mode_parse_long(const char *text, long *value)
+{
+    char *end = NULL;
+    long parsed;
+
+    if (text == NULL || *text == '\0') {
+        return 0;
+    }
+    parsed = strtol(text, &end, 10);
+    if (end == NULL || *end != '\0') {
+        return 0;
+    }
+    *value = parsed;
+    return 1;
+}
+
+/* One float workload field: strtof over the whole token. */
+static int mode_parse_float(const char *text, float *value)
+{
+    char *end = NULL;
+    float parsed;
+
+    if (text == NULL || *text == '\0') {
+        return 0;
+    }
+    parsed = strtof(text, &end);
+    if (end == NULL || *end != '\0') {
+        return 0;
+    }
+    *value = parsed;
+    return 1;
+}
+
+/* A malformed workload or a size mismatch: name the mode and the problem on
+ * stderr and exit 2, the emitter convention the folded modes keep. */
+static int mode_malformed(const char *mode, const char *problem)
+{
+    fprintf(stderr, "render harness: %s %s\n", mode, problem);
+    return 2;
+}
+
+/* One invariant the C side can state without the model: the row it belongs
+ * to, and whether it holds.  A failed invariant prints a FAIL row naming the
+ * input and feeds the checks tally run_mode ends with; a held one is silent,
+ * so a mode run stays its data rows plus the summary. */
+static void mode_check(const char *row, int ok)
+{
+    ++checks;
+    if (!ok) {
+        ++failures;
+        printf("FAIL field %s invariant\n", row);
+    }
+}
+
+/* The sidereal rotation rows: one row per (vector, axis, angle) septuple --
+ * the north east up vector, the axis, the angle in degrees -- the rotated
+ * vector and its length.  The C side holds what it can state without the
+ * model: the rotation keeps the input's length to 1e-6 and never prints a
+ * non-finite component; the per-component comparison against the Rodrigues
+ * formula is the oracle's. */
+static int run_rotate_mode(int argc, char **argv)
+{
+    long count;
+    long index;
+    int position;
+
+    if (argc < 3 || !mode_parse_long(argv[2], &count) || count < 0) {
+        return mode_malformed("rotate", "needs a count");
+    }
+    if ((long)(argc - 3) != count * 7) {
+        return mode_malformed("rotate", "workload size mismatch");
+    }
+
+    position = 3;
+    for (index = 0; index < count; ++index) {
+        float values[7];
+        struct star_unit_vector vec;
+        struct star_unit_vector axis;
+        struct star_unit_vector out;
+        double length;
+        double input_length;
+        char row[48];
+        char problem[64];
+        int i;
+
+        for (i = 0; i < 7; ++i) {
+            if (!mode_parse_float(argv[position + i], &values[i])) {
+                snprintf(problem, sizeof(problem), "row %ld malformed", index);
+                return mode_malformed("rotate", problem);
+            }
+        }
+        position += 7;
+
+        vec.north = values[0];
+        vec.east = values[1];
+        vec.up = values[2];
+        axis.north = values[3];
+        axis.east = values[4];
+        axis.up = values[5];
+
+        starfield_rotate_around_axis(&vec, &axis, values[6], &out);
+
+        length = sqrt((double)out.north * out.north
+                      + (double)out.east * out.east
+                      + (double)out.up * out.up);
+        input_length = sqrt((double)vec.north * vec.north
+                            + (double)vec.east * vec.east
+                            + (double)vec.up * vec.up);
+        printf("rot i=%ld n=%.9g e=%.9g u=%.9g len=%.9g\n",
+               index, (double)out.north, (double)out.east, (double)out.up, length);
+        snprintf(row, sizeof(row), "rotate row %ld", index);
+        mode_check(row, isfinite(length) && fabs(length - input_length) <= 1e-6);
+    }
+    return 0;
+}
+
+/* The frozen-vector parity rows: one row per (ra, dec, instant, lst delta)
+ * workload -- the equatorial place precessed at the instant, written as a
+ * site-frame vector at the instant's LST, rotated around the
+ * north-celestial-pole axis by the delta, and compared against the vector
+ * the horizon conversion writes for the LST an hour-angle delta later: the
+ * two paths the ROM's running frame takes.  The C side holds the parity
+ * itself, the two vectors agreeing within 1e-4 per component; the Python
+ * model's own places and the arc witness are the oracle's. */
+static int run_parity_mode(int argc, char **argv)
+{
+    long count;
+    long index;
+    int position;
+
+    if (argc < 3 || !mode_parse_long(argv[2], &count) || count < 0) {
+        return mode_malformed("parity", "needs a count");
+    }
+    if ((long)(argc - 3) != count * 9) {
+        return mode_malformed("parity", "workload size mismatch");
+    }
+
+    position = 3;
+    for (index = 0; index < count; ++index) {
+        float ra;
+        float dec;
+        float lst_delta;
+        long fields[6];
+        struct sky_time time;
+        struct sky_time later;
+        struct sky_radec of_date;
+        struct sky_altaz horizon;
+        struct star_unit_vector frozen;
+        struct star_unit_vector direct;
+        struct star_unit_vector rotated;
+        struct star_unit_vector axis;
+        char row[48];
+        char problem[64];
+        int i;
+        int ok = 1;
+
+        if (!mode_parse_float(argv[position], &ra)
+            || !mode_parse_float(argv[position + 1], &dec)) {
+            ok = 0;
+        }
+        for (i = 0; ok && i < 6; ++i) {
+            if (!mode_parse_long(argv[position + 2 + i], &fields[i])) {
+                ok = 0;
+            }
+        }
+        if (ok && !mode_parse_float(argv[position + 8], &lst_delta)) {
+            ok = 0;
+        }
+        if (!ok) {
+            snprintf(problem, sizeof(problem), "row %ld malformed", index);
+            return mode_malformed("parity", problem);
+        }
+        position += 9;
+
+        sky_time_build((int)fields[0], (int)fields[1], (int)fields[2],
+                       (int)fields[3], (int)fields[4], (int)fields[5],
+                       &SKY_OBSERVER_BEACON, &time);
+        sky_precess(ra, dec, &time, &of_date);
+
+        horizon = sky_altaz_from_equatorial(of_date.ra_hours, of_date.dec_degrees,
+                                            &time, &SKY_OBSERVER_BEACON);
+        starfield_unit_vector(horizon.altitude_degrees, horizon.azimuth_degrees,
+                              &frozen);
+
+        later = time;
+        later.lst_hours = time.lst_hours + lst_delta;
+        horizon = sky_altaz_from_equatorial(of_date.ra_hours, of_date.dec_degrees,
+                                            &later, &SKY_OBSERVER_BEACON);
+        starfield_unit_vector(horizon.altitude_degrees, horizon.azimuth_degrees,
+                              &direct);
+
+        starfield_unit_vector(SKY_OBSERVER_BEACON.latitude_degrees, 0.0f, &axis);
+        starfield_rotate_around_axis(&frozen, &axis, lst_delta * 15.0f, &rotated);
+
+        printf("par i=%ld fn=%.9g fe=%.9g fu=%.9g rn=%.9g re=%.9g ru=%.9g "
+               "dn=%.9g de=%.9g du=%.9g\n",
+               index, (double)frozen.north, (double)frozen.east,
+               (double)frozen.up, (double)rotated.north, (double)rotated.east,
+               (double)rotated.up, (double)direct.north, (double)direct.east,
+               (double)direct.up);
+        snprintf(row, sizeof(row), "parity row %ld", index);
+        mode_check(row,
+                   isfinite(rotated.north) && isfinite(rotated.east)
+                   && isfinite(rotated.up)
+                   && fabsf(rotated.north - direct.north) <= 1e-4f
+                   && fabsf(rotated.east - direct.east) <= 1e-4f
+                   && fabsf(rotated.up - direct.up) <= 1e-4f);
+    }
+    return 0;
+}
+
+/* The Moon phase chain rows: one row per UTC instant sextuple -- the
+ * illuminated fraction and the Sun and Moon places the C sky chain reports
+ * at it.  The C side holds the bands the places live in -- the fraction in
+ * [0, 1], the declinations in [-90, 90], the right ascensions wrapped into
+ * [0, 24) --; the comparison against the Python moon model and the
+ * bright-limb side derivation are the oracle's. */
+static int run_phase_mode(int argc, char **argv)
+{
+    long count;
+    long index;
+    int position;
+
+    if (argc < 3 || !mode_parse_long(argv[2], &count) || count < 0) {
+        return mode_malformed("phase", "needs a count");
+    }
+    if ((long)(argc - 3) != count * 6) {
+        return mode_malformed("phase", "workload size mismatch");
+    }
+
+    position = 3;
+    for (index = 0; index < count; ++index) {
+        long fields[6];
+        struct sky_time time;
+        struct sky_radec sun_place;
+        struct sky_radec moon_place;
+        char row[48];
+        char problem[64];
+        int i;
+        int ok = 1;
+
+        for (i = 0; i < 6; ++i) {
+            if (!mode_parse_long(argv[position + i], &fields[i])) {
+                ok = 0;
+                break;
+            }
+        }
+        if (!ok) {
+            snprintf(problem, sizeof(problem), "row %ld malformed", index);
+            return mode_malformed("phase", problem);
+        }
+        position += 6;
+
+        sky_time_build((int)fields[0], (int)fields[1], (int)fields[2],
+                       (int)fields[3], (int)fields[4], (int)fields[5],
+                       &SKY_OBSERVER_BEACON, &time);
+        sun_place = sky_sun_apparent_position(&time);
+        moon_place = sky_moon_geocentric_position(&time);
+        printf("ph i=%ld f=%.9g sun_ra=%.9g sun_dec=%.9g moon_ra=%.9g moon_dec=%.9g\n",
+               index, (double)sky_moon_illuminated_fraction(&time),
+               (double)sun_place.ra_hours, (double)sun_place.dec_degrees,
+               (double)moon_place.ra_hours, (double)moon_place.dec_degrees);
+        snprintf(row, sizeof(row), "phase row %ld", index);
+        mode_check(row,
+                   sky_moon_illuminated_fraction(&time) >= 0.0f
+                   && sky_moon_illuminated_fraction(&time) <= 1.0f
+                   && sun_place.dec_degrees >= -90.0f && sun_place.dec_degrees <= 90.0f
+                   && moon_place.dec_degrees >= -90.0f && moon_place.dec_degrees <= 90.0f
+                   && sun_place.ra_hours >= 0.0f && sun_place.ra_hours < 24.0f
+                   && moon_place.ra_hours >= 0.0f && moon_place.ra_hours < 24.0f);
+    }
+    return 0;
+}
+
+/* The lit-area moon rows: one row per (fraction, side, radius) workload --
+ * the summary row and one span row per lit span starfield_moon_lit_rows
+ * emits at that phase state.  The C side holds what the rows emit and the
+ * geometry guarantees: the summary's area is the sum of the emitted spans,
+ * every span at least 1 px wide, and every span inside the disc's row and
+ * column box at the radius it echoes.  The analytic area, the side the
+ * position angle names and the clamp contract are the oracle's. */
+static int run_moon_rows_mode(int argc, char **argv)
+{
+    long count;
+    long index;
+    int position;
+
+    if (argc < 3 || !mode_parse_long(argv[2], &count) || count < 0) {
+        return mode_malformed("moon-rows", "needs a count");
+    }
+    if ((long)(argc - 3) != count * 3) {
+        return mode_malformed("moon-rows", "workload size mismatch");
+    }
+
+    position = 3;
+    for (index = 0; index < count; ++index) {
+        float fraction;
+        long side;
+        long radius;
+        struct moon_lit_rows rows;
+        char row[48];
+        char problem[64];
+        int area;
+        int box_ok;
+        int i;
+        int ok = 1;
+
+        if (!mode_parse_float(argv[position], &fraction)) {
+            ok = 0;
+        }
+        if (ok && !mode_parse_long(argv[position + 1], &side)) {
+            ok = 0;
+        }
+        if (ok && !mode_parse_long(argv[position + 2], &radius)) {
+            ok = 0;
+        }
+        if (!ok) {
+            snprintf(problem, sizeof(problem), "row %ld malformed", index);
+            return mode_malformed("moon-rows", problem);
+        }
+        position += 3;
+
+        starfield_moon_lit_rows(fraction, (int)side, (int)radius, &rows);
+
+        area = 0;
+        box_ok = 1;
+        for (i = 0; i < rows.count; ++i) {
+            area += rows.rows[i].x1 - rows.rows[i].x0 + 1;
+            if (rows.rows[i].x1 < rows.rows[i].x0
+                || rows.rows[i].row < -rows.radius_px
+                || rows.rows[i].row > rows.radius_px - 1
+                || rows.rows[i].x0 < -rows.radius_px
+                || rows.rows[i].x1 > rows.radius_px - 1) {
+                box_ok = 0;
+            }
+        }
+        printf("mn i=%ld count=%d area=%d r=%d\n",
+               index, rows.count, area, rows.radius_px);
+        for (i = 0; i < rows.count; ++i) {
+            printf("ms i=%ld row=%d x0=%d x1=%d\n",
+                   index, rows.rows[i].row, rows.rows[i].x0, rows.rows[i].x1);
+        }
+        snprintf(row, sizeof(row), "moon-rows row %ld", index);
+        mode_check(row, box_ok);
+    }
+    return 0;
+}
+
+/* ---- the N64P-11 final acceptance emitter modes: sweep and guard ----------- */
+
+/* The eight compass-point buckets the sweep places per view, in the order
+ * starfield_compass_direction names: 0 is N, 1 NE, 2 E, 3 SE, 4 S, 5 SW,
+ * 6 W and 7 NW. */
+#define SWEEP_COMPASS_BUCKET_COUNT 8
+
+/* 1 when every coordinate of the horizon record is finite, and a not-visible
+ * record leaves all four at 0 -- the two rules the header states and the
+ * sweep's rows must never break. */
+static int sweep_horizon_record_holds(const struct star_horizon *horizon)
+{
+    if (!isfinite(horizon->x0) || !isfinite(horizon->y0)
+        || !isfinite(horizon->x1) || !isfinite(horizon->y1)) {
+        return 0;
+    }
+    return horizon->visible != 0
+        || (horizon->x0 == 0.0f && horizon->y0 == 0.0f
+            && horizon->x1 == 0.0f && horizon->y1 == 0.0f);
+}
+
+/* The finite rule every printed coordinate record must hold. */
+static int sweep_screen_record_is_finite(const struct star_screen *screen)
+{
+    return isfinite(screen->x) && isfinite(screen->y);
+}
+
+/* The placement record's zeroed rule: a not-visible placement leaves x and y
+ * at 0.  The raw anchor does not carry it -- starfield_project_vector keeps
+ * an off-screen anchor's projected coordinates and marks it not visible --
+ * so the rule is held on the placement alone. */
+static int sweep_placement_record_is_zeroed_when_hidden(const struct star_screen *screen)
+{
+    return screen->visible != 0 || (screen->x == 0.0f && screen->y == 0.0f);
+}
+
+/* The 93-view sweep: `sweep <n>` then n pairs of floats (azimuth altitude).
+ * Per view the mode builds the basis with starfield_build_basis -- a
+ * zero-initialised view carries no rung, so the basis falls back to the
+ * rung-0 default field, the fixed 90 x 67.5 degree view every fixed section
+ * projects through -- then prints the `fin view=...` row of
+ * starfield_horizon_line, one `cmp view=...` row per compass bucket b = 0..7
+ * (the b'th 45-degree bucket starfield_compass_direction names; ax/ay/av the
+ * raw projected anchor the placement offsets, x/y the placement, the bucket's
+ * own name and character count from the one name function the render layer
+ * has -- no second table here), and the `rdo view=...` direction line of
+ * starfield_view_readout.  The C side holds the two contract rules the rows
+ * must never break -- no printed coordinate a NaN or an infinity, and a
+ * not-visible horizon or placement leaving its coordinates at 0 -- through
+ * the mode_check tally; the comparison against the double oracles is the
+ * pytest side's. */
+static int run_sweep_mode(int argc, char **argv)
+{
+    long count;
+    long view_index;
+    int position;
+
+    if (argc < 3 || !mode_parse_long(argv[2], &count) || count < 0) {
+        return mode_malformed("sweep", "needs a count");
+    }
+    if ((long)(argc - 3) != count * 2) {
+        return mode_malformed("sweep", "workload size mismatch");
+    }
+
+    position = 3;
+    for (view_index = 0; view_index < count; ++view_index) {
+        struct star_view view = {0};
+        struct star_basis basis;
+        struct star_horizon horizon;
+        char text[STARFIELD_READOUT_MAX_BYTES];
+        char row[48];
+        char problem[64];
+        float azimuth;
+        float altitude;
+        int bucket;
+
+        if (!mode_parse_float(argv[position], &azimuth)
+            || !mode_parse_float(argv[position + 1], &altitude)) {
+            snprintf(problem, sizeof(problem), "row %ld malformed", view_index);
+            return mode_malformed("sweep", problem);
+        }
+        position += 2;
+
+        view.azimuth_degrees = azimuth;
+        view.altitude_degrees = altitude;
+        starfield_build_basis(&view, &basis);
+
+        starfield_horizon_line(&basis, &horizon);
+        printf("fin view=%ld az=%.6f alt=%.6f x0=%.6f y0=%.6f x1=%.6f y1=%.6f"
+               " visible=%d\n",
+               view_index, (double)azimuth, (double)altitude,
+               (double)horizon.x0, (double)horizon.y0,
+               (double)horizon.x1, (double)horizon.y1, horizon.visible);
+        snprintf(row, sizeof(row), "sweep view %ld horizon", view_index);
+        mode_check(row, sweep_horizon_record_holds(&horizon));
+
+        for (bucket = 0; bucket < SWEEP_COMPASS_BUCKET_COUNT; ++bucket) {
+            struct star_unit_vector direction;
+            struct star_screen anchor;
+            struct star_screen place;
+            const char *name;
+            float point_azimuth = 45.0f * (float)bucket;
+            int chars;
+
+            name = starfield_compass_direction(point_azimuth);
+            chars = (int)strlen(name);
+
+            starfield_unit_vector(0.0f, point_azimuth, &direction);
+            starfield_project_vector(&direction, &basis, &anchor);
+            starfield_compass_place(point_azimuth, chars, &basis, &place);
+
+            printf("cmp view=%ld az=%.6f alt=%.6f b=%d chars=%d"
+                   " ax=%.6f ay=%.6f av=%d x=%.6f y=%.6f visible=%d\n",
+                   view_index, (double)azimuth, (double)altitude, bucket,
+                   chars,
+                   (double)anchor.x, (double)anchor.y, anchor.visible,
+                   (double)place.x, (double)place.y, place.visible);
+            snprintf(row, sizeof(row), "sweep view %ld bucket %d",
+                     view_index, bucket);
+            mode_check(row,
+                       sweep_screen_record_is_finite(&anchor)
+                       && sweep_screen_record_is_finite(&place)
+                       && sweep_placement_record_is_zeroed_when_hidden(&place));
+        }
+
+        starfield_view_readout(&view, text, sizeof(text));
+        printf("rdo view=%ld az=%.6f alt=%.6f text=%s\n",
+               view_index, (double)azimuth, (double)altitude, text);
+    }
+    return 0;
+}
+
+/* The readout buffer guard: `guard <az> <alt>` runs starfield_view_readout
+ * into a buffer of STARFIELD_READOUT_MAX_BYTES - 1 bytes pre-filled with 'x'
+ * -- which must be left untouched, not one byte of it -- and into a buffer of
+ * exactly STARFIELD_READOUT_MAX_BYTES, and prints the
+ * `guard small_untouched=... exact=...` row: the untouched verdict and the
+ * full line the exact-size buffer received.  The C side holds the untouched
+ * rule through the mode_check tally; the exact string against the readout
+ * oracle is the pytest side's. */
+static int run_guard_mode(int argc, char **argv)
+{
+    char small[STARFIELD_READOUT_MAX_BYTES - 1];
+    char exact[STARFIELD_READOUT_MAX_BYTES];
+    struct star_view view = {0};
+    float azimuth;
+    float altitude;
+    int index;
+    int untouched = 1;
+
+    if (argc < 4 || !mode_parse_float(argv[2], &azimuth)
+        || !mode_parse_float(argv[3], &altitude)) {
+        return mode_malformed("guard", "needs an azimuth and an altitude");
+    }
+
+    view.azimuth_degrees = azimuth;
+    view.altitude_degrees = altitude;
+
+    /* The buffer one byte short of the maximum: the formatter must leave it
+     * untouched, not one byte of it. */
+    memset(small, 'x', sizeof(small));
+    starfield_view_readout(&view, small, sizeof(small));
+    for (index = 0; index < (int)sizeof(small); ++index) {
+        if (small[index] != 'x') {
+            untouched = 0;
+        }
+    }
+
+    memset(exact, 'y', sizeof(exact));
+    starfield_view_readout(&view, exact, sizeof(exact));
+
+    printf("guard small_untouched=%d exact=%s\n", untouched, exact);
+    mode_check("guard buffer", untouched == 1);
+    return 0;
+}
+
+/* The fixed sections, in the order the argument-free run prints them. */
+static void run_fixed_sections(void)
 {
     test_centre();
     test_fov_span();
@@ -4568,8 +5142,103 @@ int main(void)
     test_horizon();
     test_compass();
     test_readout();
+}
 
+/* The summary rows every run ends with: the checks tally and the result line. */
+static void print_summary(void)
+{
     printf("render harness checks %d failures %d\n", checks, failures);
     printf("result %s\n", failures == 0 ? "PASS" : "FAIL");
+}
+
+/* One argv mode: print only that mode's rows, then the checks tally and the
+ * result line.  The 24 section modes are the 24 fixed sections one apiece, so
+ * together they partition the argument-free run's checks; the six folded
+ * emitter modes take their workload on the command line and print the
+ * acceptance rows in their original formats, a malformed workload exiting 2
+ * without the tally, the emitter convention.  An unknown mode names itself on
+ * stderr and exits 1, the harness's failure status. */
+static int run_mode(int argc, char **argv)
+{
+    const char *mode = argv[1];
+    int emitter_status = 0;
+    if (strcmp(mode, "centre") == 0) {
+        test_centre();
+    } else if (strcmp(mode, "fov-span") == 0) {
+        test_fov_span();
+    } else if (strcmp(mode, "zoom-ladder") == 0) {
+        test_zoom_ladder();
+    } else if (strcmp(mode, "zoom-rows") == 0) {
+        test_zoom_rows();
+    } else if (strcmp(mode, "zoom-edge") == 0) {
+        test_zoom_edge_rows();
+    } else if (strcmp(mode, "cull") == 0) {
+        test_cull();
+    } else if (strcmp(mode, "off-screen") == 0) {
+        test_off_screen();
+    } else if (strcmp(mode, "magnitude") == 0) {
+        test_magnitude();
+    } else if (strcmp(mode, "tint") == 0) {
+        test_tint();
+    } else if (strcmp(mode, "bv-oracle") == 0) {
+        test_bv_oracle_rows();
+    } else if (strcmp(mode, "luma-order") == 0) {
+        test_luma_order();
+    } else if (strcmp(mode, "apply-view") == 0) {
+        test_apply_view();
+    } else if (strcmp(mode, "bodies") == 0) {
+        test_body_placement();
+    } else if (strcmp(mode, "labels") == 0) {
+        test_label_placement();
+    } else if (strcmp(mode, "tonight") == 0) {
+        test_tonight_list();
+    } else if (strcmp(mode, "rotation") == 0) {
+        test_rotation();
+    } else if (strcmp(mode, "sidereal-parity") == 0) {
+        test_sidereal_projection_parity();
+    } else if (strcmp(mode, "twilight") == 0) {
+        test_twilight_ramp();
+    } else if (strcmp(mode, "fade") == 0) {
+        test_star_fade();
+    } else if (strcmp(mode, "moon") == 0) {
+        test_moon_phase();
+    } else if (strcmp(mode, "title-safe") == 0) {
+        test_title_safe();
+    } else if (strcmp(mode, "horizon") == 0) {
+        test_horizon();
+    } else if (strcmp(mode, "compass") == 0) {
+        test_compass();
+    } else if (strcmp(mode, "readout") == 0) {
+        test_readout();
+    } else if (strcmp(mode, "rotate") == 0) {
+        emitter_status = run_rotate_mode(argc, argv);
+    } else if (strcmp(mode, "parity") == 0) {
+        emitter_status = run_parity_mode(argc, argv);
+    } else if (strcmp(mode, "phase") == 0) {
+        emitter_status = run_phase_mode(argc, argv);
+    } else if (strcmp(mode, "moon-rows") == 0) {
+        emitter_status = run_moon_rows_mode(argc, argv);
+    } else if (strcmp(mode, "sweep") == 0) {
+        emitter_status = run_sweep_mode(argc, argv);
+    } else if (strcmp(mode, "guard") == 0) {
+        emitter_status = run_guard_mode(argc, argv);
+    } else {
+        fprintf(stderr, "render harness: unknown mode %s\n", mode);
+        return 1;
+    }
+    if (emitter_status != 0) {
+        return emitter_status;
+    }
+    print_summary();
+    return failures == 0 ? 0 : 1;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1) {
+        return run_mode(argc, argv);
+    }
+    run_fixed_sections();
+    print_summary();
     return failures == 0 ? 0 : 1;
 }

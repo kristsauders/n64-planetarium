@@ -20,7 +20,12 @@ fields a C comparison checks exactly rather than within a band
   brighter class, the largest float32 below it is the dimmer class, and the two sit
   within a couple of float32 ulps of the limit, i.e. the boundary did not move;
 * the boundary-crossing solver is not ported: no scan, no bisection, no fifth entry
-  point in the file, only the two src/sky/sky.h declares.
+  point in the file, only the two src/sky/sky.h declares;
+* the N64P-7 final acceptance fold's tonight sweep: the Sun altitude the tonight
+  list's reason path reads, at the sweep's nine instants, inside the committed
+  ``sun.altitude_degrees`` band against ``twilight.sun_altitude`` -- the number
+  the empty-build reason branches on, so the two languages must not disagree
+  about which side of the horizon the Sun stands at.
 
 Run with `python3 -m pytest -q tests/test_sky_twilight_c.py` or as part of `make test`.
 Only the host compiler is used.
@@ -31,9 +36,18 @@ import re
 import shutil
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pytest
+
+from oracle import (  # noqa: F401
+    TONIGHT_ROW_RE,
+    TONIGHT_SWEEP_DAY_INSTANTS,
+    TONIGHT_SWEEP_NIGHT_INSTANTS,
+    final_acceptance_harness,
+    run_final_acceptance_mode,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -349,3 +363,52 @@ def test_the_reference_instant_class_matches_the_committed_output(twilight_vecto
     assert class_name == record["class"], (class_name, record["class"])
     assert class_name == twilight.twilight_class(float(altitude)), class_name
     assert float(altitude) == pytest.approx(record["sun_altitude_degrees"], abs=1e-3)
+
+
+# ---------------------------------------------------------------------------
+# The N64P-7 final acceptance sweep: the Sun altitude the tonight list's
+# reason path reads, at every swept instant
+# ---------------------------------------------------------------------------
+
+
+def _int_args(rows: list[tuple[int, ...]]) -> list[str]:
+    """Flatten int rows into command-line arguments."""
+    args: list[str] = []
+    for row in rows:
+        args.extend(str(value) for value in row)
+    return args
+
+
+def test_the_sun_under_the_reason_contract_matches_the_python_model(
+    final_acceptance_harness: Path,  # noqa: F811
+) -> None:
+    """The Sun altitude the reason path reads, at every swept instant: the
+    emitter's ``sky_sun_altitude`` lands on the Python model's own
+    ``twilight.sun_altitude`` inside the committed ``sun.altitude_degrees``
+    band (5e-3 degrees), the band the committed sun vectors judge the C port
+    by.  This is the number the empty-build reason branches on, so the two
+    languages must not disagree about which side of the horizon it stands at.
+    The nine instants are the tonight sweep's: seven Sun-down nights spanning
+    both 2026 DST transition days and the seasons, and two Sun-up days."""
+    from skymodel import observer, timeutils, twilight
+
+    document = json.loads(MODEL_OUTPUTS_JSON.read_text(encoding="utf-8"))
+    tolerances = document["tolerances_degrees"]
+    assert isinstance(tolerances, dict)
+    band = float(tolerances["sun.altitude_degrees"])  # type: ignore[arg-type]
+    instants = [*TONIGHT_SWEEP_NIGHT_INSTANTS, *TONIGHT_SWEEP_DAY_INSTANTS]
+
+    out = run_final_acceptance_mode(
+        final_acceptance_harness, "tonight", str(len(instants)), *_int_args(instants)
+    )
+    headers = list(TONIGHT_ROW_RE.finditer(out))
+    assert len(headers) == len(instants)
+    for header, instant in zip(headers, instants, strict=True):
+        expected = twilight.sun_altitude(
+            timeutils.julian_date_from_utc(datetime(*instant)), observer.BEACON
+        )
+        got = float(header.group(3))
+        assert abs(got - expected) <= band, (
+            f"instant {instant}: C sun altitude {got}, the Python model says "
+            f"{expected}, band {band}"
+        )

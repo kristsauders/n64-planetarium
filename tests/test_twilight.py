@@ -34,10 +34,31 @@ Tolerances, and what each one is for:
   three orders of magnitude inside the 120 s the ticket allows for a published-almanac
   comparison.
 
+The file also holds the cross-record consistency check folded from the deleted
+tests/test_ticket_integration.py: every committed record's twilight class
+follows from its own committed Sun altitude, and that altitude is the Sun
+block's altitude inside the committed band.
+
+On top of the model's own checks, this file also holds the folded N64P-8
+daylight flow: the ``make test-c`` harness's folded flow mode walks the
+running clock through a real simulated sunrise at 3600x -- the clamped advance,
+the Sun altitude, the twilight class, the ramp colour and the three-star
+faint-first fade in one chain per frame -- and a clamped walk past the 2050
+bound, both judged against the Python sky model, the class ladder's order and
+the PRD's fade window.  The flow mode restates the twilight ramp and the fade
+from the constants ``src/render/starfield.c`` owns (this harness links no
+render unit); the ramp reference below reads the committed rung constants from
+that source, and the fade reference restates the PRD's fade window, holding
+both restatements to the original.
+
 Run with: ``python3 -m pytest -q tests/test_twilight.py``.
 """
 
+import json
 import math
+import re
+import shutil
+import subprocess
 import sys
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -46,6 +67,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
+MODEL_OUTPUTS_PATH = ROOT / "tests" / "vectors" / "model_outputs.json"
 
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
@@ -269,6 +291,35 @@ def test_class_at_agrees_with_skyfield_over_hourly_days(beacon, oracle) -> None:
             assert twilight.twilight_class_at(jd, beacon) == oracle.skyfield_twilight_class(
                 jd
             ), (day, jd, reference_altitude)
+
+
+# ---------------------------------------------------------------------------
+# The committed vectors' internal consistency (folded from the deleted
+# tests/test_ticket_integration.py): the twilight module against the Sun
+# module, on the records the C port is checked against.
+# ---------------------------------------------------------------------------
+
+
+def test_committed_twilight_class_follows_from_its_own_sun_altitude() -> None:
+    """Each committed record's twilight class is the class of its own committed Sun altitude.
+
+    The twilight block's Sun altitude and the Sun block's altitude are the same
+    geometric Sun, so they agree inside the committed ``sun.altitude_degrees``
+    band, and the class is the ladder's class of that altitude -- the record is
+    internally consistent the way the renderer consumes it.
+    """
+    document = json.loads(MODEL_OUTPUTS_PATH.read_text(encoding="utf-8"))
+    band = document["tolerances_degrees"]["sun.altitude_degrees"]
+    records = document["records"]
+    assert len(records) == 20
+    for record in records:
+        assert record["twilight"]["class"] in twilight.LADDER, record["twilight"]
+        assert twilight.twilight_class(record["twilight"]["sun_altitude_degrees"]) == (
+            record["twilight"]["class"]
+        ), record["instant"]
+        assert abs(
+            record["twilight"]["sun_altitude_degrees"] - record["sun"]["altitude_degrees"]
+        ) <= band, record["instant"]
 
 
 # ---------------------------------------------------------------------------
@@ -563,4 +614,356 @@ def test_module_exposes_the_names_the_gradient_and_the_console_port_need() -> No
     imports = [line for line in source.splitlines() if line.startswith(("import ", "from "))]
     assert all("skyfield" not in line for line in imports), imports
     assert not math.isnan(twilight.HORIZON_DEG)
+
+
+# ---------------------------------------------------------------------------
+# The folded N64P-8 daylight flow: the running clock's chain -- the clamped
+# advance, the struct sky_time rebuild, the Sun altitude, the twilight class,
+# the twilight ramp's background colour and the three-star faint-first fade in
+# one chain per frame -- judged against the rows the `make test-c` harness's
+# folded flow mode prints.  The flow mode restates the ramp and the fade from
+# the constants src/render/starfield.c owns (this harness links no render
+# unit); the ramp reference below reads the committed rung constants from that
+# source and the fade reference restates the PRD's fade window, holding both
+# restatements to the original.
+# ---------------------------------------------------------------------------
+
+STARFIELD_C = ROOT / "src" / "render" / "starfield.c"
+HARNESS_MAIN_C = ROOT / "tests" / "c" / "main.c"
+HOST_CFLAGS = ("-std=c99", "-Wall", "-Wextra", "-Werror", "-O2")
+SKY_SOURCES = (
+    ROOT / "src" / "sky" / "time.c",
+    ROOT / "src" / "sky" / "localtime.c",
+    ROOT / "src" / "sky" / "coords.c",
+    ROOT / "src" / "sky" / "observer.c",
+    ROOT / "src" / "sky" / "sun.c",
+    ROOT / "src" / "sky" / "moon.c",
+    ROOT / "src" / "sky" / "planets.c",
+    ROOT / "src" / "sky" / "twilight.c",
+)
+
+#: The DE421 window the PRD's reliability constraint names: the bounds
+#: skytime_advance_jd clamps to, as the Python instants that build them.
+DE421_MIN_INSTANT = (1900, 1, 1, 0, 0, 0)
+DE421_MAX_INSTANT = (2050, 1, 1, 0, 0, 0)
+
+#: The daylight-flow scenario: the start instant, the rung speed, the frame
+#: delta and the step count.  At 3600x over a 1/60 s frame each step moves the
+#: clock 60 simulated seconds, and 400 steps walk the Sun from astronomical
+#: night through every twilight class to broad daylight at Beacon in June.
+FLOW_START = (2026, 6, 6, 6, 0, 0)
+FLOW_SPEED = 3600.0
+FLOW_DELTA = 1.0 / 60.0
+FLOW_STEPS = 400
+
+#: The clamped-flow scenario: one day before the 2050 bound, walked far enough
+#: past it that the clamp must hold the instant stuck.
+CLAMPED_FLOW_START = (2049, 12, 31, 0, 0, 0)
+CLAMPED_FLOW_STEPS = 2000
+
+#: The bands the flow rows are judged by: the rebuilt instant's Sun altitude
+#: against the committed sun.altitude_degrees band, the fade factors against
+#: the PRD-window reference, and the instant against the clamped arithmetic.
+SUN_BAND_DEG = 0.005
+FADE_BAND = 1e-4
+JD_BAND = 1e-9
+
+_FL_ROW = re.compile(
+    r"^fl i=(-?\d+) jd=([0-9.eE+-]+) alt=([0-9.eE+-]+) class=(\w+) "
+    r"r=(\d+) g=(\d+) b=(\d+) f65=([0-9.eE+-]+) f25=([0-9.eE+-]+) "
+    r"f0=([0-9.eE+-]+)$",
+    re.MULTILINE,
+)
+
+
+def _compiler() -> str:
+    compiler = shutil.which("gcc") or shutil.which("cc")
+    assert compiler is not None, (
+        "no host C compiler on PATH: install gcc or run the gate with "
+        "make test-c CC=/path/to/cc"
+    )
+    return compiler
+
+
+@pytest.fixture(scope="session")
+def sky_modes_harness(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Build tests/c/main.c against every src/sky/ unit exactly how `make test-c`
+    builds it and return the executable, for the folded N64P-8 emitter modes.  A
+    pytest-only run never depends on a prior `make test-c`, and a mode run writes
+    no report, so nothing here touches the repository-root build/ artifact."""
+    build = tmp_path_factory.mktemp("twilight_modes")
+    objects = []
+    for source in (*SKY_SOURCES, HARNESS_MAIN_C):
+        obj = build / f"{source.stem}.o"
+        completed = subprocess.run(
+            [_compiler(), *HOST_CFLAGS, "-I", str(ROOT), "-c", str(source), "-o", str(obj)],
+            capture_output=True, text=True, check=False,
+        )
+        assert completed.returncode == 0, (
+            f"{source} does not compile:\n{completed.stdout}{completed.stderr}"
+        )
+        assert not completed.stderr.strip(), (
+            f"{source} compiles with diagnostics:\n{completed.stderr}"
+        )
+        objects.append(obj)
+    executable = build / "sky_harness"
+    link = subprocess.run(
+        [_compiler(), *HOST_CFLAGS, "-o", str(executable),
+         *(str(obj) for obj in objects), "-lm"],
+        capture_output=True, text=True, check=False,
+    )
+    assert link.returncode == 0, (
+        f"linking the whole-library harness failed:\n{link.stdout}{link.stderr}"
+    )
+    return executable
+
+
+def _run_sky_mode(executable: Path, *args: str) -> str:
+    """Run one folded emitter mode and return its stdout, asserting the run
+    passed: the mode prints its rows, then the checks tally and `result PASS`."""
+    run = subprocess.run(
+        [str(executable), *args], capture_output=True, text=True, check=False,
+        cwd=executable.parent,
+    )
+    assert run.returncode == 0, f"the mode failed:\n{run.stdout}\n{run.stderr}"
+    assert not run.stderr, run.stderr
+    assert run.stdout.rstrip().endswith("result PASS"), run.stdout
+    return run.stdout
+
+
+def _python_jd(instant: tuple[int, int, int, int, int, int]) -> float:
+    return timeutils.julian_date_from_utc(datetime(*instant, tzinfo=UTC))
+
+
+def _advance_reference(jd: float, speed: float, delta: float,
+                       min_jd: float, max_jd: float) -> float:
+    """The clamped advance re-derived in plain arithmetic: the speed magnitude
+    times the frame delta over the day, clamped into the window, never
+    wrapping."""
+    return min(max(jd + speed * delta / 86400.0, min_jd), max_jd)
+
+
+def _fade_reference(sun_altitude_degrees: float, vmag: float) -> float:
+    """The fade window re-derived from the PRD's Decision, in double: the
+    window's lower edge runs from -18 degrees at vmag 6.5 to -6 at vmag 0 and
+    the upper from -12 at vmag 6.5 to -0.8333 at vmag 0, linear 1 to 0 inside,
+    clamped outside."""
+    clamped_vmag = min(max(vmag, 0.0), 6.5)
+    faint = clamped_vmag / 6.5
+    lower = -6.0 + faint * (-18.0 - -6.0)
+    upper = -0.8333 + faint * (-12.0 - -0.8333)
+    if not sun_altitude_degrees >= lower:
+        return 1.0
+    if sun_altitude_degrees >= upper:
+        return 0.0
+    return min(max(1.0 - (sun_altitude_degrees - lower) / (upper - lower), 0.0), 1.0)
+
+
+def _twilight_ramp_constants() -> tuple[tuple[float, ...], ...]:
+    """The five rung colours and the four rung limits, read from the source
+    that owns them, so the ramp reference interpolates the committed constants
+    and not restated ones."""
+    text = STARFIELD_C.read_text(encoding="utf-8")
+    colours = []
+    for name in ("night", "astronomical", "nautical", "civil", "day"):
+        match = re.search(
+            rf"starfield_twilight_{name}_rgb\[3\]\s*=\s*\{{\s*(\d+)u?,\s*(\d+)u?,\s*(\d+)u?\s*\}}",
+            text,
+        )
+        assert match is not None, f"starfield.c names no {name} rung colour"
+        colours.append((float(match.group(1)), float(match.group(2)), float(match.group(3))))
+    limits = []
+    for name in ("night", "astronomical", "nautical", "day"):
+        match = re.search(
+            rf"#define\s+STARFIELD_TWILIGHT_{name.upper()}_LIMIT_DEGREES\s+\(?\s*(-?[0-9.]+)f?",
+            text,
+        )
+        assert match is not None, f"starfield.c names no {name} limit"
+        limits.append(float(match.group(1)))
+    return tuple(colours), tuple(limits)  # type: ignore[return-value]
+
+
+def test_the_folded_daylight_flow_walks_the_class_ladder_and_fades_faint_first(
+    sky_modes_harness: Path,
+) -> None:
+    """One running frame at a time, the whole chain the ROM's running clock
+    walks: the advance matches the clamped reference, the rebuilt instant's Sun
+    altitude matches the Python sky model inside the committed sun.altitude
+    band, the class is the Python ladder's class of the same altitude, the
+    class first appearances follow the dark-to-bright ladder order, the fade
+    factors match the PRD-window reference inside 1e-4, the faint star's factor
+    never exceeds the middle's never the bright's, the faintest star vanishes
+    before the brightest, and the ramp is pure black at the night start and the
+    committed day colour at the day end.  The rows are the folded flow mode's,
+    read from the `make test-c` harness."""
+    out = _run_sky_mode(
+        sky_modes_harness,
+        "flow",
+        *[str(value) for value in FLOW_START],
+        repr(FLOW_SPEED),
+        repr(FLOW_DELTA),
+        str(FLOW_STEPS),
+    )
+    rows = list(_FL_ROW.finditer(out))
+    assert len(rows) == FLOW_STEPS + 2, f"{len(rows)} of {FLOW_STEPS + 2} rows parsed"
+
+    jd = _python_jd(FLOW_START)
+    min_jd = _python_jd(DE421_MIN_INSTANT)
+    max_jd = _python_jd(DE421_MAX_INSTANT)
+
+    first_appearance: dict[str, int] = {}
+    first_zero: dict[str, int] = {}
+    for index, row in enumerate(rows):
+        step = int(row.group(1))
+        assert step == index - 1, f"row {index} carries step {step}"
+        if step >= 0:
+            jd = _advance_reference(jd, FLOW_SPEED, FLOW_DELTA, min_jd, max_jd)
+        got_jd = float(row.group(2))
+        expected_jd = jd
+        assert abs(got_jd - expected_jd) <= JD_BAND, (
+            f"step {step}: harness jd {got_jd}, the reference says {expected_jd}"
+        )
+        jd = expected_jd
+
+        got_alt = float(row.group(3))
+        want_alt = twilight.sun_altitude(got_jd, observer.BEACON)
+        assert abs(got_alt - want_alt) <= SUN_BAND_DEG, (
+            f"step {step}: harness sun altitude {got_alt}, the Python model "
+            f"says {want_alt}, band {SUN_BAND_DEG}"
+        )
+
+        got_class = row.group(4)
+        want_class = twilight.twilight_class(got_alt)
+        assert got_class == want_class, (
+            f"step {step} at altitude {got_alt}: harness class {got_class}, "
+            f"the Python ladder says {want_class}"
+        )
+        first_appearance.setdefault(got_class, step)
+
+        colour = (int(row.group(5)), int(row.group(6)), int(row.group(7)))
+        assert all(0 <= channel <= 255 for channel in colour), colour
+        if step == -1:
+            assert colour == (0, 0, 0), (
+                f"the flow starts below -18 degrees and must clear pure "
+                f"black, got {colour}"
+            )
+
+        factors = {"f65": float(row.group(8)), "f25": float(row.group(9)),
+                   "f0": float(row.group(10))}
+        for name, vmag in (("f65", 6.5), ("f25", 2.5), ("f0", 0.0)):
+            factor = factors[name]
+            assert 0.0 <= factor <= 1.0, f"step {step}: {name} left [0, 1] at {factor}"
+            want = _fade_reference(got_alt, vmag)
+            assert abs(factor - want) <= FADE_BAND, (
+                f"step {step} at altitude {got_alt}: {name} is {factor}, the "
+                f"PRD-window reference says {want}"
+            )
+            if factor == 0.0:
+                first_zero.setdefault(name, step)
+        assert factors["f65"] <= factors["f25"] + 1e-7, (
+            f"step {step}: the faint star's factor {factors['f65']} exceeds "
+            f"the middle star's {factors['f25']}"
+        )
+        assert factors["f25"] <= factors["f0"] + 1e-7, (
+            f"step {step}: the middle star's factor {factors['f25']} exceeds "
+            f"the bright star's {factors['f0']}"
+        )
+
+    # The walk crosses the whole band: every class appears, and the first
+    # appearances follow the dark-to-bright ladder order.
+    assert list(first_appearance) == [
+        name for name in twilight.LADDER if name in first_appearance
+    ], f"class first appearances out of order: {first_appearance}"
+    assert set(first_appearance) == set(twilight.LADDER), (
+        f"the flow never walked every class: {sorted(first_appearance)}"
+    )
+
+    # Faint-first vanishing: the vmag 6.5 star hits 0 strictly before the
+    # vmag 2.5, which hits it strictly before the vmag 0.
+    assert "f65" in first_zero and "f25" in first_zero and "f0" in first_zero, (
+        f"the walk never faded a star out: {first_zero}"
+    )
+    assert first_zero["f65"] < first_zero["f25"] < first_zero["f0"], (
+        f"the stars did not vanish faint-first: {first_zero}"
+    )
+
+    # The day end: the committed day colour, read from the source that owns it.
+    last = rows[-1]
+    day_colour, _limits = _twilight_ramp_constants()
+    assert float(last.group(3)) >= -0.8333, "the flow never reached day"
+    assert (int(last.group(5)), int(last.group(6)), int(last.group(7))) == tuple(
+        int(channel) for channel in day_colour[4]
+    ), "the day-end colour is not the committed day rung"
+
+
+def test_the_folded_clamped_flow_sticks_at_the_2050_bound_and_keeps_computing(
+    sky_modes_harness: Path,
+) -> None:
+    """Walked a day past the 2050 bound at 3600x, the instant sticks exactly at
+    the bound -- never beyond, never wrapping -- and the sky keeps computing at
+    the stuck instant: a real altitude, a real class, real fade factors.  The
+    clock sticks; the ladder and the sky do not (interview Q02).  The rows are
+    the folded flow mode's, read from the `make test-c` harness."""
+    out = _run_sky_mode(
+        sky_modes_harness,
+        "flow",
+        *[str(value) for value in CLAMPED_FLOW_START],
+        repr(FLOW_SPEED),
+        repr(FLOW_DELTA),
+        str(CLAMPED_FLOW_STEPS),
+    )
+    rows = list(_FL_ROW.finditer(out))
+    assert len(rows) == CLAMPED_FLOW_STEPS + 2, f"{len(rows)} rows parsed"
+
+    max_jd = _python_jd(DE421_MAX_INSTANT)
+    bound_band = JD_BAND
+    stuck_from = None
+    previous_jd = None
+    for row in rows:
+        got_jd = float(row.group(2))
+        assert got_jd <= max_jd + bound_band, (
+            f"the flow left the DE421 window at {got_jd}, past {max_jd}"
+        )
+        if previous_jd is not None:
+            assert got_jd >= previous_jd - bound_band, "the flow ran backward"
+        previous_jd = got_jd
+        if stuck_from is None and abs(got_jd - max_jd) <= bound_band:
+            stuck_from = int(row.group(1))
+
+    assert stuck_from is not None, "the flow never reached the 2050 bound"
+    stuck_rows = rows[stuck_from + 1:]
+    assert stuck_rows, "the flow stuck at the bound on its last row"
+    for row in stuck_rows:
+        assert abs(float(row.group(2)) - max_jd) <= bound_band, (
+            f"the stuck instant moved off the bound: {row.group(2)}"
+        )
+        altitude = float(row.group(3))
+        assert -90.0 <= altitude <= 90.0, f"the stuck instant computes altitude {altitude}"
+        assert row.group(4) in twilight.LADDER, (
+            f"the stuck instant computes class {row.group(4)!r}"
+        )
+
+
+def test_the_flow_mode_refuses_a_malformed_workload(sky_modes_harness: Path) -> None:
+    """The flow mode fails loudly instead of printing a plausible walk: a
+    workload missing its trailing fields and a speed that is not a number
+    each exit 2 and name the problem on stderr, so the flow sweeps above
+    cannot pass on a harness that silently dropped their input.  The folded
+    acceptance gate's flow refusals, against the whole-library harness's
+    flow mode."""
+    short = subprocess.run(
+        [str(sky_modes_harness), "flow", "2026", "6", "6", "6", "0", "0",
+         "3600", "0.01"],
+        capture_output=True, text=True, check=False,
+    )
+    assert short.returncode == 2, short.stdout + short.stderr
+    assert "flow" in short.stderr
+
+    bad_speed = subprocess.run(
+        [str(sky_modes_harness), "flow", "2026", "6", "6", "6", "0", "0",
+         "not-a-number", "0.01", "10"],
+        capture_output=True, text=True, check=False,
+    )
+    assert bad_speed.returncode == 2, bad_speed.stdout + bad_speed.stderr
+    assert "malformed" in bad_speed.stderr
 

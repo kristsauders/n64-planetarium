@@ -26,7 +26,7 @@
    and a final `result PASS|FAIL`; it exits nonzero when any invariant is violated.
 
    No emulator, no libdragon, no display calls: libc and the host link of
-   src/render/.  Build and run it with tests/test_n64p10_round_coloured_stars.py. */
+   src/render/.  Build and run it with tests/test_catalog_render_pipeline.py. */
 
 #include <stdint.h>
 #include <stdio.h>
@@ -60,7 +60,8 @@
 
 /* rdpq_rect.h's drop rule: a rectangle whose width or height is at most this many
  * subpixels is dropped, and the fixed-point path multiplies coordinates by this
- * factor.  The gate asserts both numbers against the header. */
+ * factor.  The harness's thin-primitive check holds every queued strip above the
+ * dropped width; the numbers are no longer pinned against the header. */
 #define SC_SUBPIXELS 4
 #define SC_THIN 3
 

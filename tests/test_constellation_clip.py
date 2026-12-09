@@ -460,16 +460,24 @@ def test_harness_compiles_and_runs(tmp_path: Path) -> None:
 
 
 def test_harness_rejects_a_file_whose_header_lies(tmp_path: Path) -> None:
-    """The clip is only as safe as the loader in front of it: a wrong magic, a lying
-    record_count or a truncated body must stop the harness with a nonzero exit rather
-    than be precessed as data."""
+    """The clip is only as safe as the loader in front of it: a wrong magic, a version
+    this reader does not implement, a lying record_count or a truncated body must stop
+    the harness with a nonzero exit rather than be precessed as data.  The refusals are
+    checked on the shipped blob the packer commits as well as on a synthetic minimum,
+    because the loader the ROM runs sees the shipped bytes and nothing else."""
     executable = _build(tmp_path)
     header = struct.pack("<HHII", 1, 16, 1, 0)
     record = struct.pack("<ffff", 12.0, 30.0, 13.0, 31.0)
+    packed = _stage(tmp_path)
     cases = {
         "wrong magic": b"XXXX" + header + record,
         "record_count lies about the file": b"N64C" + struct.pack("<HHII", 1, 16, 4, 0),
         "header only": b"N64C" + header,
+        "shipped blob with a flipped magic": b"XXXX" + packed[4:],
+        "shipped blob with a wrong version": packed[:4] + struct.pack("<H", 2) + packed[6:],
+        "shipped blob with a lying record_count": (
+            packed[:8] + struct.pack("<I", 42) + packed[12:]
+        ),
     }
     for name, body in cases.items():
         broken = tmp_path / "broken.bin"
