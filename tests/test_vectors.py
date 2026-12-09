@@ -22,6 +22,13 @@ float32 quantity has to be far above that quantity's own float32 resolution (see
 :func:`skymodel.precision.ulp32`), and every numeric field in a record has to have
 a band, so the C port is never left comparing a quantity with no stated margin.
 
+The bands are also checked against the model they band, and the records against
+each other -- the checks folded from the deleted tests/test_ticket_integration.py:
+recomputing the model from each instant reproduces every committed number inside
+the band the contract states for that field, each record's LST is its GMST plus
+Beacon's east-negative longitude, and each record's alt/az is its RA/Dec run
+through the committed LST.
+
 The site cross-check (``site_crosscheck.json``) is held to the same contract: 20
 instants at each of the two polar sites ``tests/test_twilight.py`` uses, every field
 already banded by ``model_outputs.json`` with no band added, RA and Dec identical
@@ -412,11 +419,96 @@ def test_record_time_fields_come_from_the_model_s_own_sidereal_chain(outputs_doc
         gmst, lst = vectors.sidereal_times(jd, observer.BEACON)
         assert record["gmst_hours"] == pytest.approx(gmst, abs=hour_bands["gmst_hours"])
         assert record["lst_hours"] == pytest.approx(lst, abs=hour_bands["lst_hours"])
-        # lst_hours is normalised into [0, 24) by skymodel.timeutils, so Beacon's
-        # -4.93142 h offset shows up as +19.06858 h on the committed pair.
+        # The committed LST is the committed GMST plus Beacon's east-negative
+        # longitude (folded from the deleted tests/test_ticket_integration.py);
+        # skymodel.timeutils normalises it into [0, 24), so Beacon's -4.93142 h
+        # offset shows up as +19.06858 h on the committed pair.
         assert (record["lst_hours"] - record["gmst_hours"]) % 24.0 == pytest.approx(
-            observer.BEACON.lst_offset_hours % 24.0, abs=2e-5
+            observer.BEACON.longitude_degrees / 15.0 % 24.0, abs=1e-5
         ), record["instant"]
+
+
+def test_committed_values_reproduce_the_model_inside_their_bands(outputs_document, selected_stars):
+    """Every committed number sits inside its own band when the model is recomputed.
+
+    The band-satisfiability check folded from the deleted
+    tests/test_ticket_integration.py: each record is rebuilt from its instant
+    with the live model, and every committed field -- the sidereal chain, the
+    twilight block, Sun and Moon, each planet, each star -- is compared with
+    the band the contract states for that field, in the unit the band is
+    stated in.  The per-quantity bands the C port compares against are
+    demonstrably satisfiable rather than asserted; the byte-identity checks
+    above say the committed text is what the model writes, this says the
+    bands it commits are wide enough for what the model computes.
+    """
+    degrees = outputs_document["tolerances_degrees"]
+    hours = outputs_document["tolerances_hours"]
+    days = outputs_document["tolerances_days"]
+    relative = outputs_document["tolerances_relative"]
+    unitless = outputs_document["tolerances_unitless"]
+
+    checked = 0
+    for record in _records(outputs_document):
+        moment = vectors.parse_instant(record["instant"])
+        fresh = vectors.build_instant_outputs(moment, selected_stars)
+
+        assert fresh["instant"] == record["instant"]
+        assert abs(fresh["jd"] - record["jd"]) <= days["jd"]
+        assert abs(fresh["gmst_hours"] - record["gmst_hours"]) <= hours["gmst_hours"]
+        assert abs(fresh["lst_hours"] - record["lst_hours"]) <= hours["lst_hours"]
+
+        twilight_band = degrees["twilight.sun_altitude_degrees"]
+        assert abs(
+            fresh["twilight"]["sun_altitude_degrees"]
+            - record["twilight"]["sun_altitude_degrees"]
+        ) <= twilight_band
+        assert fresh["twilight"]["class"] == record["twilight"]["class"]
+
+        for block in ("sun", "moon"):
+            for field, band in degrees.items():
+                if field.startswith(f"{block}."):
+                    key = field.split(".", 1)[1]
+                    assert abs(fresh[block][key] - record[block][key]) <= band, (block, key)
+            for field, band in hours.items():
+                if field.startswith(f"{block}."):
+                    key = field.split(".", 1)[1]
+                    assert abs(fresh[block][key] - record[block][key]) <= band, (block, key)
+            for field, band in relative.items():
+                if field.startswith(f"{block}."):
+                    key = field.split(".", 1)[1]
+                    assert abs(
+                        fresh[block][key] - record[block][key]
+                    ) <= band * record[block][key], (block, key)
+            for field, band in unitless.items():
+                if field.startswith(f"{block}."):
+                    key = field.split(".", 1)[1]
+                    assert abs(fresh[block][key] - record[block][key]) <= band, (block, key)
+            checked += 1
+
+        assert abs(fresh["moon"]["age_days"] - record["moon"]["age_days"]) <= days["moon.age_days"]
+
+        for fresh_body, body in zip(fresh["planets"], record["planets"], strict=True):
+            assert fresh_body["name"] == body["name"]
+            for key in ("dec_degrees", "altitude_degrees", "azimuth_degrees"):
+                assert abs(fresh_body[key] - body[key]) <= degrees[f"planets.{key}"]
+            assert abs(
+                fresh_body["ra_hours"] - body["ra_hours"]
+            ) <= hours["planets.ra_hours"], body["name"]
+            distance_band = relative["planets.distance_au"] * body["distance_au"]
+            assert abs(fresh_body["distance_au"] - body["distance_au"]) <= distance_band
+            checked += 1
+
+        for fresh_star, star in zip(fresh["stars"], record["stars"], strict=True):
+            assert fresh_star["hr"] == star["hr"]
+            assert fresh_star["name"] == star["name"]
+            assert abs(fresh_star["vmag"] - star["vmag"]) <= unitless["stars.vmag"]
+            for key in ("dec_degrees", "altitude_degrees", "azimuth_degrees"):
+                assert abs(fresh_star[key] - star[key]) <= degrees[f"stars.{key}"]
+            assert abs(
+                fresh_star["ra_hours"] - star["ra_hours"]
+            ) <= hours["stars.ra_hours"], star["hr"]
+            checked += 1
+    assert checked == 20 * (2 + len(vectors.PLANET_NAMES) + vectors.STAR_COUNT)
 
 
 def test_committed_altaz_follow_from_the_committed_radec_and_lst(outputs_document):

@@ -17,12 +17,16 @@ check itself:
     ``TOL_CONSTELLATION_DEG`` of the coordinate in the GeoJSON;
 *   a blob that is not this format is refused by name — a foreign magic, a version this
     reader does not implement, a record size that is not the ROM's struct size, a nonzero
-    reserved flag, a truncated or padded body — instead of decoding into a tail of garbage
-    records;
+    reserved flag, a record count that lies about the body, a truncated or padded body —
+    instead of decoding into a tail of garbage records;
 *   degenerate data is skipped and counted, malformed data is refused: a NaN, an
     out-of-range angle, a zero-length pair, a line of one point or a ``geometry: null``
     feature drop out and are reported, while a file that is not a ``FeatureCollection`` of
     ``MultiLineString``s of number pairs is a ``ConstellationFormatError`` and exit 2;
+*   ``make rom`` ships exactly these bytes: the staged ``rom/filesystem/constellations.bin``
+    is the packed blob itself and ``rom/build/rom.dfs`` carries it byte for byte exactly
+    once — the bytes ``dfs_open("constellations.bin")`` will hand the loader; this build
+    gate skips when the N64 toolchain (``N64_INST``) is not installed;
 *   README.md's format section states the same counts this file derives from the GeoJSON,
     so the documented numbers and the packed blob cannot drift apart silently.
 
@@ -60,6 +64,7 @@ if str(TOOLS) not in sys.path:
 
 import pack_constellations as pack  # noqa: E402
 from skymodel import precision  # noqa: E402
+from test_rom_dfs_assets import NEEDS_TOOLCHAIN, _make  # noqa: E402
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -486,12 +491,18 @@ def test_unpack_constellations_rejects_trailing_bytes(packed) -> None:
 
 
 def test_unpack_constellations_rejects_a_truncated_body(packed) -> None:
-    """A body shorter than the header promises raises instead of yielding a short tail."""
+    """A body shorter than the header promises raises instead of yielding a short tail --
+    however the promise comes to be too long: a cut body, or a header whose record count
+    lies about a body that never grew to meet it."""
     for cut in (1, 7, pack.RECORD_SIZE):
         with pytest.raises(pack.ConstellationFormatError, match="bytes"):
             pack.unpack_constellations(packed[:-cut])
     with pytest.raises(pack.ConstellationFormatError):
         pack.unpack_constellations(packed[: pack.HEADER_SIZE])
+    lying_count = bytearray(packed)
+    struct.pack_into("<I", lying_count, 8, 999_999)
+    with pytest.raises(pack.ConstellationFormatError, match="bytes"):
+        pack.unpack_constellations(bytes(lying_count))
 
 
 def test_unpack_constellations_rejects_a_short_or_empty_blob() -> None:
@@ -949,6 +960,32 @@ def test_check_passes_over_the_staged_rom_blob() -> None:
     segments = pack.select_segments(pack.read_constellation_features())
     assert pack.check(pack.pack_constellations(segments), target) == 0
     assert pack.main(["--check", "--out-dir", str(target.parent)]) == 0
+
+
+# ---------------------------------------------------------------------------
+# The ROM build ships exactly these bytes inside its DragonFS image
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(NEEDS_TOOLCHAIN, reason="needs the N64 toolchain (N64_INST)")
+def test_make_rom_ships_the_packed_bytes_inside_the_filesystem_image(packed) -> None:
+    """The ROM half of the promise, folded in from the deleted N64P-5 end-to-end gate:
+    the file ``dfs_open("constellations.bin")`` will read is the blob the packer wrote,
+    byte for byte, inside the DragonFS image the ROM carries -- and the image carries no
+    second constellation asset beside it.  ``_make`` and the toolchain skip are the DFS
+    assets gate's own build helpers, reused rather than copied."""
+    _make("rom")
+    staged = (ROOT / "rom" / "filesystem" / pack.PACKED_NAME).read_bytes()
+    assert staged == packed, "make rom staged bytes other than the committed GeoJSON gives"
+    image = (ROOT / "rom" / "build" / "rom.dfs").read_bytes()
+    assert pack.PACKED_NAME.encode() in image, (
+        f"the DragonFS image carries no {pack.PACKED_NAME} entry"
+    )
+    assert image.count(staged) == 1, (
+        "the packed stick figures are not in the DragonFS image exactly once"
+    )
+    assert image.count(pack.MAGIC) == 1, "the image holds more than one constellation asset"
+    assert (ROOT / "rom" / "rom.z64").is_file(), "make rom produced no ROM"
 
 
 # ---------------------------------------------------------------------------

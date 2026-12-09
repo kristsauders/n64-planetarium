@@ -27,7 +27,9 @@
     through the frame basis, per star, at the opening view and at the pushed, wrapped and
     clamped look directions, held to |dx| <= 0.05 px and |dy| <= 0.05 px with identical
     visible flags and identical point sizes, and counted where the forward component is
-    not positive -- the stars both paths cull without a division.
+    not positive -- the stars both paths cull without a division.  Each phase's witness
+    rows then name the culled star deepest behind that plane, the forward-cull witness,
+    or -1 where the look direction culls nothing.
     No emulator, no libdragon and no display calls: only libc stdio and the host
 
    link of src/sky/ and src/render/.  Build and run it with tests/
@@ -401,6 +403,13 @@ static void compare_pass(const char *phase, int cache_drawn, int reference_drawn
  * catalog each look direction culled that way: none of it at a look direction clamped at
  * the zenith, where every above-horizon star is within 90 degrees of straight up, and
  * hundreds at each of the others.
+ *
+ * Each phase also names its forward-cull witness: the culled star with the lowest
+ * forward component, the one deepest behind the tangent plane and so the one a cull
+ * that never ran could least afford to leave zeroed -- dividing by its negative forward
+ * component moves it the furthest of all.  The witness rows are the phase's witness
+ * index and that star's forward component; a phase that culls nothing reports index -1,
+ * which is what the zenith look direction does.
  * ------------------------------------------------------------------------- */
 
 /* The forward-component band starfield_project_vector culls inside
@@ -423,6 +432,8 @@ static void pair_pass(const char *phase, const struct star_view *view)
     int new_drawn = 0;
     int culled = 0;
     int mismatches = 0;
+    int witness_index = -1;
+    float witness_forward = 0.0f;
     float max_dx = 0.0f;
     float max_dy = 0.0f;
 
@@ -454,6 +465,10 @@ static void pair_pass(const char *phase, const struct star_view *view)
 
         if (forward <= PIPE_PAIR_CULL_FORWARD_EPSILON) {
             culled++;
+            if (witness_index < 0 || forward < witness_forward) {
+                witness_index = i;
+                witness_forward = forward;
+            }
             bad = bad || new_screen.visible != 0 || old_screen.visible != 0
                   || new_screen.x != 0.0f || new_screen.y != 0.0f
                   || old_screen.x != 0.0f || old_screen.y != 0.0f;
@@ -486,6 +501,10 @@ static void pair_pass(const char *phase, const struct star_view *view)
     report(key, "%d", new_drawn);
     snprintf(key, sizeof key, "%.31s_culled", phase);
     report(key, "%d", culled);
+    snprintf(key, sizeof key, "%.31s_witness_index", phase);
+    report(key, "%d", witness_index);
+    snprintf(key, sizeof key, "%.31s_witness_forward", phase);
+    report(key, "%.6f", witness_forward);
     snprintf(key, sizeof key, "%.31s_mismatches", phase);
     report(key, "%d", mismatches);
     snprintf(key, sizeof key, "%.31s_max_dx", phase);
@@ -517,6 +536,11 @@ static void pair_pass(const char *phase, const struct star_view *view)
         fail("a catalog star's cached projection is more than 0.05 px from starfield_project");
     } else {
         pass("every catalog star's cached projection is within 0.05 px of starfield_project");
+    }
+    if ((culled > 0) != (witness_index >= 0)) {
+        fail("the witness row of a paired phase disagrees with the phase's culled count");
+    } else {
+        pass("a paired phase's witness row names a star it culled, or none where it culled none");
     }
 }
 

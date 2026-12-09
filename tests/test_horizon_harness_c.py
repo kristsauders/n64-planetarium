@@ -30,7 +30,19 @@ and
   (forward) cull, widening the guard band so the near-zenith row's passage
   is accepted, and swapping an anchor azimuth each break the gate's
   committed expectation, with the printed numbers moving to where the
-  perturbed rule -- and only that rule -- says they should.
+  perturbed rule -- and only that rule -- says they should;
+
+* holds the folded N64P-11 final acceptance sweep's horizon half: the
+  deleted final acceptance gate's 93-view workload now rides the render
+  harness's `sweep` argv mode, whose `fin view=...` rows this file judges
+  against the same double reference above -- the clipped level horizon
+  line, the zeroed record when not visible, the level and frame-span
+  invariants and the witness views' horizon verdicts -- at the sweep's
+  wider 1e-2 px conditioning band, with the counted ambiguous rows and
+  the anti-vacuity floors the deleted gate held.  The workload, the
+  witness table and the sweep run live here and tests/test_render_harness_c.py
+  imports them, so the 93 views are committed once; the sweep's compass,
+  readout and guard half is held there.
 
 Run with `python3 -m pytest -q tests/test_horizon_harness_c.py` or as part
 of `make test`.  The harness itself is built and run with only the host C
@@ -1106,3 +1118,295 @@ def test_anchor_azimuth_swap_breaks_the_gate(
     # with the committed case table, and the committed expectation raises.
     with pytest.raises(AssertionError, match="committed case"):
         _assert_rows_match(run.stdout)
+
+
+# ---- the folded N64P-11 sweep: the 93-view workload -------------------------------
+#
+# tests/c/render_main.c carries the render half of the N64P-11 final acceptance
+# fold as argv emitter modes beside the fixed section modes: `sweep <n>` takes
+# n view pairs (azimuth altitude) and prints the deleted final acceptance
+# gate's acceptance rows -- one `fin view=...` row per view, eight `cmp` rows
+# and one `rdo` row per view -- and `guard <az> <alt>` exercises the readout
+# buffer guard.  The workload, the witness table and the fin-row half live
+# here, the file that owns the horizon code under test; the compass, readout
+# and guard half is held in tests/test_render_harness_c.py, which imports the
+# workload from here so the 93 views are committed once and the two halves of
+# the sweep cannot drift apart.  The rows are read from the build/c binary
+# `make test-c` builds, counted explicitly below, and held to the double
+# reference above -- the same oracle the fixed horizon rows are held to -- at
+# the sweep's wider conditioning band.
+
+# The sweep's view azimuths: every multiple of 15 degrees that is not a
+# multiple of 45.  At those azimuths no compass point sits on the 90-degree
+# asymptote (that would need the view azimuth 45 degrees off a bucket), and
+# every bucket offset is a multiple of 15 degrees, so the forward component
+# is never within a rounding of the cull threshold.  The multiples of 45 the
+# rule drops are witnessed by the special views below, which carry the
+# asymptote rows on purpose.
+SWEEP_AZIMUTHS = tuple(
+    15.0 * k for k in range(24) if (15.0 * k) % 45.0 != 0.0
+)
+SWEEP_ALTITUDES = (-30.0, -10.0, 10.0, 30.0, 55.0)
+SWEEP_VIEWS = tuple(
+    (azimuth, altitude) for azimuth in SWEEP_AZIMUTHS for altitude in SWEEP_ALTITUDES
+)
+
+# The special views: the ticket's example (az 180 alt 30), the PRD's four
+# named compass views, the guard-band near-zenith, the two degenerate poles,
+# the reserved-rectangle witness, and the wrap/clamp readout witnesses.
+SPECIAL_VIEWS = (
+    (180.0, 30.0),
+    (90.0, 0.0),
+    (0.0, 60.0),
+    (270.0, -15.0),
+    (0.0, 85.0),
+    (0.0, 90.0),
+    (0.0, -90.0),
+    (345.0, -21.0),
+    (-22.0, 10.0),
+    (382.5, 60.0),
+    (202.5, 45.0),
+    (45.0, 95.0),
+    (135.0, -95.0),
+)
+
+FINAL_VIEWS = SWEEP_VIEWS + SPECIAL_VIEWS
+
+# The per-view expectations the witness views carry, keyed by (az, alt):
+# fin_visible the horizon verdict, visible_buckets the exact set of compass
+# buckets the harness must print visible for, and readout the exact direction
+# line.  Views absent from the table are judged by the oracle alone.  The
+# fin_visible half is held here; the visible_buckets and readout halves are
+# held in tests/test_render_harness_c.py, which imports this table.
+EXPLICIT_VIEW_TABLE = {
+    (180.0, 30.0): {
+        "fin_visible": 1,
+        "visible_buckets": (4,),
+        "readout": "S 180 / 30",
+    },
+    (90.0, 0.0): {
+        "fin_visible": 1,
+        "visible_buckets": (2,),
+        "readout": "E 090 / 00",
+    },
+    (0.0, 60.0): {
+        "fin_visible": 0,
+        "visible_buckets": (),
+        "readout": "N 000 / 60",
+    },
+    (270.0, -15.0): {
+        "fin_visible": 1,
+        "visible_buckets": (6,),
+        "readout": "W 270 / -15",
+    },
+    (0.0, 85.0): {
+        "fin_visible": 0,
+        "visible_buckets": (),
+        "readout": "N 000 / 85",
+    },
+    (0.0, 90.0): {
+        "fin_visible": 0,
+        "visible_buckets": (),
+        "readout": "N 000 / 90",
+    },
+    (0.0, -90.0): {
+        "fin_visible": 0,
+        "visible_buckets": (),
+        "readout": "N 000 / -90",
+    },
+}
+
+# The tolerances, stated next to the comparisons they govern.
+
+# 1e-2 px on the printed %.6f values: the rows are float32 chains judged
+# against a double oracle, and the margin rule below only compares rows whose
+# decision the float32 rounding cannot move.  The fixed-section oracles hold
+# their curated rows at 1e-3 px; the sweep's wider conditioning needs the
+# looser band, still three orders below the error a wrong basis or skipped
+# cull costs.
+TOL_SWEEP_POS_PX = 1e-2
+
+# The level and on-line invariants: the C line's own endpoints agree to the
+# source's 0.001f deduplication band, so 1e-2 px holds the level rule with
+# room for the float32 division.
+TOL_LEVEL_PX = 1e-2
+
+# The ambiguity margin: a verdict within this many px of the frame or
+# guard-band bound that decides it is a decision the float32 chain could land
+# on either side of; the tests skip the strict comparison there and hold the
+# weaker rules, counting the row so no test can pass by skipping everything.
+AMBIGUITY_MARGIN_PX = 0.05
+
+# The fin row the folded sweep mode prints: the view's own az/alt echo, the
+# clipped horizon line's four coordinates and the verdict.  The regex only
+# matches finite decimals, so a NaN or an infinity endpoint fails the row
+# count first rather than parsing.
+SWEEP_FIN_ROW_RE = re.compile(
+    r"^fin view=(?P<view>\d+) az=(?P<az>-?[0-9.]+) alt=(?P<alt>-?[0-9.]+) "
+    r"x0=(?P<x0>-?[0-9.]+) y0=(?P<y0>-?[0-9.]+) x1=(?P<x1>-?[0-9.]+) "
+    r"y1=(?P<y1>-?[0-9.]+) visible=(?P<visible>[01])$",
+    re.MULTILINE,
+)
+
+
+@pytest.fixture(scope="session")
+def folded_sweep_output() -> str:
+    """Run the folded N64P-11 sweep mode once per session, over the 93-view
+    workload, against the build/c/render_harness `make test-c` builds.
+
+    The rows are read from the binary the render gate builds -- the same
+    directory and name `make test-c` uses -- not a scratch build, so the modes
+    the Makefile compiles are the rows this half judges.  The mode prints its
+    rows, the checks tally and `result PASS`, and nothing on stderr; tests/
+    test_render_harness_c.py imports this fixture, so the sweep runs once for
+    both halves.
+    """
+    BUILD_DIR.mkdir(parents=True, exist_ok=True)
+    executable = _build(BUILD_DIR)
+    assert executable == HARNESS, executable
+    args: list[str] = ["sweep", str(len(FINAL_VIEWS))]
+    for azimuth, altitude in FINAL_VIEWS:
+        args.append(repr(azimuth))
+        args.append(repr(altitude))
+    run = subprocess.run([str(executable), *args], capture_output=True, text=True,
+                         check=False, cwd=ROOT)
+    assert run.returncode == 0, f"the sweep mode failed:\n{run.stdout}\n{run.stderr}"
+    assert not run.stderr.strip(), f"the sweep mode writes stderr:\n{run.stderr}"
+    assert run.stdout.rstrip().endswith("result PASS"), run.stdout
+    return run.stdout
+
+
+def _folded_fin_rows(stdout: str) -> dict[int, dict[str, str]]:
+    """The folded sweep's `fin view=...` rows by view index, with the count
+    held to the workload: every one of the FINAL_VIEWS printed exactly once,
+    in order, so a truncated or duplicated walk fails here before any row is
+    judged."""
+    rows: dict[int, dict[str, str]] = {}
+    for match in (found.groupdict() for found in SWEEP_FIN_ROW_RE.finditer(stdout)):
+        view = int(match["view"])
+        assert view not in rows, f"view {view} printed twice"
+        rows[view] = match
+    assert len(rows) == len(FINAL_VIEWS), (
+        f"{len(rows)} fin rows, {len(FINAL_VIEWS)} expected:\n{stdout}"
+    )
+    assert sorted(rows) == list(range(len(FINAL_VIEWS))), (
+        f"the fin rows carry views {sorted(rows)}, not 0..{len(FINAL_VIEWS) - 1}"
+    )
+    return rows
+
+
+def _is_ambiguous_sweep_horizon(reference: tuple[float, ...]) -> bool:
+    """True when the horizon verdict sits within the ambiguity margin of the
+    frame or guard-band bound that decides it: a decision the float32 chain
+    could land on either side of, so the strict comparison would not be about
+    the rule and the row is held to the weaker rules instead."""
+    y = reference[1]
+    bounds = (0.0, SCREEN_HEIGHT, GUARD_BAND_MIN_Y, GUARD_BAND_MAX_Y)
+    return any(abs(y - bound) <= AMBIGUITY_MARGIN_PX for bound in bounds)
+
+
+def test_the_folded_sweep_horizon_rows_match_the_double_oracle(
+    folded_sweep_output: str,
+) -> None:
+    """Every fin row of the 93-view sweep lands where the independent double
+    oracle says: the clipped level line within TOL_SWEEP_POS_PX wherever the
+    decision is unambiguous, the not-visible rows carrying the zeroed record,
+    and the az/alt columns echoing the workload.  Rows the float32 chain could
+    decide either way are held to the weaker rules and counted, with minimum
+    counts asserted so the sweep cannot pass by skipping."""
+    rows = _folded_fin_rows(folded_sweep_output)
+    counts = {"fin_strict": 0, "fin_skipped": 0, "fin_visible": 0, "fin_invisible": 0}
+
+    for view, (azimuth, altitude) in enumerate(FINAL_VIEWS):
+        row = rows[view]
+        assert float(row["az"]) == pytest.approx(azimuth, abs=5e-7)
+        assert float(row["alt"]) == pytest.approx(altitude, abs=5e-7)
+        got_visible = int(row["visible"])
+        got = (float(row["x0"]), float(row["y0"]), float(row["x1"]),
+               float(row["y1"]), got_visible)
+        want = _horizon_reference(altitude, azimuth)
+
+        if got_visible == 1:
+            counts["fin_visible"] += 1
+        else:
+            counts["fin_invisible"] += 1
+            assert got == (0.0, 0.0, 0.0, 0.0, 0), (
+                f"view {view} (az {azimuth} alt {altitude}): the not-visible "
+                f"horizon carries {got}, the zeroed record is the contract"
+            )
+
+        if _is_ambiguous_sweep_horizon(want):
+            counts["fin_skipped"] += 1
+        else:
+            counts["fin_strict"] += 1
+            assert got_visible == want[4], (
+                f"view {view} (az {azimuth} alt {altitude}): harness says "
+                f"visible {got_visible}, the oracle says {want[4]}"
+            )
+            if want[4] == 1:
+                # Tolerance: TOL_SWEEP_POS_PX on the printed %.6f values, the
+                # band the section header states for the sweep's float32 rows.
+                for got_value, want_value in zip(got[:4], want[:4], strict=True):
+                    assert abs(got_value - want_value) <= TOL_SWEEP_POS_PX, (
+                        f"view {view} (az {azimuth} alt {altitude}): endpoint "
+                        f"{got_value}, the oracle says {want_value}, band "
+                        f"{TOL_SWEEP_POS_PX}"
+                    )
+
+    # The anti-vacuity counts: the sweep must actually decide most rows.
+    assert counts["fin_strict"] >= 60, f"only {counts} fin rows strictly compared"
+    assert counts["fin_visible"] >= 50, (
+        f"only {counts['fin_visible']} visible horizons"
+    )
+    assert counts["fin_invisible"] >= 10, (
+        f"only {counts['fin_invisible']} not-visible horizons"
+    )
+
+
+def test_the_folded_sweep_horizon_lines_are_level_and_span_the_frame(
+    folded_sweep_output: str,
+) -> None:
+    """The level and frame-span invariants the horizon contract states, over
+    the whole sweep: every visible line is level within TOL_LEVEL_PX, its
+    endpoints span the frame's x edges (0 and 320) and its row lies inside
+    0..240 -- the two stages the deleted gate's cross-stage test paired with
+    the compass labels; the label-side invariants are held in
+    tests/test_render_harness_c.py."""
+    rows = _folded_fin_rows(folded_sweep_output)
+    visible = 0
+    for view in range(len(FINAL_VIEWS)):
+        row = rows[view]
+        if int(row["visible"]) != 1:
+            continue
+        visible += 1
+        y0, y1 = float(row["y0"]), float(row["y1"])
+        assert abs(y0 - y1) <= TOL_LEVEL_PX, (
+            f"view {view}: the horizon line is not level, rows {y0} and {y1}"
+        )
+        xs = sorted((float(row["x0"]), float(row["x1"])))
+        assert (abs(xs[0]) <= TOL_LEVEL_PX
+                and abs(xs[1] - SCREEN_WIDTH) <= TOL_LEVEL_PX), (
+            f"view {view}: the visible line's endpoints {xs} do not span "
+            "the frame's x edges"
+        )
+        assert 0.0 <= y0 <= SCREEN_HEIGHT, (
+            f"view {view}: the visible line's row {y0} is off the frame"
+        )
+    assert visible >= 50, f"only {visible} visible horizon lines to hold level"
+
+
+def test_the_folded_sweep_witness_views_hold_their_horizon_verdicts(
+    folded_sweep_output: str,
+) -> None:
+    """The witness views the ticket and the PRD name, held to their exact
+    horizon verdicts: the example and the three crossing PRD views show the
+    line, the near-zenith and the pole views are rejected.  The visible-set
+    and readout halves of the same table are held in
+    tests/test_render_harness_c.py."""
+    rows = _folded_fin_rows(folded_sweep_output)
+    for (azimuth, altitude), want in EXPLICIT_VIEW_TABLE.items():
+        view = FINAL_VIEWS.index((azimuth, altitude))
+        assert int(rows[view]["visible"]) == want["fin_visible"], (
+            f"view (az {azimuth} alt {altitude}): horizon visible "
+            f"{rows[view]['visible']}, the table says {want['fin_visible']}"
+        )

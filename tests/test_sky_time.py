@@ -11,6 +11,11 @@ committed vector contract and the scale policy, not anything new:
   the bands that same header commits (1e-6 days, 1e-5 hours), and compares
   Beacon's LST offset so the east-positive longitude sign is pinned;
 * every constant the C file transcribes is the double the Python module writes;
+* the full-precision GMST row tests/c/time_main.c prints for every committed
+  instant carries the corrected precession series: asserted against
+  skymodel.timeutils.gmst_hours to 1e-12 hours, with the two window endpoints
+  shown to sit further from the pre-fix (cubic and quartic subtracted) chain
+  than the sign-fix gap floor, so the tight band cannot pass by accident;
 * every double declaration in it carries an inline comment naming why it stays
   double (docs/ACCURACY.md "The float32 / double porting contract");
 * the N64P-8 speed ladder and clamped JD advance hold: the whole-library
@@ -18,7 +23,9 @@ committed vector contract and the scale policy, not anything new:
   plain arithmetic -- the {1, 60, 600, 3600} rungs, the one-press index step
   clamped at 0 and 3, the per-frame day delta at a 1e-9 day tolerance, the
   clamp at the DE421 1900-2050 bounds, and the repeated 3600x advance from
-  near 2050 sticking at the max bound.
+  near 2050 sticking at the max bound -- and the folded advance mode's bulk
+  sweep is judged against the same clamped arithmetic over every rung at and
+  past both bounds.
 
 Run with `python3 -m pytest -q tests/test_sky_time.py` or as part of `make test`.
 Only the host compiler is used: `make test` stays host-only, and `make cross` is
@@ -232,6 +239,81 @@ def test_frame_centuries_and_store_deltas_stay_inside_their_bands(time_vectors: 
     assert _worst(time_vectors, "frame lst vs lst_hours") <= _tolerances()["lst_hours"]
 
 
+# The GMST precession-sign row: tests/c/time_main.c prints the full-precision
+# GMST of every committed instant, and the row below judges it against
+# skymodel.timeutils.gmst_hours.  The precession-sign fix (the cubic and
+# quartic terms added, not subtracted) moves the window endpoints by about
+# 7e-11 hours of sidereal time -- three orders below the committed 1e-5 hour
+# band the C vectors are judged in, so only a 1e-12 hour row can see it.
+GMST_SIGN_TOLERANCE_HOURS = 1e-12
+SIGN_FIX_GAP_FLOOR_HOURS = 5e-11
+
+GMST_FULL_ROW = re.compile(
+    r"^gmst full (?P<instant>\S+) jd (?P<jd>[0-9.eE+-]+) gmst (?P<gmst>[0-9.eE+-]+)$",
+    re.MULTILINE,
+)
+
+
+def _pre_fix_gmst_hours(jd: float) -> float:
+    """The GMST chain as the pre-fix port ran it: the cubic and quartic
+    precession terms subtracted instead of added.  Both sides are host doubles
+    fed the same Julian date and the same Horner-nested series -- the constants
+    this rebuilds from are the ones test_time_c_constants_are_the_timeutils_doubles
+    holds equal to src/sky/time.c's -- so the two chains differ in nothing but
+    those two signs."""
+    from skymodel import timeutils
+
+    jd_ut1 = jd + timeutils.dut1_seconds() / timeutils.SECONDS_PER_DAY
+    days = jd_ut1 - timeutils.J2000_JD
+    era_hours = (
+        timeutils._ERA_TURNS_AT_J2000 + timeutils._ERA_TURNS_PER_DAY * days
+    ) % 1.0 * timeutils.HOURS_PER_DAY
+    t = days / timeutils.JULIAN_CENTURY_DAYS
+    total = timeutils._PRECESSION_ARCSEC_QUINTIC * t - timeutils._PRECESSION_ARCSEC_QUARTIC
+    total = total * t - timeutils._PRECESSION_ARCSEC_CUBIC
+    total = total * t + timeutils._PRECESSION_ARCSEC_QUAD
+    total = total * t + timeutils._PRECESSION_ARCSEC_LINEAR
+    total = total * t + timeutils._PRECESSION_ARCSEC_CONST
+    return timeutils.normalize_hours(era_hours + total / timeutils._ARCSEC_PER_HOUR)
+
+
+def test_gmst_full_rows_carry_the_fixed_precession_series(time_vectors: str) -> None:
+    """Every committed instant's full-precision GMST is the corrected series.
+
+    The tolerance has to be tighter than the gap it is looking for, or the check
+    would pass either way: 1e-12 hours is 3.6 ns of sidereal time, while the
+    pre-fix signs leave at least SIGN_FIX_GAP_FLOOR_HOURS (5e-11 hours, 180 ns)
+    at the window endpoints.  The endpoint rows below pin that the measured GMST
+    really is that far from the pre-fix chain, so neither side of the comparison
+    can pass by accident.
+    """
+    from skymodel import timeutils
+
+    instants = json.loads(INSTANTS_JSON.read_text(encoding="utf-8"))["instants"]
+    assert instants[0].startswith("1950-01-01"), instants
+    assert instants[-1].startswith("2049-12-31"), instants
+    rows = GMST_FULL_ROW.findall(time_vectors)
+    assert [instant for instant, _jd, _gmst in rows] == instants, (
+        "the time test printed no full-precision GMST row per committed instant"
+    )
+    assert GMST_SIGN_TOLERANCE_HOURS * 10 < SIGN_FIX_GAP_FLOOR_HOURS
+    endpoints = {instants[0], instants[-1]}
+    for instant, jd_text, gmst_text in rows:
+        jd = float(jd_text)
+        gmst = float(gmst_text)
+        reference = timeutils.gmst_hours(jd)
+        # Tolerance: 1e-12 hours (3.6 ns of sidereal time).  Both sides are host
+        # doubles fed the same Julian date and the same published series, so a
+        # real transcription slip -- a sign, a coefficient, a nesting step -- is
+        # orders of magnitude larger.
+        assert abs(gmst - reference) < GMST_SIGN_TOLERANCE_HOURS, (instant, gmst, reference)
+        if instant in endpoints:
+            wrong = _pre_fix_gmst_hours(jd)
+            # Sensitivity: the pre-fix chain is at least the gap floor away, so
+            # the 1e-12 band above is demonstrably the tighter of the two.
+            assert abs(gmst - wrong) > SIGN_FIX_GAP_FLOOR_HOURS, (instant, gmst, wrong)
+
+
 def test_time_c_constants_are_the_timeutils_doubles() -> None:
     """Every transcribed macro parses to the same double the Python module holds.
 
@@ -428,3 +510,126 @@ def test_repeated_3600x_advance_from_near_2050_stays_clamped_at_the_max(
     assert violations == "0", "the repeated 3600x advance left the DE421 window"
     assert float(stuck) == DE421_MAX_JD, "the stuck instant is not the max bound"
     assert float(bound) == DE421_MAX_JD
+
+
+# ---------------------------------------------------------------------------
+# The folded N64P-8 DE421-bounded advance: the clamped JD advance's bulk sweep,
+# judged against the rows the `make test-c` harness's folded advance mode prints.
+# ---------------------------------------------------------------------------
+
+_BOUNDS_ROW = re.compile(
+    r"^bounds min=([0-9.eE+-]+) max=([0-9.eE+-]+)$", re.MULTILINE
+)
+_ADV_ROW = re.compile(r"^adv i=(\d+) out=([0-9.eE+-]+)$", re.MULTILINE)
+
+
+@pytest.fixture(scope="session")
+def sky_modes_harness(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Build tests/c/main.c against every src/sky/ unit exactly how `make test-c`
+    builds it and return the executable, for the folded N64P-8 emitter modes.  A
+    pytest-only run never depends on a prior `make test-c`, and a mode run writes
+    no report, so nothing here touches the repository-root build/ artifact."""
+    build = tmp_path_factory.mktemp("sky_time_modes")
+    objects = []
+    for source in (*SKY_SOURCES, HARNESS_MAIN_C):
+        obj = build / f"{source.stem}.o"
+        _compile(build, source, obj)
+        objects.append(obj)
+    executable = build / "sky_harness"
+    link = subprocess.run(
+        [_compiler(), *HOST_CFLAGS, "-o", str(executable),
+         *(str(obj) for obj in objects), "-lm"],
+        capture_output=True, text=True, check=False,
+    )
+    assert link.returncode == 0, (
+        f"linking the whole-library harness failed:\n{link.stdout}{link.stderr}"
+    )
+    return executable
+
+
+def _run_sky_mode(executable: Path, *args: str) -> str:
+    """Run one folded emitter mode and return its stdout, asserting the run
+    passed: the mode prints its rows, then the checks tally and `result PASS`."""
+    run = subprocess.run(
+        [str(executable), *args], capture_output=True, text=True, check=False,
+        cwd=executable.parent,
+    )
+    assert run.returncode == 0, f"the mode failed:\n{run.stdout}\n{run.stderr}"
+    assert not run.stderr, run.stderr
+    assert run.stdout.rstrip().endswith("result PASS"), run.stdout
+    return run.stdout
+
+
+def _advance_cases() -> list[tuple[float, float, float]]:
+    """Every rung over a 1/60 s frame from mid-range, from at and past both
+    bounds, and from the bounds inward: the clamp arithmetic and the
+    no-out-of-range rule on every side."""
+    from datetime import UTC, datetime
+
+    from skymodel import timeutils
+
+    mid_jd = timeutils.julian_date_from_utc(datetime(2026, 11, 29, 3, 0, 0, tzinfo=UTC))
+    cases: list[tuple[float, float, float]] = []
+    for speed in SPEED_LADDER_VALUES:
+        cases.append((mid_jd, speed, SPEED_FRAME_SECONDS))
+        cases.append((DE421_MIN_JD - 1.0, speed, SPEED_FRAME_SECONDS))
+        cases.append((DE421_MIN_JD, speed, SPEED_FRAME_SECONDS))
+        cases.append((DE421_MAX_JD, speed, SPEED_FRAME_SECONDS))
+        cases.append((DE421_MAX_JD + 1.0, speed, SPEED_FRAME_SECONDS))
+    return cases
+
+
+def _advance_reference(jd: float, speed: float, delta: float,
+                       min_jd: float, max_jd: float) -> float:
+    """The clamped advance re-derived in plain arithmetic: the speed
+    magnitude times the frame delta over the day, clamped into the window,
+    never wrapping."""
+    return min(max(jd + speed * delta / 86400.0, min_jd), max_jd)
+
+
+def test_the_folded_advance_sweep_matches_the_clamped_arithmetic_and_the_de421_bounds(
+    sky_modes_harness: Path,
+) -> None:
+    """Every swept row lands where the clamped arithmetic says inside a
+    1e-9-day band, never leaves the DE421 window, sticks exactly at a bound
+    when asked past it, and the harness's own bounds are the committed
+    1900-2050 window.  The pinned row: 3600x over a 1/60 s frame adds 0.6
+    days.  The rows are the folded advance mode's, read from the `make test-c`
+    harness."""
+    cases = _advance_cases()
+    out = _run_sky_mode(sky_modes_harness, "advance", str(len(cases)),
+                        *(repr(value) for case in cases for value in case))
+
+    bounds = _BOUNDS_ROW.search(out)
+    assert bounds is not None, f"the advance walk printed no bounds line:\n{out}"
+    got_min = float(bounds.group(1))
+    got_max = float(bounds.group(2))
+    jd_band = _tolerances()["jd"]
+    assert abs(got_min - DE421_MIN_JD) <= jd_band, (
+        f"the harness's min bound {got_min}, the committed window says {DE421_MIN_JD}"
+    )
+    assert abs(got_max - DE421_MAX_JD) <= jd_band, (
+        f"the harness's max bound {got_max}, the committed window says {DE421_MAX_JD}"
+    )
+
+    rows = list(_ADV_ROW.finditer(out))
+    assert len(rows) == len(cases), f"{len(rows)} of {len(cases)} rows parsed"
+    advance_band = SPEED_TOLERANCE_DAYS
+    for row, (jd, speed, delta) in zip(rows, cases, strict=True):
+        got = float(row.group(2))
+        expected = _advance_reference(jd, speed, delta, got_min, got_max)
+        assert abs(got - expected) <= advance_band, (
+            f"jd {jd} at {speed}x for {delta} s: harness says {got}, the "
+            f"reference says {expected}"
+        )
+        assert got_min - 1e-12 <= got <= got_max + 1e-12, (
+            f"jd {jd} at {speed}x advanced out of the DE421 window to {got}"
+        )
+
+    mid_jd = cases[0][0]
+    pinned_added = 3600.0 * SPEED_FRAME_SECONDS / 86400.0
+    pinned = _advance_reference(mid_jd, 3600.0, SPEED_FRAME_SECONDS, got_min, got_max)
+    assert abs(pinned - mid_jd - pinned_added) <= advance_band, (
+        f"3600x over 1/60 s adds {pinned - mid_jd} days, not the arithmetic's "
+        f"{pinned_added}"
+    )

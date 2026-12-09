@@ -26,10 +26,12 @@ the MIPS toolchain is proven.
 """
 
 import json
+import math
 import re
 import shutil
 import subprocess
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -39,6 +41,24 @@ SRC = ROOT / "src"
 
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
+
+from skymodel import coordinates, moon, sun, timeutils  # noqa: E402
+
+TESTS = ROOT / "tests"
+if str(TESTS) not in sys.path:
+    sys.path.insert(0, str(TESTS))
+# The folded N64P-8 phase mode lives in tests/c/render_main.c; its builder,
+# runner, the committed phase instants and the bright-limb side derivation are
+# the render gate's, imported here so the harness is built once, the instants
+# cannot drift between the two gates, and the side derivation is not restated.
+# Specific names only, so importing the gate does not re-collect its tests.
+from test_render_starfield_c import (  # noqa: E402, F401
+    MOON_INSTANT_ORDER,
+    MOON_PHASE_INSTANTS,
+    _moon_phase_side,
+    _run_render_mode,
+    render_modes_harness,
+)
 
 MOON_C = ROOT / "src" / "sky" / "moon.c"
 TEST_MAIN_C = ROOT / "tests" / "c" / "moon_main.c"
@@ -283,8 +303,6 @@ def test_moon_c_constants_are_the_moon_module_values() -> None:
     the module's own expression (a derived value, not a remembered one), so it is
     evaluated rather than read as a literal.
     """
-    from skymodel import moon
-
     text = MOON_C.read_text(encoding="utf-8")
     defined = _defines(text)
     for macro, python_name in TRANSCRIBED_CONSTANTS:
@@ -316,8 +334,6 @@ def test_moon_c_lunar_term_table_is_the_moon_module_table() -> None:
     skymodel.moon.LUNAR_TERMS is the committed table; a dropped, reordered or retyped
     term is a different sky, so the whole table is compared as ordered rows.
     """
-    from skymodel import moon
-
     rows = _lunar_terms(MOON_C.read_text(encoding="utf-8"))
     assert len(rows) == 34, f"src/sky/moon.c transcribes {len(rows)} lunar rows, not 34"
     assert rows == [tuple(row) for row in moon.LUNAR_TERMS], "the SKY_LUNAR_TERMS table differs"
@@ -325,8 +341,6 @@ def test_moon_c_lunar_term_table_is_the_moon_module_table() -> None:
 
 def test_moon_c_phase_names_are_the_moon_module_names() -> None:
     """The eight phase strings are skymodel.moon.PHASE_NAMES, in sector order."""
-    from skymodel import moon
-
     names = _phase_names(MOON_C.read_text(encoding="utf-8"))
     assert names == list(moon.PHASE_NAMES), f"SKY_MOON_PHASE_NAMES is {names}"
 
@@ -432,3 +446,135 @@ def test_the_reference_instant_matches_the_committed_model_output(moon_vectors: 
     relative_band = record["distance_km"] * bands["moon.distance_km"]
     assert abs(float(distance) - record["distance_km"]) <= relative_band
     assert name == record["phase_name"], (name, record["phase_name"])
+
+
+# ---------------------------------------------------------------------------
+# The folded N64P-8 phase mode: the moon phase chain at the committed instants
+# ---------------------------------------------------------------------------
+#
+# tests/c/render_main.c carries the moon half of the N64P-8 final acceptance
+# fold as an argv emitter mode beside its 24 fixed section modes: phase takes
+# the committed instants on the command line, builds each through the C sky
+# chain and prints the fraction and the Sun and Moon places in the format the
+# folded acceptance gate used, a malformed workload exiting 2 with the problem
+# named on stderr.  The rows are held here against the Python sky model inside
+# the bands tests/vectors/model_outputs.json commits, so the deleted
+# tests/c/n64p8_final_main.c gate's EPIC-4 phase check has a home in the
+# feature file that owns the moon phase code under test.
+
+# The committed instants (MOON_PHASE_INSTANTS, MOON_INSTANT_ORDER) and the
+# bright-limb side derivation (_moon_phase_side) are imported above: the three
+# instants are the ROM's fixed instant and the two committed principal-phase
+# instants, a half phase apart, so the right/left pair witnesses the side
+# derivation against the position angle, not against itself.
+
+#: The folded phase mode's row shape, as the gate pins it.
+_PHASE_ROW_RE = re.compile(
+    r"^ph i=(\d+) f=([0-9.eE+-]+) sun_ra=([0-9.eE+-]+) sun_dec=([0-9.eE+-]+) "
+    r"moon_ra=([0-9.eE+-]+) moon_dec=([0-9.eE+-]+)$",
+    re.MULTILINE,
+)
+
+
+def _python_jd(instant: tuple[int, int, int, int, int, int]) -> float:
+    return timeutils.julian_date_from_utc(datetime(*instant, tzinfo=UTC))
+
+
+def _moon_phase_side_from_places(sun_ra: float, sun_dec: float,
+                                 moon_ra: float, moon_dec: float) -> int:
+    """The same side derivation from places a caller already holds."""
+    sun_vector = coordinates.unit_vector(sun_ra, sun_dec)
+    moon_vector = coordinates.unit_vector(moon_ra, moon_dec)
+    east = (moon_vector[0] * sun_vector[1] - moon_vector[1] * sun_vector[0]) / math.cos(
+        math.radians(moon_dec)
+    )
+    return 1 if east < 0.0 else 0
+
+
+def test_the_phase_chain_matches_the_python_moon_at_the_committed_instants(
+    render_modes_harness: Path,  # noqa: F811
+) -> None:
+    """At the three committed instants the C sky chain's Moon state matches
+    the Python moon model inside the committed bands -- the illuminated
+    fraction within moon.illuminated_fraction (1e-3), the Sun place within
+    sun.ra_hours/sun.dec_degrees and the Moon place within
+    moon.ra_hours/moon.dec_degrees -- and the bright-limb side derived from
+    the position angle agrees whether it is derived from the Python places
+    or from the C ones: the waxing quarter lights the right limb, the waning
+    quarter the left, and the pair witnesses the derivation against the
+    position angle, not against itself.  The folded acceptance gate's EPIC-4
+    phase check."""
+    bands = {
+        "f": 0.001,
+        "sun_ra": 0.0004,
+        "sun_dec": 0.005,
+        "moon_ra": 0.0007,
+        "moon_dec": 0.01,
+    }
+    instants = [MOON_PHASE_INSTANTS[name] for name in MOON_INSTANT_ORDER]
+    args: list[str] = [str(len(instants))]
+    for instant in instants:
+        args.extend(str(value) for value in instant)
+    out = _run_render_mode(render_modes_harness, "phase", *args)
+    rows = list(_PHASE_ROW_RE.finditer(out))
+    assert len(rows) == len(instants), f"{len(rows)} of {len(instants)} rows parsed"
+
+    sides: dict[str, int] = {}
+    for row, name, instant in zip(rows, MOON_INSTANT_ORDER, instants, strict=True):
+        jd = _python_jd(instant)
+        got_f = float(row.group(2))
+        want_f = moon.illuminated_fraction(jd)
+        assert abs(got_f - want_f) <= bands["f"], (
+            f"{instant}: harness fraction {got_f}, the Python model says "
+            f"{want_f}, band {bands['f']}"
+        )
+        py_sun_ra, py_sun_dec, _ = sun.sun_apparent_position(jd)
+        py_moon_ra, py_moon_dec, _ = moon.moon_geocentric_position(jd)
+        got_sun = (float(row.group(3)), float(row.group(4)))
+        got_moon = (float(row.group(5)), float(row.group(6)))
+        assert abs(got_sun[0] - py_sun_ra) <= bands["sun_ra"], (
+            f"{instant}: harness sun RA {got_sun[0]}, the model says {py_sun_ra}"
+        )
+        assert abs(got_sun[1] - py_sun_dec) <= bands["sun_dec"], (
+            f"{instant}: harness sun Dec {got_sun[1]}, the model says {py_sun_dec}"
+        )
+        assert abs(got_moon[0] - py_moon_ra) <= bands["moon_ra"], (
+            f"{instant}: harness Moon RA {got_moon[0]}, the model says {py_moon_ra}"
+        )
+        assert abs(got_moon[1] - py_moon_dec) <= bands["moon_dec"], (
+            f"{instant}: harness Moon Dec {got_moon[1]}, the model says {py_moon_dec}"
+        )
+
+        side_from_python = _moon_phase_side(jd)
+        side_from_c = _moon_phase_side_from_places(*got_sun, *got_moon)
+        assert side_from_python == side_from_c, (
+            f"{instant}: the side from the Python places {side_from_python} "
+            f"differs from the side from the C places {side_from_c}"
+        )
+        sides[name] = side_from_python
+
+    assert sides["waxquarter"] == 1, "the waxing quarter does not light the right limb"
+    assert sides["wanquarter"] == 0, "the waning quarter does not light the left limb"
+
+
+def test_the_phase_mode_refuses_a_malformed_row_and_a_size_mismatch(
+    render_modes_harness: Path,  # noqa: F811
+) -> None:
+    """The phase mode fails loudly instead of printing a plausible walk: a
+    field that is not a number and a workload whose size does not match its
+    count each exit 2 and name the problem on stderr, so the sweep above
+    cannot pass on a harness that silently dropped its input."""
+    malformed = subprocess.run(
+        [str(render_modes_harness), "phase", "1", "2026", "not-a-number", "29",
+         "3", "0", "0"],
+        capture_output=True, text=True, check=False,
+    )
+    assert malformed.returncode == 2, malformed.stdout + malformed.stderr
+    assert "malformed" in malformed.stderr
+
+    short = subprocess.run(
+        [str(render_modes_harness), "phase", "2", "2026", "11", "29", "3", "0", "0"],
+        capture_output=True, text=True, check=False,
+    )
+    assert short.returncode == 2, short.stdout + short.stderr
+    assert "mismatch" in short.stderr

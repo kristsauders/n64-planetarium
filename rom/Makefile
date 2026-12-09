@@ -139,7 +139,8 @@ CFLAGS += -DSMOKE_SCENE=$(SMOKE_SCENE)
 # -DN64 -O2 -Wall -Werror (n64.mk:84) and no -DNDEBUG, and this file adds no
 # -DNDEBUG either, so those stage lines stay live in the ROM that is built here
 # and reach ares' stdout through debug_init_emulog.  If a build ever adds
-# -DNDEBUG, tests/test_rom_source.py fails rather than letting the log go silent.
+# -DNDEBUG, tests/test_make_gate.py's test_rom_dry_run_never_defines_ndebug fails
+# on the make -n -C rom dry run rather than letting the log go silent.
 
 src := main.c $(notdir $(wildcard ../src/sky/*.c)) starfield.c
 obj := $(src:%.c=$(BUILD_DIR)/%.o)

@@ -39,13 +39,8 @@ per-bead gate holds:
   clamp onto the end rungs, and the 60 deg/s baseline rate over the rung's
   field is the same screen-widths-per-second at every rung -- rung 4's
   about 6.7 deg/s;
-* the basis tangents are the rung's own half-field tangents at every rung,
-  the vertical one 0.75x the horizontal at every rung;
-* the ticket's artifacts agree on the ladder: the starfield.c table, the
-  README's rung sentence and frame-time table, the PRD's data model, the
-  ZOOM_STEP default of rom/Makefile and rom/main.c's fallback, and the
-  vmag 6.5 magnitude limit of the README, the packer and the render layer
-  all carry the same five rungs and the same limit.
+ * the basis tangents are the rung's own half-field tangents at every rung,
+   the vertical one 0.75x the horizontal at every rung.
 
 The console-only behaviour the PRD adds on top -- the joypad branches, the
 cache stamp, the boot rung and the simulated-pan mirror -- is held by the
@@ -79,11 +74,6 @@ FINAL_MAIN_C = ROOT / "tests" / "c" / "n64p12_final_main.c"
 STARFIELD_C = ROOT / "src" / "render" / "starfield.c"
 STARFIELD_H = ROOT / "src" / "render" / "starfield.h"
 MAKEFILE = ROOT / "Makefile"
-README = ROOT / "README.md"
-PRD = ROOT / "docs" / "specs" / "N64P-12-prd.yaml"
-ROM_MAKEFILE = ROOT / "rom" / "Makefile"
-ROM_MAIN_C = ROOT / "rom" / "main.c"
-PACK_CATALOG = ROOT / "tools" / "pack_catalog.py"
 
 HOST_CFLAGS = ("-std=c99", "-Wall", "-Wextra", "-Werror", "-O2")
 
@@ -1255,127 +1245,4 @@ def test_the_pan_scale_holds_the_constant_rate_relation(pan: dict) -> None:
     rung_4_rate = BASE_PAN_RATE_DEGREES_PER_SECOND * pan[ZOOM_STEP_COUNT - 1][1]
     assert abs(rung_4_rate - 6.7) <= 0.05, (
         f"the rung-4 pan rate is {rung_4_rate} deg/s, the PRD says about 6.7"
-    )
-
-
-def test_the_ticket_artifacts_agree_on_the_ladder() -> None:
-    """The cross-artifact consistency the ticket's documentation asks for:
-    the ladder table starfield.c carries, the README's rung sentence and
-    frame-time table, the PRD's data model, the ZOOM_STEP default of
-    rom/Makefile and rom/main.c's fallback, and the vmag 6.5 magnitude limit
-    of the README, the packer and the render layer all state the same five
-    rungs and the same limit -- and the frame-time table's rung-4 added-tick
-    median is no redder than the rung-0 one, the direction the PRD's
-    performance constraint predicts."""
-    # The compiled ladder is the documented one, rung 0 the fixed FOV.
-    assert LADDER == (90.0, 60.0, 40.0, 25.0, 10.0), (
-        f"the compiled ladder is {LADDER}"
-    )
-    assert LADDER[0] == FOV_X_DEGREES, (
-        "rung 0 is not STARFIELD_FOV_X_DEGREES, the N64P-13 pin"
-    )
-
-    readme = README.read_text(encoding="utf-8")
-
-    # The README's rung sentence carries the same five horizontal fields.
-    sentence = re.search(
-        r"horizontal fields of view ([0-9, and]+) degrees", readme
-    )
-    assert sentence is not None, "the README names no rung sentence"
-    readme_rungs = tuple(
-        float(number) for number in re.findall(r"[0-9]+", sentence[1])
-    )
-    assert readme_rungs == LADDER, (
-        f"the README's rung sentence lists {readme_rungs}, the ladder is {LADDER}"
-    )
-
-    # The PRD's data model carries the same rungs, horizontally and
-    # vertically, the vertical list the 0.75x ratio says.
-    prd = PRD.read_text(encoding="utf-8")
-    ladder_line = re.search(
-        r"horizontal FOV ([0-9., ]+) deg (?:and|;) vertical ([0-9., ]+) deg",
-        prd,
-    )
-    assert ladder_line is not None, "the PRD names no ladder data model"
-    prd_horizontal = tuple(
-        float(number) for number in re.findall(r"[0-9.]+", ladder_line[1])
-    )
-    prd_vertical = tuple(
-        float(number) for number in re.findall(r"[0-9.]+", ladder_line[2])
-    )
-    assert prd_horizontal == LADDER, (
-        f"the PRD's horizontal rungs are {prd_horizontal}, the ladder is {LADDER}"
-    )
-    want_vertical = tuple(rung * Y_RATIO for rung in LADDER)
-    assert prd_vertical == want_vertical, (
-        f"the PRD's vertical rungs are {prd_vertical}, the 0.75x ratio says "
-        f"{want_vertical}"
-    )
-
-    # The build knob's default is the widest rung, in both places that state
-    # it, and the boot initialiser goes through the ladder lookup.
-    rom_makefile = ROM_MAKEFILE.read_text(encoding="utf-8")
-    knob = re.search(r"^ZOOM_STEP \?= (\d+)$", rom_makefile, re.MULTILINE)
-    assert knob is not None, "rom/Makefile assigns no ZOOM_STEP default"
-    assert int(knob[1]) == 0, (
-        f"the ZOOM_STEP default is {knob[1]}, the default build is rung 0"
-    )
-    rom_main = ROM_MAIN_C.read_text(encoding="utf-8")
-    fallback = re.search(r"#ifndef ZOOM_STEP\s*\n#define ZOOM_STEP (\d+)", rom_main)
-    assert fallback is not None, "rom/main.c carries no ZOOM_STEP fallback"
-    assert int(fallback[1]) == int(knob[1]), (
-        "rom/main.c's fallback and rom/Makefile's default disagree"
-    )
-    assert "starfield_fov_degrees(ZOOM_STEP)" in rom_main, (
-        "the boot rung does not go through the ladder lookup"
-    )
-
-    # The magnitude limit is vmag 6.5 at every rung in all three places that
-    # state it: the README, the packer's default cut and the render layer's
-    # documentation.
-    assert "vmag 6.5 at every one of the five rungs" in readme, (
-        "the README does not state the per-rung magnitude limit"
-    )
-    packer = PACK_CATALOG.read_text(encoding="utf-8")
-    limit = re.search(r"^DEFAULT_LIMIT_MAG = ([0-9.]+)$", packer, re.MULTILINE)
-    assert limit is not None, "tools/pack_catalog.py assigns no DEFAULT_LIMIT_MAG"
-    assert float(limit[1]) == 6.5, f"the packer's cut is {limit[1]}, not 6.5"
-    header = STARFIELD_H.read_text(encoding="utf-8")
-    assert "magnitude limit is vmag 6.5 at every rung" in header, (
-        "the render layer does not document the per-rung magnitude limit"
-    )
-
-    # The frame-time table: both extremes present, each row's field of view
-    # the ladder's own, the magnitude limit the same at both, and the rung-4
-    # added-tick median no redder than the rung-0 one.
-    table_rows = {}
-    for line in readme.splitlines():
-        match = re.match(r"^\| `ZOOM_STEP=(\d+)`.*\|$", line)
-        if match is None:
-            continue
-        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-        assert len(cells) == 8, f"the frame-time row carries {len(cells)} cells"
-        table_rows[int(match[1])] = cells
-    assert set(table_rows) == {0, ZOOM_STEP_COUNT - 1}, (
-        f"the frame-time table carries rungs {sorted(table_rows)}"
-    )
-    added_medians = {}
-    for rung, cells in table_rows.items():
-        fov_numbers = tuple(
-            float(number) for number in re.findall(r"[0-9]+(?:\.[0-9]+)?", cells[1])
-        )
-        assert fov_numbers == (LADDER[rung], LADDER[rung] * Y_RATIO), (
-            f"the rung {rung} row's field {cells[1]!r} is not the ladder's"
-        )
-        assert cells[2] == "vmag 6.5", (
-            f"the rung {rung} row's magnitude limit is {cells[2]!r}"
-        )
-        median = re.fullmatch(r"([0-9,]+) \([0-9]+ ms\)", cells[7])
-        assert median is not None, (
-            f"the rung {rung} row's added median {cells[7]!r} is not a number"
-        )
-        added_medians[rung] = int(median[1].replace(",", ""))
-    assert added_medians[ZOOM_STEP_COUNT - 1] <= added_medians[0], (
-        f"the rung-4 added median {added_medians[ZOOM_STEP_COUNT - 1]} is "
-        f"redder than the rung-0 one {added_medians[0]}"
     )

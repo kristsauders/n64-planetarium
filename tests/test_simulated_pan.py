@@ -28,7 +28,9 @@ What this gate holds that design to:
 
 Run with `python3 -m pytest -q tests/test_simulated_pan.py` or as part of `make test`.
 Both build-time gates skip when the N64 toolchain (``N64_INST``) is not installed; the log
-gate runs `make smoke SIMULATED_PAN_FRAMES=<N>` itself and skips when that gate exits 2 on
+gate runs `make smoke SIMULATED_PAN_FRAMES=<N>` itself -- carrying a ``SMOKE_ARES_LOG``
+override so the measurement run writes its own log and never the shared
+``build/ares_stdout.log`` the frame-cost gate judges -- and skips when that gate exits 2 on
 an emulator that cannot render.
 """
 
@@ -54,6 +56,14 @@ BUILD_GATE_FRAMES = 120
 #: The stage name the pan line carries, and the log the smoke gate writes it into.
 PAN_LOG_NAME = "stage: simulated pan"
 SMOKE_ARES_LOG = ROOT / "build" / "ares_stdout.log"
+
+#: The measurement run's own log.  ``make smoke SIMULATED_PAN_FRAMES=<N>`` carries
+#: this ``SMOKE_ARES_LOG`` override so the run -- whose moving frames sit over the
+#: 30 fps fallback, the projection rebuild every moving frame has carried since
+#: N64P-9 -- never writes the shared artifact above: ``tests/test_frame_cost.py``'s
+#: live gate judges ``build/ares_stdout.log`` after this suite, and it must judge
+#: the log ``make smoke`` left, not this run's.
+PAN_ARES_LOG = ROOT / "build" / "pan_ares_stdout.log"
 
 _INST = Path(os.environ.get("N64_INST", "/opt/libdragon"))
 #: The console build is this gate's only build-time requirement: no toolchain, no build gate.
@@ -427,32 +437,66 @@ def _timing_stage_name() -> str:
 PAN_TOLERANCE_DEGREES = 0.01
 
 
+def _shared_ares_log_bytes() -> bytes | None:
+    """The shared smoke log's current bytes, or ``None`` when no run left one.
+
+    The snapshot the simulated-pan test holds across its measurement run: that
+    run carries its own ``SMOKE_ARES_LOG`` override, so the shared artifact --
+    the log ``make smoke`` leaves and ``tests/test_frame_cost.py``'s live gate
+    judges -- must hold exactly these bytes after the run, whatever the run's
+    own verdict.
+    """
+    return SMOKE_ARES_LOG.read_bytes() if SMOKE_ARES_LOG.exists() else None
+
+
 @pytest.mark.skipif(NEEDS_TOOLCHAIN, reason="needs the N64 toolchain (N64_INST)")
 def test_make_smoke_with_the_pan_frames_logs_the_fixed_sequence():
-    """What ``make smoke SIMULATED_PAN_FRAMES=<N>`` must leave in ``build/ares_stdout.log``
-    for the ticket's measurement: a run of pan lines, each printed on the measurement frame
-    right after its stage timing line, whose azimuth and altitude deltas are exactly the
-    fixed sequence -- ``frames * SIMULATED_PAN_AZIMUTH_DEGREES`` and
-    ``frames * SIMULATED_PAN_ALTITUDE_DEGREES`` -- with the view the opening view moved by
-    exactly those deltas.  Non-zero deltas alone would not be enough: only the exact
-    multiples say the ROM panned the same sequence in every run.  The gate builds the
-    default rung (``ZOOM_STEP ?= 0``), where the rung's ``starfield_pan_scale`` factor is
-    exactly 1.0, so the scaled steps are numerically the rung-0 steps the deltas are
-    measured against.
+    """What ``make smoke SIMULATED_PAN_FRAMES=<N>`` must log for the ticket's
+    measurement: a run of pan lines, each printed on the measurement frame right
+    after its stage timing line, whose azimuth and altitude deltas are exactly
+    the fixed sequence -- ``frames * SIMULATED_PAN_AZIMUTH_DEGREES`` and
+    ``frames * SIMULATED_PAN_ALTITUDE_DEGREES`` -- with the view the opening view
+    moved by exactly those deltas.  Non-zero deltas alone would not be enough:
+    only the exact multiples say the ROM panned the same sequence in every run.
+    The gate builds the default rung (``ZOOM_STEP ?= 0``), where the rung's
+    ``starfield_pan_scale`` factor is exactly 1.0, so the scaled steps are
+    numerically the rung-0 steps the deltas are measured against.
 
-    It runs the gate itself rather than reading whatever log a previous run left, because
-    ``tests/test_make_gate_smoke.py`` deliberately overwrites ``build/ares_stdout.log`` with
-    a stub emulator's failure output; and it restores the default ROM afterwards, since the
-    gate it runs built the simulated one.  It skips when the gate exits 2, which is how this
-    repository reports an emulator that cannot render rather than blaming the ROM."""
-    run = _make("smoke", f"SIMULATED_PAN_FRAMES={BUILD_GATE_FRAMES}", allow_failure=True)
+    The measurement run carries its own ``SMOKE_ARES_LOG`` override, so it never
+    writes the shared ``build/ares_stdout.log``: this run's moving frames sit
+    over the 30 fps fallback -- the projection rebuild every moving frame has
+    carried since N64P-9, recorded and reported rather than fixed -- and leaving
+    them as the shared artifact would fail ``tests/test_frame_cost.py``'s live
+    gate, which judges that log after this suite, on a log ``make smoke`` never
+    left (the N64P-18 review-fixes bead).  The test holds the shared log's bytes
+    across the run and fails if the run touched them.  It runs the gate itself
+    rather than reading whatever log a previous run left, because
+    ``tests/test_make_gate.py``'s stubbed replays deliberately overwrite
+    ``build/ares_stdout.log`` with a stub emulator's output; and it restores the
+    default ROM afterwards, since the gate it runs built the simulated one.  It
+    skips when the gate exits 2, which is how this repository reports an emulator
+    that cannot render rather than blaming the ROM."""
+    shared_before = _shared_ares_log_bytes()
+    run = _make(
+        "smoke",
+        f"SIMULATED_PAN_FRAMES={BUILD_GATE_FRAMES}",
+        f"SMOKE_ARES_LOG={PAN_ARES_LOG.relative_to(ROOT)}",
+        allow_failure=True,
+    )
     try:
+        assert _shared_ares_log_bytes() == shared_before, (
+            "the simulated-pan measurement run wrote the shared ares log: "
+            f"{SMOKE_ARES_LOG} must stay byte-identical to what it held before the "
+            "run, because tests/test_frame_cost.py's live gate judges it after this "
+            "suite and this run's over-budget moving frames would fail it on a log "
+            "`make smoke` never left"
+        )
         if run.returncode == 2:
             pytest.skip(
                 f"make smoke could not run the emulator (exit 2):\n{run.stdout}\n{run.stderr}"
             )
         assert run.returncode == 0, f"make smoke failed:\n{run.stdout}\n{run.stderr}"
-        _assert_pan_sequence(SMOKE_ARES_LOG.read_text(encoding="utf-8", errors="replace"))
+        _assert_pan_sequence(PAN_ARES_LOG.read_text(encoding="utf-8", errors="replace"))
     finally:
         _build_rom(None)
 

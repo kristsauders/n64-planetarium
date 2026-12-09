@@ -118,6 +118,14 @@ int main(void) {
         worst_gmst = worst(worst_gmst, abs_delta(SKY_GMST_HOURS[i], gmst));
         worst_lst = worst(worst_lst, abs_delta(SKY_LST_HOURS[i], lst));
 
+        /* The full-precision GMST row tests/test_sky_time.py asserts against
+         * skymodel.timeutils.gmst_hours to 1e-12 hours: the precession-sign fix
+         * moves the window endpoints by ~7e-11 hours, three orders below the
+         * committed 1e-5 hour band above, so only a row this precise sees it.
+         * The jd rides along so the Python side feeds the very double this GMST
+         * was computed from. */
+        printf("gmst full %s jd %.17g gmst %.17g\n", instant, jd, gmst);
+
         /* The sign convention the committed LST is built on: GMST plus the
          * east-positive longitude, so Beacon's offset is -4.931420 h and every
          * instant shares it.  Feeding the longitude with the other sign has to

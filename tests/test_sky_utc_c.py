@@ -26,7 +26,30 @@ the shape of the port:
   one second to either side of every 2026-2030 DST transition, and the clamped
   DE421 bound JDs -- and the tests below re-derive every one of those rows from
   skymodel.localtime's rule at a 1 s tolerance, so the readout cannot drift
-  around the transitions.
+  around the transitions;
+* the N64P-7 fixed-source fallback trace: the reference instant
+  tests/vectors/instants.json and sky_vectors.h's SKY_REFERENCE_INSTANT name
+  (2026-11-29T03:00:00Z, the instant the ROM keeps as its fallback) traced as
+  a Beacon wall reading at the committed base offset is a committed row of the
+  local-time family the utc harness walks, on the standard side at the base
+  offset itself, and that row's JD is the N64P-3 reference JD the committed
+  vectors carry -- both at the data level and through a tracer built from the
+  committed row's literals, so the two src/sky/sky.h entry points reproduce
+  the reference JD inside the committed band.
+* the N64P-7 final acceptance emitter tests/c/final_acceptance_main.c, built
+  once per session through tests/oracle.py, also answers here: its localtime
+  mode's chain line ties the fallback instant through skytime_jd_from_local,
+  skytime_jd_from_utc and sky_time_build to the N64P-3 reference JD, and its
+  offsetstep mode clamps the session-offset step to UTC-12..UTC+14 in whole
+  hours.
+* the N64P-8 final acceptance emitter modes folded into the `make test-c`
+  harness tests/c/main.c are held here too: its fromjd mode's readout sweep is
+  judged against skymodel.localtime's rule over every hour of every rule year's
+  DST transitions and flanks, a fixed-seed sample of the whole range and the
+  two DE421 bounds, its fromjd mode carries the noon round trip through
+  skytime_jd_from_local, and its offsetstep mode clamps the same session-offset
+  cases to UTC-12..UTC+14 -- so the emitters `make test-c` compiles and runs are
+  witnessed beside the final-acceptance emitter's own.
 
 Run with `python3 -m pytest -q tests/test_sky_utc_c.py` or as part of `make test`.
 Only the host compiler is used: `make cross` is where the MIPS toolchain is
@@ -45,6 +68,11 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
+
+from oracle import (  # noqa: F401
+    final_acceptance_harness,
+    run_final_acceptance_mode,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -710,3 +738,643 @@ def test_jd_to_local_rows_are_walked_whole(jd_local_harness: str) -> None:
     assert len(ROUNDTRIP_ROW.findall(jd_local_harness)) == len(JD_LOCAL_ROUNDTRIP_READINGS)
     assert len(ADJACENT_ROW.findall(jd_local_harness)) == 40
     assert len(CLAMP_ROW.findall(jd_local_harness)) == 3
+
+
+# ---------------------------------------------------------------------------
+# The N64P-7 fixed-source fallback trace: the reference instant, the committed
+# local-time row of its Beacon reading and the N64P-3 reference JD, through the
+# committed vectors and the utc harness's own family walk.
+# ---------------------------------------------------------------------------
+
+INSTANTS_JSON = ROOT / "tests" / "vectors" / "instants.json"
+
+# The committed anchors of the trace, read out of the generated header by name:
+# the reference instant it names, and the family's own base offset and band.
+_REFERENCE_INSTANT_LINE = re.compile(r'#define\s+SKY_REFERENCE_INSTANT\s+"([^"]+)"')
+_BASE_OFFSET_LINE = re.compile(r"#define\s+SKY_LOCALTIME_BASE_OFFSET_HOURS\s+(-?[0-9.]+)")
+_JD_BAND_LINE = re.compile(r"#define\s+SKY_LOCALTIME_JD_TOLERANCE_DAYS\s+(-?[0-9.]+)")
+_INSTANT_ROW = re.compile(
+    r"\{\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*(-?[0-9.]+)\s*\}"
+)
+
+
+def _instant_iso(instant: tuple[int, int, int, int, int, int]) -> str:
+    year, month, day, hour, minute, second = instant
+    return f"{year:04d}-{month:02d}-{day:02d}T{hour:02d}:{minute:02d}:{second:02d}Z"
+
+
+def _reference_instant() -> tuple[int, int, int, int, int, int]:
+    """The N64P-7 fixed-source fallback instant, as the committed vectors name
+    it: tests/vectors/instants.json's reference_instant and sky_vectors.h's
+    SKY_REFERENCE_INSTANT are the same number, and that instant is the one the
+    ROM keeps as its fallback.  Both committed sources must agree, or the trace
+    below has no fixed instant to start from."""
+    document = json.loads(INSTANTS_JSON.read_text(encoding="utf-8"))
+    iso = document["reference_instant"]
+    header = VECTORS_HEADER.read_text(encoding="utf-8")
+    named = _REFERENCE_INSTANT_LINE.search(header)
+    assert named is not None, "sky_vectors.h names no SKY_REFERENCE_INSTANT"
+    assert named.group(1) == iso, (
+        f"instants.json's reference_instant is {iso}, sky_vectors.h's "
+        f"SKY_REFERENCE_INSTANT is {named.group(1)}"
+    )
+    match = re.match(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z$", iso)
+    assert match is not None, f"{iso} is not a UTC instant"
+    return tuple(int(value) for value in match.groups())
+
+
+def _traced_local_reading(
+    instant: tuple[int, int, int, int, int, int], offset_hours: float
+) -> tuple[int, int, int, int, int, int]:
+    """The instant as a Beacon wall-clock reading at the session offset:
+    local = UTC + offset, the direction src/sky/sky.h's skytime_jd_from_local
+    contract reads (UTC = local - offset)."""
+    utc = datetime(*instant)
+    local = utc + timedelta(hours=offset_hours)
+    return (local.year, local.month, local.day, local.hour, local.minute, local.second)
+
+
+def _committed_fallback_row(
+    reading: tuple[int, int, int, int, int, int],
+) -> dict[str, object]:
+    """The committed local-time family row of the traced reading, as
+    tests/vectors/model_outputs.json carries it: the family the utc harness
+    walks out of the generated header, in its JSON form."""
+    records = _localtime_block()["records"]
+    assert isinstance(records, list)
+    matches = [
+        record
+        for record in records
+        if (
+            record["year"],
+            record["month"],
+            record["day"],
+            record["hour"],
+            record["minute"],
+            record["second"],
+        )
+        == reading
+    ]
+    assert len(matches) == 1, (
+        f"the committed local-time family carries {len(matches)} rows for the "
+        f"traced fallback reading {reading}, not one"
+    )
+    return matches[0]
+
+
+def _reference_jd(instant: tuple[int, int, int, int, int, int]) -> float:
+    """The N64P-3 reference JD as tests/vectors/model_outputs.json -- the
+    committed reference's authority -- carries it for the instant."""
+    document = json.loads(MODEL_OUTPUTS_JSON.read_text(encoding="utf-8"))
+    iso = _instant_iso(instant)
+    matches = [record for record in document["records"] if record["instant"] == iso]
+    assert len(matches) == 1, (
+        f"model_outputs.json carries {len(matches)} records for {iso}, not one"
+    )
+    return float(matches[0]["jd"])
+
+
+def _header_reference_jd(instant: tuple[int, int, int, int, int, int]) -> float:
+    """The N64P-3 reference JD as sky_vectors.h's own SKY_INSTANTS row carries
+    it for the reference instant: the header and the JSON are the two committed
+    copies of the reference, and the trace holds them to each other."""
+    text = VECTORS_HEADER.read_text(encoding="utf-8")
+    start = text.index("static const SkyInstant SKY_INSTANTS")
+    block = text[start : text.index("\n};", start)]
+    rows = [
+        match
+        for match in _INSTANT_ROW.finditer(block)
+        if tuple(int(match.group(index)) for index in range(1, 7)) == instant
+    ]
+    assert len(rows) == 1, (
+        f"sky_vectors.h carries {len(rows)} SKY_INSTANTS rows for the reference "
+        "instant, not one"
+    )
+    return float(rows[0].group(7))
+
+
+def test_the_fallback_instant_traces_to_the_committed_localtime_row_whose_jd_is_the_n64p3_reference() -> (  # noqa: E501
+    None
+):
+    """The N64P-7 fixed-source fallback, held at the committed data level: the
+    reference instant instants.json and sky_vectors.h's SKY_REFERENCE_INSTANT
+    name -- 2026-11-29T03:00:00Z, the instant the ROM keeps as its fallback --
+    traced as a Beacon wall reading at the committed base offset is a committed
+    row of the local-time family the utc harness walks, on the standard side at
+    the base offset itself, and that row's JD is the N64P-3 reference JD: the
+    model_outputs.json record of the instant and the header's own SKY_INSTANTS
+    row agree inside the band the header commits next to the family.  A family
+    row that moved, a base offset that drifted from the session default, or a
+    reference JD that left the band breaks the fallback chain here, before any
+    C unit runs."""
+    instant = _reference_instant()
+    block = _localtime_block()
+    band = float(block["jd_tolerance_days"])
+    base = float(block["base_offset_hours"])
+
+    header = VECTORS_HEADER.read_text(encoding="utf-8")
+    base_define = _BASE_OFFSET_LINE.search(header)
+    band_define = _JD_BAND_LINE.search(header)
+    assert base_define is not None and band_define is not None, (
+        "sky_vectors.h states no local-time base offset or JD band"
+    )
+    assert float(base_define.group(1)) == base, (
+        f"the committed family was converted at base offset {base}, the header "
+        f"defines {base_define.group(1)}"
+    )
+    assert float(band_define.group(1)) == band, (
+        f"the committed family is banded at {band} days, the header defines "
+        f"{band_define.group(1)}"
+    )
+
+    reading = _traced_local_reading(instant, base)
+    row = _committed_fallback_row(reading)
+    assert row["offset_hours"] == base, (
+        f"the traced row's offset is {row['offset_hours']}, the committed base "
+        f"offset is {base}"
+    )
+    assert row["dst"] is False, (
+        "the traced row sits on the DST side, but the fallback instant's local "
+        "reading is after the first Sunday of November, where the rule is "
+        "standard"
+    )
+
+    header_jd = _header_reference_jd(instant)
+    model_jd = _reference_jd(instant)
+    assert abs(header_jd - model_jd) <= band, (
+        f"sky_vectors.h's reference JD {header_jd} and model_outputs.json's "
+        f"{model_jd} disagree by more than the committed {band} band"
+    )
+    assert abs(float(row["jd"]) - header_jd) <= band, (
+        f"the traced row's JD {row['jd']} is not the N64P-3 reference JD "
+        f"{header_jd} inside the committed {band} band"
+    )
+
+
+#: The tracer the fallback-trace fixture builds: its literals are the committed
+#: row's own -- the fallback instant as a Beacon local reading at the committed
+#: base offset -- written here by the gate that read them out of the committed
+#: vectors, so the run exercises the two src/sky/sky.h entry points on exactly
+#: the values the family carries.  Nothing in this file restates a rule.
+_TRACER_SOURCE = """\
+/* Generated by tests/test_sky_utc_c.py from the committed local-time row of
+ * the N64P-7 fallback instant: the fixed instant as a Beacon local wall
+ * reading at the committed base offset, converted by the two src/sky/sky.h
+ * entry points the ROM's boot resolution uses. */
+#include <stdio.h>
+
+#include "src/sky/sky.h"
+
+int main(void) {{
+    const struct sky_local_time local = {{ {reading} }};
+    const float base_offset_hours = {offset}f;
+    const float applied_offset_hours = sky_us_eastern_offset_hours(&local);
+    const double jd = skytime_jd_from_local(&local, base_offset_hours);
+    printf("traced applied offset %.6f\\n", (double)applied_offset_hours);
+    printf("traced jd %.9f\\n", jd);
+    return 0;
+}}
+"""
+
+_TRACED_OFFSET_LINE = re.compile(r"^traced applied offset (-?[0-9.]+)$", re.MULTILINE)
+_TRACED_JD_LINE = re.compile(r"^traced jd (-?[0-9.]+)$", re.MULTILINE)
+
+
+@pytest.fixture(scope="session")
+def fallback_trace(tmp_path_factory: pytest.TempPathFactory) -> dict[str, float]:
+    """The computed half of the fallback trace: a tracer built from the
+    committed local-time row of the fallback instant -- the fixed instant as a
+    Beacon local reading at the committed base offset -- linked against
+    src/sky/localtime.c and run, so the two src/sky/sky.h entry points answer
+    on exactly the values the committed vectors carry."""
+    block = _localtime_block()
+    base = float(block["base_offset_hours"])
+    instant = _reference_instant()
+    reading = _traced_local_reading(instant, base)
+    _committed_fallback_row(reading)
+
+    build = tmp_path_factory.mktemp("sky_utc_trace")
+    source = build / "tracer.c"
+    source.write_text(
+        _TRACER_SOURCE.format(
+            reading=", ".join(str(value) for value in reading), offset=base
+        ),
+        encoding="utf-8",
+    )
+    localtime_object = build / "localtime.o"
+    tracer_object = build / "tracer.o"
+    _compile_clean(build, LOCALTIME_C, localtime_object, (ROOT,))
+    _compile_clean(build, source, tracer_object, (ROOT,))
+    executable = build / "tracer"
+    link = subprocess.run(
+        [_compiler(), *HOST_CFLAGS, "-o", str(executable), str(localtime_object),
+         str(tracer_object), "-lm"],
+        capture_output=True, text=True, check=False,
+    )
+    assert link.returncode == 0, (
+        f"linking the fallback tracer failed:\n{link.stdout}{link.stderr}"
+    )
+    run = subprocess.run(
+        [str(executable)], capture_output=True, text=True, check=False, cwd=ROOT
+    )
+    assert run.returncode == 0, f"the fallback tracer failed:\n{run.stdout}\n{run.stderr}"
+    offset_match = _TRACED_OFFSET_LINE.search(run.stdout)
+    jd_match = _TRACED_JD_LINE.search(run.stdout)
+    assert offset_match is not None and jd_match is not None, (
+        f"the tracer printed no traced values:\n{run.stdout}"
+    )
+    return {
+        "applied_offset_hours": float(offset_match.group(1)),
+        "jd": float(jd_match.group(1)),
+    }
+
+
+def test_the_two_entry_points_reproduce_the_n64p3_reference_jd_from_the_committed_fallback_row(
+    fallback_trace: dict[str, float],
+) -> None:
+    """The computed half of the fallback trace: a tracer built from the
+    committed local-time row of the fallback instant runs the two src/sky/sky.h
+    entry points on exactly those values, and they answer as the committed data
+    says they must: the applied offset is the committed base offset to the last
+    bit (the offsets are categorical, and the traced reading sits outside the
+    DST window) and the JD lands on the N64P-3 reference JD inside the band the
+    header commits.  A library rule that drifted -- a DST window widened, a
+    sign flipped, an offset ignored -- would move the fallback instant off the
+    N64P-3 reference here, in the numbers the ROM actually boots on."""
+    block = _localtime_block()
+    band = float(block["jd_tolerance_days"])
+    base = float(block["base_offset_hours"])
+    instant = _reference_instant()
+    reading = _traced_local_reading(instant, base)
+    row = _committed_fallback_row(reading)
+
+    assert fallback_trace["applied_offset_hours"] == base, (
+        f"sky_us_eastern_offset_hours answers {fallback_trace['applied_offset_hours']} "
+        f"on the traced reading, the committed base offset is {base}"
+    )
+    reference = _reference_jd(instant)
+    assert abs(fallback_trace["jd"] - reference) <= band, (
+        f"skytime_jd_from_local answers {fallback_trace['jd']} on the traced "
+        f"fallback instant, the N64P-3 reference JD is {reference}, band {band}"
+    )
+    assert abs(fallback_trace["jd"] - float(row["jd"])) <= band, (
+        f"the traced JD {fallback_trace['jd']} is not the committed row's JD "
+        f"{row['jd']} inside the band {band}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The N64P-7 final acceptance emitter: the fallback chain line and the
+# session-offset clamp, through tests/c/final_acceptance_main.c
+# ---------------------------------------------------------------------------
+
+#: One `chain` row of the emitter's localtime mode: the fallback instant three
+#: ways -- the JD the library builds from the UTC fields, the same instant
+#: converted from its Beacon local reading through the local entry points, and
+#: the JD sky_time_build itself carries.
+_CHAIN_ROW_RE = re.compile(
+    r"^chain jd_utc=([0-9.eE+-]+) jd_local=([0-9.eE+-]+) jd_built=([0-9.eE+-]+)$",
+    re.MULTILINE,
+)
+
+#: One `offs` row of the emitter's offset-step mode: the input hours, the step
+#: count and the clamped output.
+_OFFSET_ROW_RE = re.compile(
+    r"^offs i=(\d+) in=([0-9.eE+-]+) steps=(-?\d+) out=([0-9.eE+-]+)$",
+    re.MULTILINE,
+)
+
+#: The session-offset step cases the clamp sweep walks: whole hours in and out,
+#: both clamp ends, and steps that fold across them.
+_OFFSET_CASES: tuple[tuple[float, int], ...] = (
+    (-5.0, -7),
+    (-5.0, -8),
+    (-12.0, -1),
+    (14.0, 1),
+    (0.0, 0),
+    (-5.0, 19),
+    (13.0, 1),
+    (-12.0, 26),
+    (14.0, -26),
+    (-8.0, 3),
+)
+
+
+def _offset_reference(hours: float, steps: int) -> float:
+    """The offset step re-derived: whole hours added, clamped to the civil
+    offset range UTC-12 to UTC+14, never wrapped."""
+    return min(max(hours + steps, -12.0), 14.0)
+
+
+def test_the_fallback_chain_links_the_local_conversion_to_the_built_instant(
+    final_acceptance_harness: Path,  # noqa: F811
+) -> None:
+    """The chain the ROM's fixed-source branch walks, in one place: the
+    emitter's localtime mode prints the fallback instant -- the reference
+    instant the committed vectors name -- three ways: built from the UTC
+    fields, converted from its Beacon local reading at the session offset
+    through the local entry points, and as the JD sky_time_build itself
+    carries.  All one instant inside the committed ``localtime.jd_tolerance_days``
+    band (1e-6 days), on the N64P-3 reference JD the committed records carry
+    for it, and with the reading on the standard side of the 2026 rule in the
+    Python model too.  A sign flip, a widened window or a moved origin would
+    break the instant here, in the numbers the ROM actually boots on."""
+    block = _localtime_block()
+    band = float(block["jd_tolerance_days"])  # type: ignore[arg-type]
+    base = float(block["base_offset_hours"])
+    instant = _reference_instant()
+    reference = _reference_jd(instant)
+
+    out = run_final_acceptance_mode(final_acceptance_harness, "localtime", "0")
+    chain = _CHAIN_ROW_RE.search(out)
+    assert chain is not None, f"the localtime walk printed no chain line:\n{out}"
+    jd_utc = float(chain.group(1))
+    jd_local = float(chain.group(2))
+    jd_built = float(chain.group(3))
+
+    assert abs(jd_local - jd_utc) <= band, (
+        f"the local reading converts to {jd_local}, the UTC instant is {jd_utc}"
+    )
+    assert abs(jd_built - jd_utc) <= band, (
+        f"sky_time_build carries {jd_built}, the instant is {jd_utc}"
+    )
+    assert abs(jd_utc - reference) <= band, (
+        f"the library's JD {jd_utc} is not the N64P-3 reference {reference}"
+    )
+
+    reading = _traced_local_reading(instant, base)
+    assert not localtime.is_dst(*reading[:4]), (
+        "the fallback reading sits on the DST side, but the instant's Beacon "
+        "reading is after the first Sunday of November"
+    )
+    py_jd = localtime.jd_from_local(reading, base)
+    assert abs(py_jd - jd_utc) <= band, (
+        f"the Python reference converts the reading to {py_jd}, the chain says {jd_utc}"
+    )
+    utc_jd = timeutils.julian_date_from_utc(datetime(*instant))
+    assert abs(utc_jd - jd_utc) <= band, (
+        f"the Python instant {utc_jd} is not the chain's {jd_utc}"
+    )
+
+
+def test_the_offset_step_sweep_clamps_in_whole_hours_to_the_civil_range(
+    final_acceptance_harness: Path,  # noqa: F811
+) -> None:
+    """The session-offset field steps by whole hours and clamps to UTC-12 to
+    UTC+14, never wrapping, and whole hours stay whole: every row equals the
+    clamp of ``hours + steps`` exactly (the arithmetic is small-integer
+    float32, so there is no band), and both clamp ends are witnessed."""
+    args: list[str] = []
+    for hours, steps in _OFFSET_CASES:
+        args.append(repr(hours))
+        args.append(str(steps))
+    out = run_final_acceptance_mode(
+        final_acceptance_harness, "offsetstep", str(len(_OFFSET_CASES)), *args
+    )
+    rows = list(_OFFSET_ROW_RE.finditer(out))
+    assert len(rows) == len(_OFFSET_CASES), f"{len(rows)} of {len(_OFFSET_CASES)} rows"
+
+    clamp_ends = set()
+    for row, (hours, steps) in zip(rows, _OFFSET_CASES, strict=True):
+        got_hours = float(row.group(2))
+        got_steps = int(row.group(3))
+        got_out = float(row.group(4))
+        assert got_hours == hours and got_steps == steps, row.group(0)
+        expected = _offset_reference(hours, steps)
+        assert got_out == expected, (
+            f"offset {hours} {steps:+d}: harness says {got_out}, the clamp "
+            f"reference says {expected}"
+        )
+        assert got_out == int(got_out), f"offset {hours} {steps:+d} left whole hours: {got_out}"
+        clamp_ends.add(got_out)
+    assert -12.0 in clamp_ends and 14.0 in clamp_ends, clamp_ends
+
+
+def test_the_offsetstep_mode_refuses_a_malformed_row_and_a_size_mismatch(
+    final_acceptance_harness: Path,  # noqa: F811
+) -> None:
+    """The offsetstep mode fails loudly instead of printing a plausible walk:
+    an hours field that is not a number and a workload whose size does not
+    match its count each exit 2 and name the problem on stderr, so the clamp
+    sweep cannot pass on a harness that silently dropped its input.  The
+    localtime and wrap refusals live in tests/test_localtime.py and the
+    tonight refusals in tests/test_render_harness_c.py."""
+    malformed = subprocess.run(
+        [str(final_acceptance_harness), "offsetstep", "1", "not-a-number", "1"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert malformed.returncode == 2, malformed.stdout + malformed.stderr
+    assert "malformed" in malformed.stderr
+
+    short = subprocess.run(
+        [str(final_acceptance_harness), "offsetstep", "2", "-5.0", "1"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert short.returncode == 2, short.stdout + short.stderr
+    assert "mismatch" in short.stderr
+
+
+# ---------------------------------------------------------------------------
+# The folded N64P-8 readout and offsetstep sweeps: the JD-to-local readout and
+# the session-offset step, judged against the rows the `make test-c` harness's
+# folded fromjd and offsetstep modes print.  These witness the folded modes --
+# the emitters `make test-c` actually compiles and runs -- beside the
+# final-acceptance emitter's own offsetstep sweep above, which witnesses
+# tests/c/final_acceptance_main.c.
+# ---------------------------------------------------------------------------
+
+_FJD_ROW = re.compile(
+    r"^fjd i=(\d+) y=(-?\d+) mo=(\d+) d=(\d+) h=(\d+) mi=(\d+) s=(\d+)$",
+    re.MULTILINE,
+)
+
+#: The session offset the readout converts at, the ROM's
+#: SKY_UTC_OFFSET_DEFAULT default.
+FOLDED_SESSION_OFFSET_HOURS = -5.0
+
+
+@pytest.fixture(scope="session")
+def sky_modes_harness(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Build tests/c/main.c against every src/sky/ unit exactly how `make test-c`
+    builds it and return the executable, for the folded N64P-8 emitter modes.  A
+    pytest-only run never depends on a prior `make test-c`, and a mode run writes
+    no report, so nothing here touches the repository-root build/ artifact."""
+    build = tmp_path_factory.mktemp("sky_utc_modes")
+    objects = []
+    for source in (*SKY_SOURCES, HARNESS_MAIN_C):
+        obj = build / f"{source.stem}.o"
+        _compile_clean(build, source, obj, (ROOT,))
+        objects.append(obj)
+    executable = build / "sky_harness"
+    link = subprocess.run(
+        [_compiler(), *HOST_CFLAGS, "-o", str(executable),
+         *(str(obj) for obj in objects), "-lm"],
+        capture_output=True, text=True, check=False,
+    )
+    assert link.returncode == 0, (
+        f"linking the whole-library harness failed:\n{link.stdout}{link.stderr}"
+    )
+    return executable
+
+
+def _run_sky_mode(executable: Path, *args: str) -> str:
+    """Run one folded emitter mode and return its stdout, asserting the run
+    passed: the mode prints its rows, then the checks tally and `result PASS`."""
+    run = subprocess.run(
+        [str(executable), *args], capture_output=True, text=True, check=False,
+        cwd=executable.parent,
+    )
+    assert run.returncode == 0, f"the mode failed:\n{run.stdout}\n{run.stderr}"
+    assert not run.stderr, run.stderr
+    assert run.stdout.rstrip().endswith("result PASS"), run.stdout
+    return run.stdout
+
+
+def _folded_readout_rows() -> list[tuple[float, float]]:
+    """Every hour of the DST transition days of every rule year and their
+    flanks, a fixed-seed sample over the whole 1900-2050 range, four
+    non-default session offsets and the two DE421 bound JDs: the JD-to-local
+    rule on both sides of every window edge, in bulk.  Each row is
+    (jd, base_offset_hours)."""
+    import random
+
+    rows: list[tuple[float, float]] = []
+    for year in range(localtime.DST_FIRST_YEAR, localtime.DST_LAST_YEAR + 1):
+        start = localtime.second_sunday_of_march(year)
+        end = localtime.first_sunday_of_november(year)
+        days = (
+            start - timedelta(days=1),
+            start,
+            start + timedelta(days=1),
+            end - timedelta(days=1),
+            end,
+            end + timedelta(days=1),
+        )
+        for day in days:
+            for hour in range(24):
+                instant = datetime(day.year, day.month, day.day, hour, 0, 0)
+                rows.append((timeutils.julian_date_from_utc(instant),
+                             FOLDED_SESSION_OFFSET_HOURS))
+    rng = random.Random(20261206)
+    for _ in range(120):
+        year = rng.randint(1900, 2050)
+        month = rng.randint(1, 12)
+        day = rng.randint(1, monthrange(year, month)[1])
+        instant = datetime(year, month, day, rng.randint(0, 23), rng.randint(0, 59),
+                           rng.randint(0, 59))
+        rows.append((timeutils.julian_date_from_utc(instant), FOLDED_SESSION_OFFSET_HOURS))
+    # A few non-default session offsets on fixed instants: the base offset is
+    # the caller's everywhere the rule is off.
+    for offset in (-8.0, 0.0, 2.0, 14.0):
+        instant = datetime(2026, 1, 15, 18, 30, 0)
+        rows.append((timeutils.julian_date_from_utc(instant), offset))
+    # The two clamped bounds: the stuck instant converts as given.
+    rows.append((timeutils.julian_date_from_utc(datetime(1900, 1, 1)),
+                 FOLDED_SESSION_OFFSET_HOURS))
+    rows.append((timeutils.julian_date_from_utc(datetime(2050, 1, 1)),
+                 FOLDED_SESSION_OFFSET_HOURS))
+    return rows
+
+
+def test_the_folded_readout_sweep_matches_the_independent_rule(
+    sky_modes_harness: Path,
+) -> None:
+    """Every swept JD converts to the fields the independently written rule
+    says -- split the UTC instant at the base offset and at the DST offset,
+    take the DST reading when both land inside the 2026-2030 window and the
+    base reading otherwise -- exactly, field for field: the conversion is
+    civil arithmetic, and the sweep walks every hour of every rule year's
+    transition days and flanks, a fixed-seed sample of the whole range, four
+    non-default session offsets and the two clamped bound JDs, which come back
+    as real civil readings of their own.  The rows are the folded fromjd
+    mode's, read from the `make test-c` harness."""
+    rows_in = _folded_readout_rows()
+    out = _run_sky_mode(sky_modes_harness, "fromjd", str(len(rows_in)),
+                        *(repr(value) for row in rows_in for value in row))
+    rows = list(_FJD_ROW.finditer(out))
+    assert len(rows) == len(rows_in), f"{len(rows)} of {len(rows_in)} rows parsed"
+
+    dst_side = 0
+    for row, (jd, offset) in zip(rows, rows_in, strict=True):
+        got = tuple(int(row.group(k)) for k in range(2, 8))
+        expected = _jd_local_expected_fields(jd, offset)
+        assert got == expected, (
+            f"jd {jd} at offset {offset}: harness says {got}, the rule says "
+            f"{expected}"
+        )
+        assert 1 <= got[1] <= 12 and 0 <= got[3] <= 23 and 0 <= got[4] <= 59, (
+            f"jd {jd} converted to garbage fields {got}"
+        )
+        if localtime.is_dst(got[0], got[1], got[2], got[3]):
+            dst_side += 1
+    assert dst_side > 100, f"only {dst_side} DST-side readings in the sweep"
+
+
+def test_the_folded_noon_round_trip_survives_the_chain(sky_modes_harness: Path) -> None:
+    """Noon readings -- never ambiguous, never gapped -- convert to a JD
+    through skytime_jd_from_local and back through the folded fromjd mode to
+    the same fields, on the standard and the DST side of every rule year and
+    in a non-rule year: the readout is the true inverse of the conversion the
+    boot and set-time paths run."""
+    readings: list[tuple[int, int, int, int, int, int]] = []
+    for year in range(2025, 2032):
+        start = localtime.second_sunday_of_march(year)
+        end = localtime.first_sunday_of_november(year)
+        for day in (
+            start - timedelta(days=1),
+            start + timedelta(days=1),
+            end - timedelta(days=1),
+            end + timedelta(days=1),
+            date(year, 1, 15),
+            date(year, 7, 15),
+        ):
+            readings.append((day.year, day.month, day.day, 12, 0, 0))
+
+    base = FOLDED_SESSION_OFFSET_HOURS
+    jds = [localtime.jd_from_local(reading, base) for reading in readings]
+    out = _run_sky_mode(sky_modes_harness, "fromjd", str(len(jds)),
+                        *(repr(value) for jd in jds for value in (jd, base)))
+    rows = list(_FJD_ROW.finditer(out))
+    assert len(rows) == len(readings), f"{len(rows)} of {len(readings)} rows parsed"
+    for row, reading in zip(rows, readings, strict=True):
+        got = tuple(int(row.group(k)) for k in range(2, 8))
+        assert got == reading, (
+            f"reading {reading} round-tripped to {got} through the JD chain"
+        )
+
+
+def test_the_folded_offsetstep_sweep_clamps_to_the_civil_range(
+    sky_modes_harness: Path,
+) -> None:
+    """The folded offsetstep mode clamps the session-offset step to UTC-12 to
+    UTC+14 in whole hours, never wrapping: every row equals the clamp of
+    ``hours + steps`` exactly (the arithmetic is small-integer float32, so
+    there is no band), and both clamp ends are witnessed.  The rows are read
+    from the `make test-c` harness over the same cases the final-acceptance
+    offsetstep sweep walks, so the folded mode is held to the same contract."""
+    args: list[str] = []
+    for hours, steps in _OFFSET_CASES:
+        args.append(repr(hours))
+        args.append(str(steps))
+    out = _run_sky_mode(sky_modes_harness, "offsetstep", str(len(_OFFSET_CASES)), *args)
+    rows = list(_OFFSET_ROW_RE.finditer(out))
+    assert len(rows) == len(_OFFSET_CASES), f"{len(rows)} of {len(_OFFSET_CASES)} rows"
+
+    clamp_ends = set()
+    for row, (hours, steps) in zip(rows, _OFFSET_CASES, strict=True):
+        got_hours = float(row.group(2))
+        got_steps = int(row.group(3))
+        got_out = float(row.group(4))
+        assert got_hours == hours and got_steps == steps, row.group(0)
+        expected = _offset_reference(hours, steps)
+        assert got_out == expected, (
+            f"offset {hours} {steps:+d}: harness says {got_out}, the clamp "
+            f"reference says {expected}"
+        )
+        assert got_out == int(got_out), f"offset {hours} {steps:+d} left whole hours: {got_out}"
+        clamp_ends.add(got_out)
+    assert -12.0 in clamp_ends and 14.0 in clamp_ends, clamp_ends

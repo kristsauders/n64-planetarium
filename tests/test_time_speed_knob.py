@@ -26,7 +26,10 @@ What this gate holds:
   that never saw ``rom/Makefile``, and the speed-index static opens on the define, so
   the rung the ROM starts at is the knob's value and not a second literal;
 * the Makefile default and the main.c fallback carry the same number, so the two
-  sources of the 0 default cannot drift apart.
+  sources of the 0 default cannot drift apart;
+* the folded N64P-8 ladder clamp -- the speed knob's runtime behaviour -- is
+  swept over every rung index and direction against the clamp reference, read
+  from the `make test-c` harness's folded ladder mode.
 
 Run with `python3 -m pytest -q tests/test_time_speed_knob.py` or as part of `make test`.
 The build gate skips when the N64 toolchain (``N64_INST``) is not installed.
@@ -36,6 +39,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -264,3 +268,174 @@ def test_make_rom_rebuilds_on_a_knob_change_and_nothing_on_a_repeat():
         restored = _make("rom")
     assert "[CC] main.c" in restored.stdout, "restoring the default knob did not rebuild"
     assert _stamp_value() == "0"
+
+
+# ---------------------------------------------------------------------------
+# The folded N64P-8 ladder clamp: the speed knob's runtime behaviour, judged
+# against the rows the `make test-c` harness's folded ladder mode prints.
+# ---------------------------------------------------------------------------
+
+#: tests/c/main.c linked against every src/sky/ unit, exactly how `make test-c`
+#: builds it: the whole-library host harness the folded emitter modes live in.
+HARNESS_MAIN_C = ROOT / "tests" / "c" / "main.c"
+HOST_CFLAGS = ("-std=c99", "-Wall", "-Wextra", "-Werror", "-O2")
+SKY_SOURCES = (
+    ROOT / "src" / "sky" / "time.c",
+    ROOT / "src" / "sky" / "localtime.c",
+    ROOT / "src" / "sky" / "coords.c",
+    ROOT / "src" / "sky" / "observer.c",
+    ROOT / "src" / "sky" / "sun.c",
+    ROOT / "src" / "sky" / "moon.c",
+    ROOT / "src" / "sky" / "planets.c",
+    ROOT / "src" / "sky" / "twilight.c",
+)
+
+#: The four ladder rungs, in index order -- the ticket's {1, 60, 600, 3600}.
+SPEED_STEPS = (1.0, 60.0, 600.0, 3600.0)
+
+_STEPS_ROW = re.compile(
+    r"^steps v0=([0-9.eE+-]+) v1=([0-9.eE+-]+) v2=([0-9.eE+-]+) v3=([0-9.eE+-]+)$",
+    re.MULTILINE,
+)
+_SPD_ROW = re.compile(
+    r"^spd i=(\d+) index=(-?\d+) dir=(-?\d+) next=(-?\d+)$", re.MULTILINE
+)
+
+
+def _compiler() -> str:
+    compiler = shutil.which("gcc") or shutil.which("cc")
+    assert compiler is not None, (
+        "no host C compiler on PATH: install gcc or run the gate with "
+        "make test-c CC=/path/to/cc"
+    )
+    return compiler
+
+
+@pytest.fixture(scope="session")
+def sky_harness(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Build tests/c/main.c against every src/sky/ unit exactly how `make test-c`
+    builds it and return the executable, for the folded N64P-8 emitter modes.  A
+    pytest-only run never depends on a prior `make test-c`, and a mode run writes
+    no report, so nothing here touches the repository-root build/ artifact."""
+    build = tmp_path_factory.mktemp("speed_knob_harness")
+    objects = []
+    for source in (*SKY_SOURCES, HARNESS_MAIN_C):
+        obj = build / f"{source.stem}.o"
+        completed = subprocess.run(
+            [_compiler(), *HOST_CFLAGS, "-I", str(ROOT), "-c", str(source), "-o", str(obj)],
+            capture_output=True, text=True, check=False,
+        )
+        assert completed.returncode == 0, (
+            f"{source} does not compile:\n{completed.stdout}{completed.stderr}"
+        )
+        assert not completed.stderr.strip(), (
+            f"{source} compiles with diagnostics:\n{completed.stderr}"
+        )
+        objects.append(obj)
+    executable = build / "sky_harness"
+    link = subprocess.run(
+        [_compiler(), *HOST_CFLAGS, "-o", str(executable),
+         *(str(obj) for obj in objects), "-lm"],
+        capture_output=True, text=True, check=False,
+    )
+    assert link.returncode == 0, (
+        f"linking the whole-library harness failed:\n{link.stdout}{link.stderr}"
+    )
+    return executable
+
+
+def _run_sky_mode(executable: Path, *args: str) -> str:
+    """Run one folded emitter mode and return its stdout, asserting the run
+    passed: the mode prints its rows, then the checks tally and `result PASS`."""
+    run = subprocess.run(
+        [str(executable), *args], capture_output=True, text=True, check=False,
+        cwd=executable.parent,
+    )
+    assert run.returncode == 0, f"the mode failed:\n{run.stdout}\n{run.stderr}"
+    assert not run.stderr, run.stderr
+    assert run.stdout.rstrip().endswith("result PASS"), run.stdout
+    return run.stdout
+
+
+def _ladder_cases() -> list[tuple[int, int]]:
+    """Every in-range rung index against every legal direction, plus the
+    out-of-range indices a stuck index could carry: the clamp reference and
+    the C clamp must agree on all of them."""
+    cases: list[tuple[int, int]] = []
+    for index in (-1, 0, 1, 2, 3, 4):
+        for direction in (-1, 0, 1):
+            cases.append((index, direction))
+    return cases
+
+
+def _ladder_reference(index: int, direction: int) -> int:
+    """The rung clamp re-derived: one step is one rung, clamped at both
+    ends of the ladder."""
+    return min(max(index + direction, 0), 3)
+
+
+def test_the_folded_ladder_sweep_matches_the_clamp_over_every_index(
+    sky_harness: Path,
+) -> None:
+    """Every swept index and direction lands where the clamp reference says,
+    the four rung values are the ticket's {1, 60, 600, 3600} in index order,
+    and the full walk closes 0 -> 3 -> 0: one press one rung, the ends hold,
+    and time never runs backward because no rung is negative.  The rows are
+    the folded ladder mode's, read from the `make test-c` harness."""
+    cases = _ladder_cases()
+    out = _run_sky_mode(sky_harness, "ladder", str(len(cases)),
+                        *(str(value) for case in cases for value in case))
+
+    steps = _STEPS_ROW.search(out)
+    assert steps is not None, f"the ladder walk printed no steps line:\n{out}"
+    got_steps = tuple(float(steps.group(k)) for k in range(1, 5))
+    assert got_steps == SPEED_STEPS, (
+        f"the ladder carries {got_steps}, the ticket names {SPEED_STEPS}"
+    )
+    assert all(speed > 0.0 for speed in got_steps), "a ladder rung is not a magnitude"
+
+    rows = list(_SPD_ROW.finditer(out))
+    assert len(rows) == len(cases), f"{len(rows)} of {len(cases)} rows parsed"
+    for row, (index, direction) in zip(rows, cases, strict=True):
+        assert int(row.group(2)) == index and int(row.group(3)) == direction, row.group(0)
+        expected = _ladder_reference(index, direction)
+        got = int(row.group(4))
+        assert got == expected, (
+            f"index {index} direction {direction:+d}: harness says {got}, the "
+            f"clamp reference says {expected}"
+        )
+        assert 0 <= got <= 3, f"index {index} stepped out of the ladder to {got}"
+
+    # The full walk the shoulder buttons drive: up from 1x to 3600x in three
+    # presses, then down to 1x in three.
+    index = 0
+    for _ in range(3):
+        index = _ladder_reference(index, 1)
+    assert index == 3, "three R presses do not reach the top rung"
+    for _ in range(3):
+        index = _ladder_reference(index, -1)
+    assert index == 0, "three L presses do not bring the clock back to 1x"
+
+
+def test_the_ladder_mode_refuses_a_malformed_row_and_a_size_mismatch(
+    sky_harness: Path,
+) -> None:
+    """The ladder mode fails loudly instead of printing a plausible walk: a
+    direction field that is not a number and a workload whose size does not
+    match its count each exit 2 and name the problem on stderr, so the sweep
+    above cannot pass on a harness that silently dropped its input.  The
+    folded acceptance gate's ladder refusals, against the whole-library
+    harness's ladder mode."""
+    malformed = subprocess.run(
+        [str(sky_harness), "ladder", "1", "0", "not-a-number"],
+        capture_output=True, text=True, check=False,
+    )
+    assert malformed.returncode == 2, malformed.stdout + malformed.stderr
+    assert "malformed" in malformed.stderr
+
+    short = subprocess.run(
+        [str(sky_harness), "ladder", "2", "0", "1"],
+        capture_output=True, text=True, check=False,
+    )
+    assert short.returncode == 2, short.stdout + short.stderr
+    assert "mismatch" in short.stderr

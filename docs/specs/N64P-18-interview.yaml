@@ -1,0 +1,38 @@
+schema_version: 1
+ticket_id: N64P-18
+artifact: interview
+status: approved
+generated_by:
+  winner_model: local/strata-qwen4
+  generated_at: '2026-12-08T20:12:05.214Z'
+  canonicalization: server_normalized
+questions:
+  - id: Q01
+    phase: Foundation
+    prompt: >-
+      No blockers were found on this gardening ticket. Do you want to proceed with it as written, with any open points
+      (e.g. which structural checks to keep, exact rename mapping for the frame-cost gate) decided in the PRD?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: 'yes'
+        label: 'Yes'
+      - id: 'no'
+        label: 'No'
+    answer:
+      skipped: true
+      selected_option_ids: []
+      free_text: ''
+      answered_by: user_skip
+      answered_at: '2026-12-08T20:12:05.214Z'
+      skip_reason: no blocking questions; open points decided in the PRD
+follow_up_rounds: []
+summary:
+  goals: []
+  constraints: []
+  non_goals: []
+  final_free_form_answer: ''
+approval:
+  approved_by: user
+  approved_at: '2026-12-08T20:12:08.829Z'

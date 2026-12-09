@@ -107,7 +107,7 @@ nominal ~16.715 ms VI intervals (libdragon `src/display.c:177`), seeded at one i
 on the first presented frame, and under lavapipe it carries host-side shader-compilation
 cost the ROM's ticks do not see (the N64P-4 section above).  The moving/at-rest split is
 the `proj` window against the 46,875-tick (1 ms) idle-cache bound
-`tests/test_n64p9_frame_cost.py` judges on; medians are `median_low`.
+the former N64P-9 cost gate judged on; medians are `median_low`.
 
 | frame kind | lines measured | total_ticks min .. max | total median | added_ticks min .. max | added median | worst added vs 156,250 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -179,7 +179,8 @@ unmeasured readout pair and about 3.4x the largest measured spread (298) -- so a
 whose frame timing lands the readout on a reading none of the 17 captures happened to
 show still passes, while a real picture regression, which moves far more than one text
 row, fails.  The derivation sits next to the constant in the root Makefile, and
-`tests/test_make_gate_smoke.py` pins the calibrated value.
+`tests/test_make_gate.py` replays the gate's above-ceiling verdict against that
+ceiling.
 
 Decision: each scene's reference is the capture whose worst AE against its sibling
 captures is smallest (ties to the earliest run): scene 0 from the first run, scenes 1-3
