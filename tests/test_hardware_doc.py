@@ -40,13 +40,22 @@ INTERPRETATION_WORDS: tuple[str, ...] = (
     "conclusion",
 )
 
+#: The real-console facts docs/PLAN.md, docs/specs/N64P-7-prd.yaml and the
+#: existing report already record, which the expanded file states: token -> the
+#: fact it records.  Every fact traces to one of those sources; the file may
+#: add no hardware specific of its own (the interpretation ban above holds).
+REAL_CONSOLE_FACTS: dict[str, str] = {
+    "EverDrive 64 X7": "the flash cart the ROM loads from",
+    "UNFLoader": "the USB ROM upload and debug-printf path",
+    "SD card": "the fallback copy path for ROMs",
+    "Expansion Pak": "the memory upgrade the plan records as an upgrade path",
+    "unconfirmed": "the status of libdragon support for the cartridge RTC",
+    "set-time screen": "the in-game fallback while the clock is unconfirmed",
+}
+
 
 def _text() -> str:
     return HARDWARE_PATH.read_text(encoding="utf-8")
-
-
-def _content_lines() -> list[str]:
-    return [line for line in _text().splitlines() if line.strip()]
 
 
 def test_hardware_doc_exists() -> None:
@@ -74,4 +83,24 @@ def test_no_interpretation_is_added_to_the_report() -> None:
 
 
 def test_only_the_heading_and_the_report_are_recorded() -> None:
-    assert _content_lines() == [HEADING, REPORT_LINE], _content_lines()
+    lines = [line.strip() for line in _text().splitlines()]
+    assert HEADING in lines, f"docs/HARDWARE.md has no {HEADING!r} line"
+    assert REPORT_LINE in lines, "the report line is not recorded as one whole line"
+    assert lines.count(REPORT_LINE) == 1, "the report line is recorded more than once"
+    lowered = _text().lower()
+    hits = [word for word in INTERPRETATION_WORDS if word in lowered]
+    assert not hits, f"docs/HARDWARE.md adds interpretation: {hits}"
+
+
+def test_the_real_console_facts_are_recorded() -> None:
+    # Reason: PRD EPIC-3/US-4 requires the expanded file to state the flash-cart
+    # loading path, the Expansion Pak upgrade and the unconfirmed cartridge RTC
+    # with the in-game set-time screen as the fallback.  The facts are recorded
+    # once, in the document, and only the document witnesses them; the facts
+    # themselves come from docs/PLAN.md, docs/specs/N64P-7-prd.yaml and the
+    # operator's report, so the pin restates tokens, never new specifics.
+    text = _text()
+    for token, meaning in REAL_CONSOLE_FACTS.items():
+        assert token in text, (
+            f"docs/HARDWARE.md does not record {meaning}: no {token!r} in the file"
+        )

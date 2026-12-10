@@ -1,17 +1,8 @@
 # Accuracy budgets
 
 Every number the sky model produces has a budget: how far it may sit from the
-Skyfield reference before a test calls it a bug.  The budgets below are the ones
-the tests assert, and the **measured** column is what the tests actually measured
-with Skyfield 1.49 over the committed `data/de421.bsp` — never a figure quoted from
-memory.
+Skyfield reference before a test calls it a bug.
 
-`tests/test_oracle_stars.py::test_recorded_worst_errors_within_tolerance`,
-`tests/test_oracle_sun_moon.py::test_recorded_worst_errors_within_tolerance`,
-`tests/test_oracle_sun_moon.py::test_recorded_moon_worst_errors_within_tolerance` and
-`tests/test_oracle_planets.py::test_recorded_worst_errors_match_this_run` re-run the
-measurements and fail if a row here goes stale, if a measured worst passes its own
-tolerance, or if a tolerance written here stops matching the constant in the test file.
 `tests/test_accuracy_doc.py` checks the shape of the whole file: that the table below
 has its five columns, that no measured-worst cell is blank or guessed, that every
 quantity the ticket names has a row, that each row's measured worst is inside its own
@@ -330,12 +321,6 @@ and re-checked against the run, so a doubling that stays inside 0.5 deg still fa
 
 ## Ignored effects, each with the size of the omission
 
-Everything below is something the model deliberately does not compute.  Each row gives
-the omission, the quantity it would have changed, the size it was measured to be, and
-the test that measured it; `tests/test_accuracy_doc.py` asserts that this table names
-every one of them and that each size is a number the tests produce, not an estimate.
-The C port inherits all of them.
-
 | effect | quantity it would change | measured size | measured by |
 | --- | --- | --- | --- |
 | Atmospheric refraction, on no altitude anywhere | every altitude and every rise/set instant | ~0.57 deg (34′) of lift at the geometric horizon; the model's own near-horizon residual stays at 0.006283 deg because both sides are unrefracted | `tests/test_oracle_stars.py` (`TOL_STARS_UNREFRACTED_GUARD_DEG` = 0.30 deg guard, 0.006283 deg measured) |
@@ -356,9 +341,6 @@ The C port inherits all of them.
 These are the places where the model is furthest from what an observer at Beacon would
 see, and they are recorded rather than smoothed over:
 
-- A body this model puts exactly on the geometric horizon is really about **0.57 deg
-  higher**, because no refraction is applied.  The day line hides that inside its
-  −0.8333 deg threshold instead of modelling it.
 - The Moon is the worst case: **0.999952 deg** at JD 2435304.375, where Skyfield's Moon
   stands 2.34 deg below Beacon's horizon while the model, reading the geocentre, is a
   whole lunar parallax away.  Above 45 deg of altitude the same comparison is
@@ -555,14 +537,8 @@ fails.
 
 ### The worst error the host C harness measures, per quantity
 
-`make test-c` compares the cross-compiled `src/sky/` against the same committed vectors
-the Python oracles use, prints one worst error per band, and writes `build/worst_errors.txt`.
-This table is those numbers as printed on the run recorded here (16 787 checks, 0 failures),
-with the band from `tests/vectors/sky_vectors.h` beside each and the sample the worst came
-from.  `abs` and `rel` say which kind of error the harness measured, and the band cells are
-the committed literals, which `tests/test_accuracy_doc.py::test_c_worst_errors_are_recorded_inside_the_committed_bands`
-re-reads from the header so a quoted worst cannot drift past the band it is claimed to sit in.
-Any number quoted elsewhere in this repository — `README.md` included — is quoted *from here*.
+`make test-c` writes `build/worst_errors.txt`; `abs` and `rel` say which kind of error
+the harness measured for each row of the table below.
 
 | C field | worst error | band | worst at |
 | --- | --- | --- | --- |

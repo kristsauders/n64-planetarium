@@ -27,8 +27,8 @@ check itself:
     is the packed blob itself and ``rom/build/rom.dfs`` carries it byte for byte exactly
     once — the bytes ``dfs_open("constellations.bin")`` will hand the loader; this build
     gate skips when the N64 toolchain (``N64_INST``) is not installed;
-*   README.md's format section states the same counts this file derives from the GeoJSON,
-    so the documented numbers and the packed blob cannot drift apart silently.
+*   docs/DEVELOPING.md's format section states the same counts this file derives from the
+    GeoJSON, so the documented numbers and the packed blob cannot drift apart silently.
 
 Counts are never written by hand: every expected feature, line, point and segment count
 here is counted from ``data/constellations/constellations.lines.json`` through this file's
@@ -55,7 +55,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
 TOOLS = ROOT / "tools"
 CONSTELLATIONS_PATH = ROOT / "data" / "constellations" / "constellations.lines.json"
-README_PATH = ROOT / "README.md"
+DEVELOPING_PATH = ROOT / "docs" / "DEVELOPING.md"
 
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
@@ -139,8 +139,8 @@ class Census:
 def _refusal(ra1: float, dec1: float, ra2: float, dec2: float) -> str | None:
     """Why this consecutive pair cannot become a record, following the documented rules.
 
-    Written from the rules README.md's format section states, not by calling the packer, so
-    a packer that changed its skip rules shows up as a disagreement here.
+    Written from the rules docs/DEVELOPING.md's format section states, not by calling the
+    packer, so a packer that changed its skip rules shows up as a disagreement here.
     """
     for value in (ra1, dec1, ra2, dec2):
         if not math.isfinite(value):
@@ -989,14 +989,17 @@ def test_make_rom_ships_the_packed_bytes_inside_the_filesystem_image(packed) -> 
 
 
 # ---------------------------------------------------------------------------
-# README.md's format section quotes the file's own counts
+# docs/DEVELOPING.md's format section quotes the file's own counts
 # ---------------------------------------------------------------------------
 
 
-def test_readme_constellations_counts_are_the_committed_files_counts(census) -> None:
-    """The counts README.md states for the stick figures are the census's, not hand-written."""
-    readme = README_PATH.read_text(encoding="utf-8")
-    _, _, rest = readme.partition("## constellations.bin format")
+def test_developing_constellations_counts_are_the_committed_files_counts(census) -> None:
+    """The counts docs/DEVELOPING.md states for the stick figures are the census's.
+
+    They are counted from the committed GeoJSON, never hand-written.
+    """
+    developing = DEVELOPING_PATH.read_text(encoding="utf-8")
+    _, _, rest = developing.partition("## constellations.bin format")
     section, _, _ = rest.partition("\n## ")
     flat = " ".join(section.split())
     skipped = census.skipped_non_finite + census.skipped_out_of_range + census.skipped_zero_length
@@ -1005,7 +1008,9 @@ def test_readme_constellations_counts_are_the_committed_files_counts(census) -> 
         f"and {census.kept} segments ({skipped} skipped), i.e. an "
         f"{pack.HEADER_SIZE + census.kept * pack.RECORD_SIZE}-byte file"
     )
-    assert expected in flat, "README.md's constellations counts are not the committed file's"
+    assert expected in flat, (
+        "docs/DEVELOPING.md's constellations counts are not the committed file's"
+    )
     assert pack.MAGIC.decode("ascii") in flat
     assert f"{pack.HEADER_SIZE}-byte header" in flat
     assert f"{pack.RECORD_SIZE}-byte records" in flat

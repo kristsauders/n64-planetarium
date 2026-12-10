@@ -1,0 +1,142 @@
+schema_version: 1
+ticket_id: N64P-19
+artifact: interview
+status: approved
+generated_by:
+  winner_model: local/strata-flashnext
+  generated_at: '2026-12-09T23:20:16.293Z'
+  canonicalization: server_normalized
+questions:
+  - id: Q01
+    phase: Foundation
+    prompt: >-
+      Should docs/HARDWARE.md remain a standalone expanded real-console section covering flash cart, UNFLoader, and RTC
+      expectations, or should it be folded into README.md and the separate file removed?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: standalone
+        label: Keep docs/HARDWARE.md standalone and expand it for real-console use
+      - id: fold_readme
+        label: Fold hardware guidance into README.md and remove docs/HARDWARE.md
+      - id: fold_developing
+        label: Fold hardware guidance into docs/DEVELOPING.md and remove docs/HARDWARE.md
+    answer:
+      skipped: false
+      selected_option_ids:
+        - standalone
+      free_text: >-
+        Keep docs/HARDWARE.md standalone and expand it for real-console use. PLAN.md treats real-hardware operation
+        (EverDrive 64 X7 + Expansion Pak) as a first-class target, and HARDWARE.md already holds the 2026-12-02
+        EverDrive 64 report, so it is the natural home for flash-cart / UNFLoader / RTC guidance and any future hardware
+        reports. Fill it from PLAN.md, the existing report, and verified real-console facts (do not invent specifics);
+        keep README.md at ~250 lines with a short 'run on real console' section that links here. Folding into README
+        would bloat it past the target or force cutting content the ticket wants kept; folding into DEVELOPING.md
+        misplaces user-facing hardware guidance in a dev-targets doc.
+      answered_by: user
+      answered_at: '2026-12-09T23:14:13.936Z'
+  - id: Q02
+    phase: Structure
+    prompt: >-
+      For docs/DECISIONS.md, should each ticket section include only top-level 'Decision:' items from
+      docs/specs/<ID>-prd.yaml, or also nested decisions and decisions recorded in companion spec files such as
+      docs/specs/N64P-9-measurements.md?
+    source: compiled
+    follow_up_round: null
+    answer_type: single_choice
+    options:
+      - id: top_level_only
+        label: Include only top-level Decision items from each PRD
+      - id: top_level_nested
+        label: Include top-level Decision items and nested Decision items from each PRD
+      - id: top_level_companion
+        label: Include top-level Decision items and decisions from companion spec files
+      - id: all_decisions
+        label: Include top-level, nested, and companion spec file decisions
+    answer:
+      skipped: false
+      selected_option_ids:
+        - all_decisions
+      free_text: >-
+        Include top-level, nested, and companion spec file decisions. The existing DECISIONS.md sections already list
+        every Decision: item from each PRD including epic implementation_steps decisions, so nested inclusion is the
+        established convention. Companion decisions matter: N64P-9's most consequential outcomes (EPIC-2/EPIC-3 stay
+        live, EPIC-3 skipped, no harness recalibration, README attribution correction) are recorded only in
+        docs/specs/N64P-9-measurements.md, so excluding them would leave real gaps in the 'readable history of
+        decisions' that is this ticket's goal. DECISIONS.md is a linked history doc, not the README, so its length is
+        acceptable; quote companion Decision headings/bullets verbatim but keep it to the decisions, not whole
+        measurement bodies. Tickets without a PRD (N64P-1/N64P-2/DEMO-1) still get the one-line summary per the ticket.
+      answered_by: user
+      answered_at: '2026-12-09T23:14:13.936Z'
+  - id: FINAL
+    phase: Assembly
+    prompt: >-
+      Anything else to add before PRD generation? The next step is interview coverage check; coverage check may still
+      create targeted follow-up questions if gaps are found, and there is still an interview approval step before PRD
+      drafting begins.
+    source: final_free_form
+    follow_up_round: null
+    answer_type: free_text
+    options: []
+    answer:
+      skipped: false
+      selected_option_ids: []
+      free_text: >-
+        Nothing to block on; five guardrails for PRD generation. (1) Scope: this is a gardening ticket — docs-only, no
+        behaviour change; make test/cross/smoke must pass identically before and after, and do NOT add new README/docs
+        text-check tests (N64P-18 just removed them). (2) README.md: cut ~1674 lines to ~250 — what the project is,
+        screenshot, controls, build/run/test (emulator and real console), links to docs/; move make-target/gate detail
+        into a new docs/DEVELOPING.md; no volatile numbers (test counts, timings) in README; keep a short real-console
+        section that links to HARDWARE.md. (3) docs/DECISIONS.md already exists with N64P-12/17/18 sections — extend it
+        to every completed ticket in order per the Q02=all_decisions answer (top-level + nested + companion decisions);
+        link it from README.md and docs/specs/README.md. Note the N64P-12 section carries a now-stale Decision line
+        claiming DECISIONS.md does not exist — this ticket creates it, so keep that line verbatim as history but the PRD
+        should acknowledge the supersession rather than let the doc contradict itself. (4) docs/HARDWARE.md: expand
+        standalone per Q01 from PLAN.md, the 2026-12-02 EverDrive 64 report, and verified real-console facts; do not
+        invent UNFLoader/RTC specifics that are not known. (5) docs/ACCURACY.md and docs/MEASUREMENTS.md: trim
+        repetition only, keep them accurate.
+      answered_by: user
+      answered_at: '2026-12-09T23:18:14.934Z'
+follow_up_rounds: []
+summary:
+  goals:
+    - Make project documentation readable without changing runtime behaviour
+    - Reduce README.md to about 250 lines with only stable, user-facing build/run/test information
+    - Create or extend docs/DECISIONS.md as a ticket-ordered decision history
+    - Expand docs/HARDWARE.md as the standalone real-console documentation home
+    - Preserve useful technical detail by moving it into docs/DEVELOPING.md where appropriate
+  constraints:
+    - Docs-only gardening ticket with no behaviour change
+    - make test, make cross, and make smoke must pass before and after with the same behavioural results
+    - Do not add new README or docs text-check tests
+    - README.md must stay near 250 lines and avoid volatile numbers such as test counts or timings
+    - docs/DECISIONS.md should include top-level, nested, and companion-spec decisions where they exist
+    - >-
+      docs/HARDWARE.md should be expanded only from PLAN.md, the existing EverDrive 64 report, and verified real-console
+      facts
+    - docs/ACCURACY.md and docs/MEASUREMENTS.md should be kept accurate and trimmed for repetition only
+  non_goals:
+    - No runtime, rendering, accuracy, or console-behaviour changes
+    - No new documentation text-check tests
+    - No inventing UNFLoader, RTC, or flash-cart specifics that are not already verified
+    - No moving real-console user guidance from docs/HARDWARE.md into README.md or docs/DEVELOPING.md
+    - >-
+      No rewriting historical decision entries to hide older stale statements unless the new PRD explicitly acknowledges
+      supersession
+  final_free_form_answer: >-
+    Nothing to block on; five guardrails for PRD generation. (1) Scope: this is a gardening ticket — docs-only, no
+    behaviour change; make test/cross/smoke must pass identically before and after, and do NOT add new README/docs
+    text-check tests (N64P-18 just removed them). (2) README.md: cut ~1674 lines to ~250 — what the project is,
+    screenshot, controls, build/run/test (emulator and real console), links to docs/; move make-target/gate detail into
+    a new docs/DEVELOPING.md; no volatile numbers (test counts, timings) in README; keep a short real-console section
+    that links to HARDWARE.md. (3) docs/DECISIONS.md already exists with N64P-12/17/18 sections — extend it to every
+    completed ticket in order per the Q02=all_decisions answer (top-level + nested + companion decisions); link it from
+    README.md and docs/specs/README.md. Note the N64P-12 section carries a now-stale Decision line claiming DECISIONS.md
+    does not exist — this ticket creates it, so keep that line verbatim as history but the PRD should acknowledge the
+    supersession rather than let the doc contradict itself. (4) docs/HARDWARE.md: expand standalone per Q01 from
+    PLAN.md, the 2026-12-02 EverDrive 64 report, and verified real-console facts; do not invent UNFLoader/RTC specifics
+    that are not known. (5) docs/ACCURACY.md and docs/MEASUREMENTS.md: trim repetition only, keep them accurate.
+approval:
+  approved_by: user
+  approved_at: '2026-12-09T23:39:01.132Z'
