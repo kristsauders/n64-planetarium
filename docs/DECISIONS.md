@@ -1,5 +1,163 @@
 # Decisions recorded from the approved ticket specs (docs/specs/).
 
+One section per completed ticket, in ticket order. Bullets quote the 'Decision:' items of
+docs/specs/<ID>-prd.yaml verbatim — from the 'Decision:' marker to the end of the
+containing item, wherever the marker appears (top-level technical-requirement items,
+decisions nested in epic and user-story trees, and decisions recorded under risks),
+including items wrapped mid-sentence inside block scalars and items the PRD writes as
+quoted scalars; nothing is paraphrased. Companion-spec decisions — both the
+'## Decision:' headings and the inline 'Decision:' paragraphs of
+docs/specs/N64P-9-measurements.md — are quoted verbatim with their ticket, and
+tests/test_spec_records.py checks that none of them is missing or paraphrased.
+
+Tickets with no spec file: N64P-1 and N64P-2 predate the spec convention and carry a
+one-line key-choice summary from docs/PLAN.md Build order steps 1-2; DEMO-1 is named by
+the N64P-19 interview but has no spec file. N64P-14, N64P-15 and N64P-16 have no spec
+file, no commit in the git log and no ticket-tracker entry: nothing records that they
+were completed, so they have no section here.
+
+## N64P-1: Project scaffolding and Python reference sky model with test vectors (build order step 1)
+
+- Key choice (no spec file; docs/PLAN.md Build order step 1): Python reference model for star, sun, moon and planet positions for a given time and place (FN31AL), verified against Skyfield/DE421 and emitting the test vectors every later step checks against.
+
+## N64P-2: Portable single-precision C sky core with host unit tests (build order step 2)
+
+- Key choice (no spec file; docs/PLAN.md Build order step 2): single-precision C port of the sky core, checked against the committed float32 test vectors on the host and in ares.
+
+## N64P-3: First ROM: packed star catalog and a pannable star field
+
+- Decision: copy the draw and text pattern of /opt/libdragon-src/examples/savedoodle/savedoodle.c
+- Decision: extend test-c to compile src/render/ units plus tests/c/render_main.c into a second harness, keeping the frozen target names unchanged
+- Decision: sky maths computed once at startup into a static alt/az+magnitude array; per frame only re-projects and draws
+- Decision: stars.bin is a 16-byte header (4-byte magic 'N64P', uint16 version 1, uint16 record_size 16, uint32 record_count, uint32 cutoff_bits IEEE754 float32 of 6.5) followed by fixed 16-byte little-endian records: float32 ra_hours, float32 dec_degrees, float32 vmag, float32 bv
+- Decision: blank BSC5 B-V encoded as quiet float32 NaN (0x7FC00000); detectable later, never read by ROM in part 1
+- Decision: record_size in the header lets the ROM validate its expected struct size matches the file; record count derived from data, never hand-written
+- Decision: stars.bin read into a single static array sized by header record_count; no dynamic allocation in the frame loop
+- Decision: root Makefile gains a rom target delegating to rom/Makefile after generating the packed catalog; rom is excluded from test and documented in README.md and tests/test_readme.py
+
+## N64P-4: Emulator smoke test (ares screenshot) and hardware fixes
+
+- Decision: smoke gets its own target list in tests/test_make_gate.py (e.g. SMOKE_TARGETS) with its own assertions (.PHONY, not a prerequisite of test, ROM build only via make -C rom), because make -n smoke legitimately recurses into rom/Makefile.
+- Decision: the ares window is located in xwininfo -root -tree by its title, which ares sets to the ROM FILE's basename without extension (operator observed "rom" for rom/rom.z64), not the N64_ROM_TITLE header; skip the 10x10 helper window that ares also creates (class "ares").
+- Decision: the crop to the emulated picture uses the window geometry xwininfo reports (menu bar and status bar excluded) rather than hardcoded pixel offsets, so window-chrome changes do not break the capture. ares scales the picture (observed window 768x622 incl. ~22 px menu bar and ~24 px status bar, i.e. a ~768x576 picture, 2.4x), so after cropping, scale back to 320x240 with a point filter (convert -filter point -resize 320x240!) and derive the picture bounds by measuring, e.g. trimming the chrome rows, rather than assuming 2.4x.
+- Decision: any change to DEPTH_16_BPP, the buffer count or the FILTERS options is allowed only if diagnosis proves it is the cause (Q02), and must be recorded as a Decision item naming docs/specs/N64P-3-prd.yaml as the spec it departs from.
+- Decision: MIN_LIT_PIXELS is calibrated from the host pipeline harness tests/c/pipeline_main.c (which reports pipeline drawn for the fixed instant 2026-11-29T03:00:00Z and opening view azimuth 180 / altitude 30) as roughly 50% of the expected lit-pixel count (CFU1); LIT_LUMINANCE_MIN is set below STARS_GREY_MIN (96 in rom/main.c) to tolerate capture scaling; MAX_NONBLACK_FRACTION sits above the expected drawn-star pixel-area fraction; each derivation is written next to the constant.
+- Decision: checker exit code 1 means the image failed a threshold; exit code 2 means the environment was unusable (missing tool, unreadable image), matching the Makefile's existing gate convention.
+- Decision: named timing constants SMOKE_WAIT_SECONDS = 20, SMOKE_WINDOW_TIMEOUT_SECONDS = 30, SMOKE_TIMEOUT_SECONDS = 90, with the whole run bounded by 90 s (Q04).
+- Decision: the debug scaffolding (debug_init_emulog plus a small fixed set of debugf stage lines) stays in rom/main.c permanently rather than being removed after the fix, because later tickets need emulator-visible logs.
+- Decision: this ticket departs from N64P-3's recorded 'no emulator installed; correctness rests on make test and make rom' constraint: ares is now present and make smoke is a real gate.
+- Decision: if ares does not forward debug_init_emulog output, fall back to rdpq_debug_start() / rdpq_debug_log_msg() as in examples/rdpqdemo.c; diagnosis stays log-driven either way.
+
+## N64P-5: Coloured stars and constellation lines (build order step 4, part 1)
+
+- Decision: no new make targets; constellations.bin is staged by the existing rom and smoke recipes alongside pack_catalog.py, and removed by clean.
+- Decision: clipping and segment projection live in src/render/starfield.c/h next to starfield_project_vector, so the host harnesses can link them without libdragon headers.
+- Decision: each segment is one thin quad built from two rdpq_triangle calls (TRIFMT_FILL under rdpq_set_mode_standard with rdpq_mode_combiner(RDPQ_COMBINER_FLAT) and rdpq_set_prim_color), restoring rdpq_set_mode_fill before draw_stars to preserve the frame-loop token order pinned by tests/test_rom_source.py.
+- Decision: frame-loop token order extended to rdpq_attach_clear, rdpq_set_mode_standard + draw_constellations() + rdpq_set_mode_fill, draw_stars(), rdpq_text_printf, rdpq_detach_show; tests/test_rom_source.py's existing assertions (rdpq_attach_clear before rdpq_set_mode_fill before draw_stars() before rdpq_text_printf before rdpq_detach_show) remain green because the new tokens are inserted between rdpq_attach_clear and rdpq_set_mode_fill.
+- Decision: whole-segment skipping only for endpoints that are culled (behind the view) or below the horizon; partial horizon clipping is not implemented. A segment with one or both ends off-screen but in front of the view is still drawn and the RDP scissor clips it at the screen edge, so lines run off the edge instead of vanishing when a star nears it. Guard against fixed-point overflow in rdpq_triangle: draw only if both projected ends lie within a guard band (e.g. -1000..1320 x, -1000..1240 y; name the constant), otherwise skip.
+- Decision: joypad button handling (joypad_get_buttons_pressed) is entirely new code in rom/main.c; existing joypad calls at :765/791/801-802 cover stick panning only. joypad_get_buttons_pressed(JOYPAD_PORT_1) (joypad.h:563) returns joypad_buttons_t whose c_down bitfield (:208) is true only on the frame the button transitions from released to pressed, giving automatic edge detection without manual prev-state tracking.
+- Decision: magic is b'N64C' and format version 1, mirroring stars.bin's b'N64P' conventions (header validated on load, deterministic output, --check drift gate).
+- Decision: endpoints stay J2000 degrees on disk; the ROM converts RA degrees to hours (degrees/15.0) and calls sky_precess once per endpoint at startup, exactly like the stars.
+- Decision: no star-catalog lookup for endpoints; the lines are coordinates, so packed endpoints are drawn as given.
+- Decision: measured total_ms with lines on and with lines off is reported in README.md, copied from the same stage table format as the N64P-9 measurements.
+- Decision: line colour RGBA32(56, 68, 96, 255) — Rec.601 luma ≈ 67, below STARS_GREY_MIN 96 (dimmer than faintest star) and above BLACK_LUMINANCE_MAX 32; bright enough to read on a CRT over composite. Named as #define STARS_LINE_R 56, STARS_LINE_G 68, STARS_LINE_B 96 in rom/main.c
+- Decision: source_interview.content_sha256 is left populated from the winning draft; LoopTroop should confirm it matches the interview artifact hash at merge.
+
+## N64P-6: Sun, Moon, planets and labels (build order step 4, part 2)
+
+- Decision: label placement and culling helpers go into src/render/starfield.c/h next to the existing projection, so the ROM and the host harness compile the same unit and rom/Makefile's src list and the Makefile harness source lists do not change.
+- Decision: a new draw_bodies() fill-mode stage is inserted after draw_stars() and a new draw_labels() text stage before the frame-time readout printf; tests/test_rom_source.py's frame-loop token-order gate is extended in the same change to name them.
+- Decision: the C-up label tiers (all, bodies-only, none) and the existing C-down line toggle (g_lines_on) are independent. Constellation name text in the all-labels tier is shown whether or not stick figures are toggled on; the none label tier hides text labels only and never changes g_lines_on or draw_constellations(); markers are drawn in every label tier regardless of either toggle.
+- Decision: src/sky/ is untouched; sky.h already provides every needed entry point and no new library files are added.
+- Decision: constellation anchors are the spherical mean of that feature's committed endpoints, generated from data/constellations/constellations.lines.json by the host oracle and cross-checked against the committed table, so no coordinate is typed from memory.
+- Decision: every star-name table row has vmag < 2.5 which is inside the magnitude-6.5 cut (DEFAULT_LIMIT_MAG) that pack_catalog applies, so every named star is guaranteed to be a drawn star; no runtime fallback path is needed.
+- Decision: label rectangles are computed from character count times a named glyph advance and height constant declared in src/render/starfield.h rather than from rdpq_textmetrics_t, so host tests reproduce them without libdragon.
+- Decision: the N64P-9 stage timing lines (cpu, proj, rdp, text, total) keep their current format; the bodies and labels land in the existing cpu and text stages rather than adding a sixth stage.
+- Decision: labels off (tier none) reproduce the pre-ticket frame exactly; body markers are unaffected by the label mode.
+- Decision: any smoke lit-pixel or non-black fraction shift caused by markers and labels is recorded as a Decision with a measurement, not absorbed silently.
+- Decision: label tables are compile-time static arrays, so a missing name has no runtime path; the gates catch it instead.
+- Decision: tests/test_rom_source.py's stage debugf count assertion is extended in the same change to accept the new bodies and label startup counts rather than leaving the startup stage unlogged.
+- Decision: source_interview.content_sha256 is left as provided; LoopTroop fills it if it must be recomputed.
+- Decision: Sun is the largest marker (yellow), Moon second (pale grey), Jupiter and Saturn medium (orange, pale gold), Mercury/Venus/Mars smaller (grey, cream, red-orange) - the ticket fixes only 'distinct', exact values recorded here.
+- Decision: every row with vmag < 2.5 is inside the magnitude-6.5 cut (DEFAULT_LIMIT_MAG) that pack_catalog applies, so every named star is guaranteed to appear in stars.bin and be drawn; a row not in the packed set is a test failure.
+- Decision: the chosen list is curated deterministically - the brightest BSC5 stars with widely known proper names under magnitude 2.5, exactly 25 rows, preferring stars the ROM already renders. The curated anchor set is the HRs the repo already commits in tests: tests/test_oracle_stars.py STAR_SAMPLE (472 Achernar, 1017 Mirfak, 1325 Bekda, 1457 Aldebaran, 1708 Capella, 1713 Rigel, 2061 Betelgeuse, 2326 Canopus, 2491 Sirius, 2943 Procyon, 2990 Pollux, 3982 Regulus, 4905 Alkaid, 5056 Spica, 5340 Arcturus, 5459 Rigil Kentaurus, 6134 Antares, 6527 Shaula, 7001 Vega, 7557 Altair) plus tests/test_vectors.py MANDATORY_HRS (424 Polaris). The implementer's generator completes the set to exactly 25 by (vmag, hr) order using the catalog, and both the generator and its 25-row output are committed so the gate asserts against a concrete committed list, not 'about 25'.
+- Decision: constellations.bin and tools/pack_constellations.py stay untouched, so names and anchors live in the committed C table and tests/test_constellation_pack.py's no-names-in-the-blob rule stays green.
+- Decision: the reserved rectangle is x < 120 and y < 42, covering the readout printed at (8, 12) and both fail() lines at (8, 12) and (8, 28); a label whose anchor falls in it is skipped.
+- Decision: label rectangles use a named glyph advance constant (pixels per character) and a named glyph height constant in src/render/starfield.h; the collision check is character-count multiplication, host-testable without libdragon.
+
+## N64P-7: Real time and a 'what's up tonight' mode (build order step 4, part 3)
+
+- Decision: the conversion lands in a new portable unit src/sky/localtime.c declared in src/sky/sky.h, so the ROM and the host harness compile the same unit; tests/test_c_source_rules.py's SOURCE_FILES and root Makefile's SKY_SRCS are extended in the same change (both are named as modification targets for this ticket)
+- Decision: the tonight-list building (gathering, altitude gate, 10-star cap, altitude sort, compass naming, aim-to-view) lands in src/render/starfield.c/h beside starfield_apply_view, following N64P-6's Decision that render helpers live there
+- Decision: RTC polling runs once per second and marks the sky dirty only when the whole-minute local time changes, so a recompute happens at most once a minute plus once per user edit, never per frame
+- Decision: the RTC reading is taken as wall-calendar fields (time(NULL) plus gmtime under libdragon's newlib hooks), per the ticket's 'treat the RTC as local time' rule; libdragon's deprecated rtc_get/rtc_set are not used
+- Decision: rom/Makefile adds a UTC_OFFSET command-line knob with a stamp file (same pattern as LINES and SIMULATED_PAN_FRAMES), feeding -DSKY_UTC_OFFSET_DEFAULT into main.c; the set-time screen overrides it for the session in RAM
+- Decision: ties break by table order then name
+- Decision: compass naming is 8-point with each entry in the nearest 45-degree bucket, measured from north through east to match the azimuth convention sky_altaz_from_equatorial documents (confirm against sky.h RANGE comments while implementing)
+- Decision: recompute is bounded to at most once per RTC-minute plus once per set-time or offset edit; the stage debugf line reports the recompute and the applied instant so a make rom run can be checked
+- Decision: any lit-pixel or non-black-fraction shift in build/smoke.png caused by the new on-screen text is measured and recorded in README.md as a Decision, following N64P-6's rule, rather than absorbed by loosening tools/check_screenshot.py thresholds
+- Decision: source_interview.content_sha256 is left empty because this drafting agent has no hashing tool; LoopTroop fills it (N64P-13 precedent)
+- Decision: the new host C harness tests/c/utc_main.c is compiled and run by a new tests/test_sky_utc_c.py in the tests/test_sky_twilight_c.py shape (pytest-side compile with HOST_CFLAGS), while src/sky/localtime.c is added to SKY_SRCS so make test-c and make cross also compile it and its entry points are added to build/mips_stub.c
+- Decision: reference rows (DST transition instants for 2026-2030, local/UTC pairs, tonight-list ordering rows) are emitted by tools/generate_vectors.py into tests/vectors/ so make vectors-check holds them
+
+## N64P-8: Time flow, twilight and moon phases
+
+- Decision: the twilight colour ramp, per-star fade curve and moon phase drawing maths land in src/render/starfield.c/h beside starfield_magnitude_scale, following N64P-7's Decision that render helpers live there; plain float32 C99, no libdragon include, trig only through the sky_ wrappers, as tests/test_render_starfield_c.py's source scan enforces.
+- Decision: star unit vectors stay precomputed once; while speed > 1x each frame rotates them around the north celestial pole axis (fixed at altitude = observer latitude, azimuth north) by the sidereal angle since they were frozen and re-projects through the cached basis, so no star position entry point runs per frame.
+- Decision: Sun, Moon, planets, twilight altitude and moon phase recompute at most every 15 frames (4 Hz) while time runs; at 1x the N64P-7 minute-stamp plus 60-frame sky_clock_poll path is unchanged.
+- Decision: sky_clock_poll's RTC application is suspended while speed > 1x or the instant is scrubbed, so the poll never fights a scrubbed instant; L+R re-anchors to the live source and resumes it.
+- Decision: the 4-step ladder {1, 60, 600, 3600} and its step/clamp logic live in src/sky/time.c so host tests cover the speed steps; rom/main.c holds only the index.
+- Decision: rom/Makefile gains a TIME_SPEED knob (rung index 0..3, default 0 = 1x) with a stamp file, mirroring LINES and UTC_OFFSET, so make smoke TIME_SPEED=<rung> measures a running frame.
+- Decision: the JD-to-calendar readout helper is sky_local_time_from_jd(double jd, float base_offset_hours, struct sky_local_time *out) in src/sky/localtime.c, reusing that file's 2026-2030 DST rules instead of new civil-day arithmetic in time.c; localtime.c already owns those rules in the local-to-JD direction.
+- Decision: the fade window maps vmag linearly into the sun-altitude band -18 deg to -0.8333 deg: the faintest star (vmag 6.5) fades over [-18, -12] (astronomical to nautical), the brightest (vmag 0) over [-6, -0.8333] (civil to day), the factor linear 1 to 0 inside the window and clamped outside, so faint stars vanish first.
+- Decision: the night rung colour is pure black (0,0,0), so the fixed deep-night smoke frame's background stays unchanged (interview Q03).
+- Decision: the bright limb is the limb facing the sun, derived from the Sun-Moon position angle computed at the 4 Hz recompute; waxing and waning quarters light the correct side.
+- Decision: the work this ticket adds per frame (sidereal rotation fused into projection, twilight colour, per-star fade scaling, moon phase strips, amortised 4 Hz recompute) is measured with a new stage tick field and must stay at or under 156,250 ticks per frame, one fifth of the 781,250-tick 60 fps budget; the 781,250/1,562,500 gates are not re-derived.
+- Decision: source_interview.content_sha256 carries the winning interview record's hash as supplied to this session; LoopTroop must keep it matching when the record is copied into docs/specs/ (N64P-7 and N64P-10 precedent).
+- Decision: this ticket's done criterion is scoped to no-new-gate-failures -- make rom and make smoke pass and make test introduces no failure beyond the two pre-existing N64P-9 frame-cost tests in tests/test_n64p9_frame_cost.py -- because interview CFU1 leaves the frame overrun to the follow-up optimisation ticket and a fully green make test would contradict that deferral.
+
+## N64P-9: 60 fps star field: measure and cut per-frame cost
+
+- Decision: from interview Q01; ares stops emulated time while the host is busy, so its readout is not a CPU measurement.
+- Decision: brightness quantisation, if needed, uses <= 8 grey levels spanning STARS_GREY_MIN..STARS_GREY_MAX (rom/main.c:105-106); starfield_magnitude_scale's 1..3 px size mapping stays unchanged.
+- Decision: a named measurements file sits beside the interview/PRD copies because docs/specs/README.md names only those two and the ticket requires recording in docs/specs.
+- Decision: add a rom/Makefile define (SIMULATED_PAN_FRAMES) that feeds starfield_apply_view a fixed azimuth/altitude delta for N frames; default 0 (off).
+- Decision: a named `N64P-9-measurements.md` sits beside the `N64P-9-interview.yaml` / `N64P-9-prd.yaml` copies because docs/specs/README.md names only those two per ticket, and N64P-9's PRD (EPIC-1, last implementation step) requires the before numbers to be recorded in docs/specs.
+- Decision: EPIC-2 / EPIC-3 stay live (tick total is over 16.7 ms, so the skip does NOT apply)
+- Decision: the rebuilt-frame projection was the part over budget, and the cache takes it out of the idle frame
+- Decision: EPIC-3 (grey-level batching) is SKIPPED — per-star rdpq_set_fill_color is not a top stage cost
+- Decision: EPIC-3 / US-5 ("Conditional fill-colour batching") is not taken. The per-star `rdpq_set_fill_color` in `draw_stars` (rom/main.c:743), the grey map `grey_level` (rom/main.c:622) and `starfield_magnitude_scale` stay exactly as they are; no grey quantisation or level-sort is added to the draw table, and `tools/check_screenshot.py` is **not** recalibrated because nothing that is drawn changes. This satisfies the bead's skip branch and stays consistent with interview Q02 (opt3, "Otherwise keep the existing mapping") and Q03 (quantise only if still over budget after the projection optimizations).
+- Decision: no harness or smoke recalibration after the EPIC-3 skip — the quantisation criteria lapsed
+- Decision: the harness-and-calibration bead takes its update branch **not at all**, because the quantisation it was conditioned on never ran: the Decision above left the grey ramp, the draw order and the draw calls exactly as they were. Its expectations were therefore re-derived from the harness output rather than edited, and every number they name is still the number the harness prints:
+- Decision: the README lavapipe attribution is CORRECTED — the ROM owned the ~115 ms
+- Decision: the paragraph README.md carried ("under lavapipe the ROM presents far slower than the 60 Hz target ... the software Vulkan device spending ~159 ms compiling its compute shaders, not the frame budget of `rom/main.c`") is **not confirmed** by the tick evidence; it is corrected. The ~115–172 ms belonged to the **ROM's own projection maths**, not to lavapipe.
+- Decision: the acceptance metric is the emulated tick total; 16.7 ms is met at rest, not on a rebuilt frame
+- Decision: Done for this ticket is gated on the **emulated tick total** (`total_ticks`, host-independent COP0 `COUNT`), per interview Q01 and the PRD anti-pattern; the ares wall-clock `delta_ms` is reported only and gates nothing. Budgets in ticks: 60 fps = `TICKS_PER_SECOND / 60` = 781,250 ticks (16.7 ms); the 30 fps fallback interview Q03 and the PRD accept (docs/specs/N64P-9-interview.yaml:64-65, docs/specs/N64P-9-prd.yaml:115) = 1,562,500 ticks (33.3 ms).
+- Decision: the review covers only the hand-written diff, `git diff 9ba70197..HEAD` with `tests/vectors/**`, `data/**`, `build/**`, `rom/filesystem/stars.bin` and the PRD/interview YAML excluded: **14 files, 4454 insertions, 76 deletions** — over one reviewer call's practical span, so it was split per area, one call at a time.
+- **Decision: the lines-on moving frame is over both the 60 fps budget and the 30 fps fallback, and it is not hidden.** Against `TICKS_PER_SECOND / 60` = 781250 ticks and `TICKS_PER_SECOND / 30` = 1562500 ticks: the lines-on opening view (548729 ticks, 11.7 ms) and the lines-on frame at rest after the pan (568643, 12.1 ms) are under 781250; the lines-on frame that rebuilds the projection (1692504, 36.2 ms) is 911254 ticks over 781250 and 130004 ticks over 1562500. The limiting stage is the projection rebuild (1095892 .. 1121689 ticks, 23 ms — over 781250 on its own), which is the same limiter N64P-9 named above; the line stage adds 269061 / 287111 / 294091 ticks (5.7 .. 6.3 ms) to the `cpu − proj` draw-queue stage at the opening view, after the pan and on a moving frame, and that is what carries the moving frame past 1562500 as well. It adds no projection cost of its own any more: with `cf25bc2` in place the same window projects 1117236 ticks with the lines against 812157 without, the 743 cached segment re-projections being the difference. With the lines off the same moving frame is 1079084 ticks (23.0 ms): over 16.7 ms, inside the 30 fps fallback. No star, segment or line stage was dropped or thinned to produce these numbers, and the shipping default stays `LINES=1`.
+- Decision: N64P-5 final review — what was reviewed, what the reviews asked for, what is fixed and what stays open
+
+## N64P-10: Round, gently coloured stars
+
+- Decision: stacked rdpq_fill_rectangle strips are the default disc shape (cheapest, no TMEM/sprite-upload state); rdpq_sprite_upload/rdpq_sprite_blit from rdpq_sprite.h is only adopted if a make smoke tick measurement shows a per-size sprite is measurably cheaper. No invented APIs.
+- Decision: use the Mitchell Charbonneau 2015 cubic B-V to RGB approximation as the documented base mapping (cited in src/render/starfield.h); coefficients are derived and verified by host tests, not taken from memory.
+- Decision: boost chroma by scaling each channel's deviation from the mean by a fixed factor (target ~1.5, validated by host tests); the factor is a named constant so both limits are assertable.
+- Decision: source_interview.content_sha256 is carried from the winning draft's interview record; LoopTroop supplies the real hash when the artifact is recorded in docs/specs/.
+
+## N64P-11: Horizon, compass labels and info panel
+
+- Decision: STARFIELD_TITLE_SAFE_MARGIN_X (32.0f) and STARFIELD_TITLE_SAFE_MARGIN_Y (24.0f) declared in src/render/starfield.h; all text this ticket adds or moves is checked against the resulting 32..288 x 24..216 rectangle in baseline terms, accounting for the loaded font's glyph height.
+- Decision: reserved readout rectangle is recomputed from the new font metrics. STARFIELD_LABEL_RESERVED_MAX_X / STARFIELD_LABEL_RESERVED_MAX_Y (currently 120.0f / 42.0f) move with the readout to its new title-safe position, because label_rectangle_over_readout (rom/main.c:3537) culls labels against it.
+- Decision: panel format is two printf lines: "%.1f ms" for frame time and "%s %03d / %02d" for direction (compass name, three-digit azimuth, integer altitude), matching the ticket's 'S 180 / 30' example.
+- Decision: N64P-11 reports its own added ticks against the existing 156,250-tick added-work budget used in README.md's N64P-8 table, and must not increase the pre-existing at-rest overrun (worst added_ticks 788,443 against the 781,250 budget recorded at README.md:830).
+- Decision: the loaded font's texture size in bytes and the chosen mkfont point size are recorded in README.md alongside the frame-time table.
+- Decision: fill below the horizon with rdpq_fill_rectangle scanline quads at RGBA32(8, 10, 16, 255) (luminance about 10), so the checker sees black
+- Decision: draw the horizon itself with N64P-5's two-triangle thin quad at the existing STARS_LINE_R/G/B band (luminance about 67, dimmer than the faintest star) at 1 px width
+- Decision: compass labels keep STARS_FONT_ID (the 8x8 debug mono) because the ticket says to use the existing text drawing and this leaves N64P-6/N64P-13's pinned label placements and clearance maths untouched; the larger font is reserved for the readout and panel
+- Decision: build with $(N64_MKFONT) using --charset data/fonts/panel-charset.txt -s 16 --outline 1 --compress 0, mirroring /opt/libdragon-src/src/rdpq/mkfontbuiltin.sh's flag set, so the texture stays small and the height is about 2x the 8 px debug font
+- Decision: implement the formatter in src/render/starfield.c (compass name plus 3-digit azimuth plus integer altitude) so the string is host-testable rather than only formatted on console
+- Decision: measure with the D-down panel toggle (hidden versus shown) and compare the layer cost with README.md's recorded N64P-10 baseline, so no new build knob or runtime control is added
+
 ## N64P-12: Zoom
 
 - Decision: the ladder lives in the render layer — starfield.h declares STARFIELD_ZOOM_STEP_COUNT and starfield_fov_degrees(int step); the FOV is a field of struct star_view, not a compile-time constant.
@@ -7,9 +165,16 @@
 - Decision: vertical FOV is 0.75x horizontal at every rung, preserving the 4:3 ratio of STARS_SCREEN_WIDTH/HEIGHT.
 - Decision: STARFIELD_FOV_X_DEGREES / STARFIELD_FOV_Y_DEGREES keep their names and values as rung 0 so N64P-13's pinned regression expectations remain valid; the ladder is a separate table consumed by the basis.
 - Decision: the interview's request to record decisions in docs/DECISIONS.md is superseded — that file does not exist; decisions live in docs/specs/N64P-12-prd.yaml, matching the repo's spec convention.
+  Note (2026-12-10, N64P-19): this supersession is retired — docs/DECISIONS.md now exists and records decisions from all completed tickets.
 - Decision: starfield_zoom(struct star_view *view, int delta_steps) clamps fov_degrees to the nearest ladder rung in the render layer, keeping FOV knowledge out of rom/main.c (Draft 1 pattern); rom/main.c calls it with +1 or -1 per press and checks the return value for a no-op.
 - Decision: starfield_pan_scale(float fov_degrees) -> float returns fov_degrees / 90.0f (exactly 1.0 at rung 0); rom/main.c reads the factor from this accessor rather than computing the ratio inline, keeping the FOV-to-rate mapping in the render layer.
 - Decision: extend tests/test_render_harness_c.py with a rung oracle rather than adding a per-ticket copy; model on tests/test_horizon_harness_c.py (constants read from starfield.h, perturbation checks).
+
+## N64P-13: Render-layer independent review
+
+- Decision: fixes stay inside src/render/ and the render-layer callers in rom/main.c; src/sky, the packing tools and the harness build layout are not restructured
+- Decision: the wall time is measured around the single subagent call with a host clock and written into the review doc; it is reported, never a gate
+- Decision: source_interview.content_sha256 is left empty because this agent has no hashing tool; LoopTroop fills it from the canonical interview artifact
 
 ## N64P-17: Emulator gate: reference screenshots for fixed scenes
 
@@ -30,6 +195,7 @@
 - Decision (amends the checker-thresholds scope note): scene 3's near-horizon view cannot satisfy the global hue minimums, so tools/check_screenshot.py gains an optional --scene flag and a SCENE_PROFILES table whose scene-3 entry lowers the two hue minimums to 50 blue-white and 80 orange-red — about half the 97 and 164 the horizon view measured, in the same half-the-measured-count convention the global minimums use. No altitude of the horizon view satisfies the global minimums and mostly_black_sky together (measured at altitudes 2, 6, 7, 8 and 12: the hue minima fail at 2 and 6, the non-black ceiling fails at 7, 8 and 12), and the PRD bars both changing the global thresholds and giving the caller a tuning flag, so the profile is a named constant set selected by scene id rather than a tunable number; scenes 0-2 and any invocation without --scene keep the global minimums byte-for-byte. The flag selects a profile, it does not move a threshold, so docs/specs/N64P-4-interview.yaml Q04's "thresholds are constants, not flags" still holds and tests/test_screenshot_checker.py's flag pin now names --image, --report and --scene.
 - Decision: the four committed references (tests/references/scene0.png .. scene3.png, 320x240, captured through the gate's own chain and committed as captured) are regenerated only deliberately — never by `make smoke` or any other gate, and never as a side effect of a failing comparison — and every regeneration records its reason here (what changed in the picture, or which measurement moved) with the measured numbers in docs/MEASUREMENTS.md. The shipped baseline is the N64P-17 calibration: 17 captures of the four scenes, largest pairwise AE of 298 at 6% fuzz — the frame-time readout line, the one per-run variable a fixed-source boot has — and the calibrated ceiling SMOKE_MAX_DIFF_PIXELS 1000, derivation in the root Makefile and docs/MEASUREMENTS.md.
 - Decision: the gate's reach is a rule, not a Makefile dependency — any change under rom/ or src/render/ must pass `make smoke` (recorded in AGENTS.md's ares bullet and Rules bullet and in docs/PLAN.md's Done-means line), `smoke` stays out of `test`'s prerequisites, and the per-scene tolerance numbers live in docs/MEASUREMENTS.md only: README.md and AGENTS.md name the mechanism (the references directory, the fuzz and pixel-budget tolerance, the diff image) without the per-scene figures.
+
 ## N64P-18: Gardening: tests (replace source/README-grepping tests, merge per-ticket harnesses)
 
 - Decision: the shared C harnesses remain tests/c/render_main.c (built by RENDER_HARNESS_SOURCES) and tests/c/pipeline_main.c; folded modes are added as argv modes to those mains or to the existing feature mains, because Makefile already links those sets and folded emitters need no new link inputs.
@@ -45,3 +211,39 @@
 - Decision: where a deleted gate's property cannot be observed and is not covered by a build failure or a harness row, it is deleted and listed as 'deleted, not observable' rather than replaced by a new source grep.
 - Decision: this repository contains no record-spec script or in-repo expectation, so no in-repo call site is updated; the LoopTroop-side record-spec expectation is adjusted there.
 - Decision: the ~65K-line figure quoted by the ticket is re-measured by the recorded command rather than copied from the ticket.
+
+## N64P-19: Gardening: docs and decision history (short README, DECISIONS.md)
+
+- Decision: README keeps the docs/screenshot.png link but its caption loses the '16.7 ms per frame' figure, which is volatile under this ticket's rule.
+- Decision: the stars.bin and constellations.bin format sections move to docs/DEVELOPING.md under a 'Data formats' heading, because the ticket names DEVELOPING.md as the single destination for moved detail.
+- Decision: docs/specs/README.md's ticket table is the authoritative list of tickets with approved specs (N64P-3,4,5,6,7,8,9,10,11,12,13,17,18); N64P-1 and N64P-2 predate the spec convention and are summarised from docs/PLAN.md Build order steps 1-2.
+- Decision: README.md lines 26-31 (an inline 'Decision:' paragraph about N64P-7 recompute gating) move into the DECISIONS.md N64P-7 section; README is not a decision log.
+- Decision: README line 58's claim that 'every number and table in it is pinned by a test' is deleted, because N64P-18 removed most README-grepping tests that made it true; test_make_gate.py still checks make target names but the broad claim is stale.
+- Decision: N64P-11's PRD asked that font texture facts be written into README.md; this ticket instead points README to docs/DEVELOPING.md for the font and mkfont target, a deliberate departure from that earlier request.
+- Decision: source_interview.content_sha256 is carried from the interview approval; the drafting agent has no hashing tool (precedent at docs/specs/N64P-13-prd.yaml).
+- Decision: DEMO-1 is named by the interview's Q02 answer as a PRD-less ticket needing a one-line summary, but it appears in no file under docs/, docs/specs/ or tests/ (confirmed by repository search); its heading and summary come from the ticket tracker, and if the tracker states no key choice the section records that absence rather than inventing one.
+- Decision: amend the exact-content pin so it keeps the verbatim report line, its single occurrence and the no-interpretation ban but no longer forbids additional sections; amend in place, add no parallel test.
+- Decision: docs/HARDWARE.md stays standalone and expands as the real-console home — interview Q01 chose the 'standalone' option over folding hardware guidance into README.md or docs/DEVELOPING.md; it is filled from docs/PLAN.md, the existing 2026-12-02 EverDrive 64 report and verified real-console facts only, with no invented specifics.
+- Decision: the N64P-19 PRD's US-4 wording "Expansion Pak requirement" is departed from — docs/PLAN.md records the Expansion Pak as build-order step 7 upgrades and as "an upgrade, not a requirement" (docs/PLAN.md:16), so docs/HARDWARE.md states it as an upgrade path and not a boot requirement.
+- Decision: the README's star-colour derivation is a deliberate deletion, not a move: the trimmed README keeps a few stable sentences (the B-V tint and the mapping the render layer quotes) and the derivation itself lives in the `src/render/starfield.h` comments beside `starfield_bv_to_rgb`. The sentences name the shipped mapping (Ballesteros 2012 temperature, Helland 2012 RGB) and record that the N64P-10 PRD Decision's Mitchell-Charbonneau 2015 citation publishes no such cubic, per docs/reviews/N64P-10-final-review.md Finding 1, which removed that unverifiable naming from the README.
+- Decision: every README section the rewrite removed has a confirmed destination or a deliberate-deletion note, per the PRD's error-handling rule; the map below was verified by reading each destination file after the deletion.
+  - `## Commands`, `### Gate targets`, `### Console target`, `### Running one test file`, `### Vectors` → docs/DEVELOPING.md ("Build prerequisites", "Gate targets", "Console targets", "Running one test file", "Vectors"), which carries the full recipe lines, the knob and stamp-file rules, the exit-code table and the harness list; it was filled before the README was cut, so the cut deleted copies, not the only record.
+  - `### Emulator smoke test` → the mechanism in docs/DEVELOPING.md ("Console targets") and the README's "Running the ROM → Under ares"; the gate history with the lavapipe-attribution correction in docs/MEASUREMENTS.md ("The emulator smoke gate, as written at N64P-4"); the EverDrive 64 X7 / SD-card / ares loading facts in docs/HARDWARE.md ("Loading a ROM") and the README's "On a real console"; its "what it draws" and catalog-validation paragraphs are summarised in the README's "The sky on screen" and are canonical in `rom/main.c`'s `catalog_load` header checks.
+  - `### Frame time before and after (N64P-9)` and `### Frame time with the lines on and off (N64P-5)` → docs/specs/N64P-9-measurements.md, the canonical home of the full before/after tables and the N64P-5 addendum as docs/MEASUREMENTS.md states; the two derived budget differences the README stated and that file does not repeat are recorded in docs/MEASUREMENTS.md's N64P-4 section.
+  - `### Smoke picture with the bodies and labels (N64P-6)`, `### Smoke picture with the time readout (N64P-7)` and `### Smoke picture with the title-safe readout (N64P-11)` → the matching "as measured at" sections of docs/MEASUREMENTS.md.
+  - `### Time source, controls and the UTC offset knob (N64P-7)` → summarised in the README ("The sky on screen", the Controls table, the `UTC_OFFSET` paragraph of "Running the ROM"); the knob's recipe in docs/DEVELOPING.md ("Console targets"); the boot-resolution detail is canonical in `rom/main.c` and `src/sky/localtime.c`; the recorded decisions are this file's N64P-7 section.
+  - `### Speed ladder, twilight sky and the moon (N64P-8)` → summarised in the README ("The sky on screen", the Controls table's L/R row); its costs in docs/MEASUREMENTS.md ("Frame time per speed rung, as measured at N64P-8" and "The twilight background and the phase-shaded moon, as measured at N64P-8"); the rules are canonical in `rom/main.c`, `src/sky/time.c` and docs/specs/N64P-8-prd.yaml; the recorded decisions are this file's N64P-8 section.
+  - `### Frame time per speed rung (N64P-8)`, `### Smoke picture with the twilight background (N64P-8)` and `### Smoke picture with the phase-shaded moon (N64P-8)` → the two docs/MEASUREMENTS.md sections named above.
+  - `### Frame time with the panel hidden and shown (N64P-11)` → docs/MEASUREMENTS.md ("The panel hidden and shown, as measured at N64P-11"), which holds the panel's tick deltas and the font facts the N64P-11 PRD asked to have recorded (the mkfont point size 16 and the loaded 7,888-byte `DejaVuSansMono.font64`); docs/DEVELOPING.md ("Panel font build") holds the mkfont command and its inputs.
+  - `### Frame time at the widest and narrowest zoom (N64P-12)` → docs/MEASUREMENTS.md ("Frame time at the zoom ladder's extremes, as measured at N64P-12").
+  - `### Measured ticks and hue counts (N64P-10)` → docs/MEASUREMENTS.md ("The star-colour ticks and hue counts, as measured at N64P-10"), which also holds the measured disc census (`disc_stars=99 disc_diameters=1`).
+  - `### The B-V to RGB mapping and its sources` → deliberate deletion, recorded above: the derivation is canonical in the `src/render/starfield.h` comments beside `starfield_bv_to_rgb`.
+  - `### The saturation boost` and `### The disc primitive and its per-size strips` → deliberate deletions: the facts are canonical in code — the chroma-boost constants, the Rec. 601 luma substitution and the B-V clamp range in `src/render/starfield.h`; the per-size disc table, the `STARS_DISC_*` constants and the boot geometry check in `rom/main.c` — and the README's "Star colour" keeps the one-sentence summary and points at `starfield.h`.
+  - `## stars.bin format` and `## constellations.bin format` → docs/DEVELOPING.md's "Data formats", recorded above. Verified there: both 16-byte header field tables, the stars.bin census (8,355 packed records, 238 of them untinted for a blank B-V) and the constellations.bin counts (89 features, 150 lines, 893 points, 743 segments, the 11,904-byte file).
+  - `## Layout` → deliberate deletion: replaced by the README's directory-level "Repository layout"; the per-module responsibility table restated the tree's own structure. Its `tests/` and `tools/` rows survive in docs/DEVELOPING.md ("Running one test file", "Data formats", "Console targets"); the per-module rows belong to the modules themselves.
+  - `## C API` → deliberate deletion: `src/sky/sky.h` is the canonical statement of every struct, entry point and caller-valid range — it states the ranges once at the top and restates them next to the declaration each binds — and no docs file restates the table; the doubles inventory the section linked to is docs/ACCURACY.md's "The doubles used, one row per double declaration".
+  - `## Accuracy`, `### The C port's worst error, per quantity`, `## Ignored effects` and `### Formula sources` → docs/ACCURACY.md ("Tolerance table (every quantity, every measured worst)", "The worst error the host C harness measures, per quantity", "Ignored effects, each with the size of the omission", "Formula sources"). The removed README sections were summaries of that file, which the old README itself named "the authority for any accuracy claim". The doc-shape check was deleted by N64P-18 as "deleted, not observable" (docs/reviews/N64P-18-gardening.md); the worst-error-versus-committed-band comparison lives on in tests/test_sky_harness_c.py.
+
+## DEMO-1: Add CSV import and export for the inventory store
+
+- Key choice (no spec file; ticket tracker DEMO-1, completed in the demo-inventory-lt project): CSV import and export for the inventory store as inventory/csv_io.py with export_csv(store, path) and import_csv(path) -> Store over sku,name,quantity,unit_price_cents columns, import rejecting rows with missing fields, non-integer or negative numbers and duplicate SKUs with the line number in the error, export-then-import round-tripping to an equal store, standard library only.

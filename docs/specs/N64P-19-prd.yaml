@@ -1,0 +1,445 @@
+schema_version: 1
+ticket_id: N64P-19
+artifact: prd
+status: approved
+source_interview:
+  content_sha256: 096c36af5f0ec18652fdba24ed8802da16d93bdf463110383cba5359c11eb640
+product:
+  problem_statement: >-
+    README.md has grown to ~1674 lines carrying per-ticket measurement tables and derivation notes that docs/ already
+    owns, so a newcomer cannot find what the project is or how to build, run and test it. Decision history is scattered
+    across 13 PRDs, a companion measurements file, and a 47-line docs/DECISIONS.md covering only three tickets out of
+    order. docs/HARDWARE.md is a 3-line stub. This ticket reorganises documentation only: no behaviour changes; make
+    test, make cross and make smoke must pass before and after with identical results.
+  target_users:
+    - A new contributor or agent deciding what the project is and how to build, run and test it
+    - A maintainer who needs the recorded decisions behind each completed ticket in one readable history
+    - An operator running the ROM on real hardware from a flash cart
+scope:
+  in_scope:
+    - >-
+      Cut README.md to about 250 lines: what the project is, docs/screenshot.png, controls, build, run (ares and real
+      console), test, and links into docs/
+    - >-
+      Create docs/DEVELOPING.md carrying the make-target and gate detail moved out of README plus the packed stars.bin
+      and constellations.bin format documentation
+    - >-
+      Rewrite docs/DECISIONS.md as one section per completed ticket in ticket order — N64P-1 through N64P-19 plus DEMO-1
+      — quoting Decision items verbatim from docs/specs/<ID>-prd.yaml including nested and companion-spec decisions,
+      with a one-line key-choice summary for the tickets that have no PRD (N64P-1, N64P-2, DEMO-1)
+    - Link docs/DECISIONS.md from README.md and from docs/specs/README.md
+    - >-
+      Expand docs/HARDWARE.md in place as the standalone real-console home: flash cart, UNFLoader, RTC status, plus the
+      existing report kept verbatim
+    - Trim repetition only in docs/ACCURACY.md and docs/MEASUREMENTS.md, keeping their numbers accurate
+  out_of_scope:
+    - Any change under src/, rom/, tools/ or tests/ beyond repointing existing doc-pinning assertions
+    - Adding new tests that grep README or docs text (N64P-18 removed those gates)
+    - Regenerating tests/references/scene*.png or changing check_screenshot thresholds or Makefile gate constants
+    - >-
+      Inventing UNFLoader, RTC or flash-cart specifics not already recorded in docs/PLAN.md, docs/specs/ or the hardware
+      report
+    - Rewriting historical decision text to erase superseded statements
+    - >-
+      Creating a docs/specs/DEMO-1-prd.yaml or a docs/specs/README.md index row for DEMO-1: it has no approved spec, and
+      tests/test_spec_records.py indexes only *-prd.yaml files that exist
+technical_requirements:
+  architecture_constraints:
+    - >-
+      Docs-only ticket: the same gate set runs before and after (make test, make cross, make smoke per root Makefile
+      .PHONY list and AGENTS.md's ares bullet).
+    - 'docs/ remains the detail home: README.md holds only stable user-facing facts, per AGENTS.md and docs/PLAN.md.'
+    - >-
+      docs/MEASUREMENTS.md stays the sole home of per-scene smoke tolerance numbers; README and AGENTS.md name the
+      mechanism, never the figures.
+    - >-
+      Decision: README keeps the docs/screenshot.png link but its caption loses the '16.7 ms per frame' figure, which is
+      volatile under this ticket's rule.
+    - >-
+      Decision: the stars.bin and constellations.bin format sections move to docs/DEVELOPING.md under a 'Data formats'
+      heading, because the ticket names DEVELOPING.md as the single destination for moved detail.
+    - >-
+      Decision: docs/specs/README.md's ticket table is the authoritative list of tickets with approved specs
+      (N64P-3,4,5,6,7,8,9,10,11,12,13,17,18); N64P-1 and N64P-2 predate the spec convention and are summarised from
+      docs/PLAN.md Build order steps 1-2.
+    - >-
+      Decision: README.md lines 26-31 (an inline 'Decision:' paragraph about N64P-7 recompute gating) move into the
+      DECISIONS.md N64P-7 section; README is not a decision log.
+    - >-
+      Decision: README line 58's claim that 'every number and table in it is pinned by a test' is deleted, because
+      N64P-18 removed most README-grepping tests that made it true; test_make_gate.py still checks make target names but
+      the broad claim is stale.
+    - >-
+      Decision: N64P-11's PRD asked that font texture facts be written into README.md; this ticket instead points README
+      to docs/DEVELOPING.md for the font and mkfont target, a deliberate departure from that earlier request.
+    - >-
+      Decision: source_interview.content_sha256 is carried from the interview approval; the drafting agent has no
+      hashing tool (precedent at docs/specs/N64P-13-prd.yaml).
+  data_model:
+    - >-
+      README.md: about 250 lines (240-260 acceptable), ordered as project description, screenshot, controls, build, run
+      (emulator then real console), test, links to docs/.
+    - >-
+      docs/DEVELOPING.md: gate-target table, console-target table, single-file pytest invocation, vectors workflow,
+      build prerequisites (N64_INST, ares/Xvfb/ImageMagick, python3 with skyfield/numpy/pytest/ruff), data formats.
+    - >-
+      docs/DECISIONS.md: heading '## <Ticket ID>: <title>' per completed ticket in numeric ticket order N64P-1 through
+      N64P-19, then the PRD-less ticket DEMO-1 last; bullets quoting Decision text verbatim; one-line key-choice summary
+      for tickets with no Decision items or no PRD.
+    - >-
+      docs/HARDWARE.md: '# Hardware reports' heading retained, the 2026-12-02 EverDrive 64 report line retained
+      character-for-character and exactly once, plus fact-only setup sections.
+    - >-
+      Decision: DEMO-1 is named by the interview's Q02 answer as a PRD-less ticket needing a one-line summary, but it
+      appears in no file under docs/, docs/specs/ or tests/ (confirmed by repository search); its heading and summary
+      come from the ticket tracker, and if the tracker states no key choice the section records that absence rather than
+      inventing one.
+  api_contracts:
+    - >-
+      tests/test_make_gate.py asserts that every backticked 'make <target>' in README.md names a real make rule (line
+      368-373), so the trimmed README may name only existing targets (lint, lint-python, typecheck, vectors,
+      vectors-check, test, test-c, cross, rom, smoke, clean).
+    - >-
+      tests/test_constellation_pack.py partitions README on '## constellations.bin format' and asserts census counts,
+      magic, header size and record size; when the format section moves, this test is repointed to docs/DEVELOPING.md
+      rather than duplicated.
+    - >-
+      tests/test_hardware_doc.py currently pins file content as exactly heading plus report line (line 76-77) and bans
+      interpretation words. Decision: amend the exact-content pin so it keeps the verbatim report line, its single
+      occurrence and the no-interpretation ban but no longer forbids additional sections; amend in place, add no
+      parallel test.
+    - >-
+      tests/test_spec_records.py discovers docs/specs/*-prd.yaml files and requires each to have an index row in
+      docs/specs/README.md; it imposes no row for tickets without a PRD file, so N64P-1, N64P-2 and DEMO-1 appear only
+      in docs/DECISIONS.md, and the DECISIONS.md link is added without disturbing the table.
+    - >-
+      tests/test_oracle_sun_moon.py and the C-side citation checks parse numeric rows of docs/ACCURACY.md; trims there
+      are limited to prose duplicated from README and must leave the tolerance table and each recorded worst-error row
+      intact.
+  security_constraints:
+    - No new network access or downloads; all facts come from committed docs/, docs/specs/ and data/.
+  performance_constraints:
+    - 'No runtime cost: no source or Makefile behaviour changes, so frame cost and gate durations are unchanged.'
+    - >-
+      README.md target about 250 lines (band 240-260); docs/DECISIONS.md has no length cap because it is a linked
+      history document, not the README.
+    - >-
+      'No volatile numbers' means: no test counts, no frame times or tick figures, no per-scene tolerance figures in
+      README.md or docs/DEVELOPING.md. Numbers live in docs/MEASUREMENTS.md, docs/ACCURACY.md and docs/specs/.
+  reliability_constraints:
+    - >-
+      make test, make cross and make smoke pass before and after with identical behavioural results, including the four
+      scene comparisons at their committed tolerances.
+    - >-
+      Every existing link into docs/ (root AGENTS.md's DECISIONS.md and MEASUREMENTS.md references, docs/PLAN.md's gate
+      links, README's docs/ list) stays resolvable after the reorganisation.
+  error_handling_rules:
+    - >-
+      If a moved README section duplicates content already in docs/ACCURACY.md or docs/MEASUREMENTS.md, delete the
+      README copy rather than keeping two versions.
+    - >-
+      Every deleted README section must have a confirmed destination (docs/DEVELOPING.md, docs/MEASUREMENTS.md,
+      docs/ACCURACY.md, or a docs/specs/ file) or a deliberate deletion note in the N64P-19 DECISIONS.md section.
+    - >-
+      If a ticket's PRD has no Decision items, write a one-line key-choice summary sourced from docs/specs/README.md's
+      summary row or docs/PLAN.md rather than inventing decisions.
+    - >-
+      If a completed ticket has no PRD file at all (N64P-1, N64P-2, DEMO-1), its summary comes from docs/PLAN.md for the
+      first two and from the ticket tracker for DEMO-1; when neither source states a key choice, the section says so
+      explicitly instead of guessing.
+    - >-
+      If a gate fails after the docs edits, treat it as a broken cross-reference or broken doc-pinning test and fix the
+      docs or the repointed assertion — revert the offending edit, never the gate. Never regenerate references or loosen
+      thresholds.
+  tooling_assumptions:
+    - GNU make at the repository root plus the existing gate set; python3 with pytest available on PATH.
+    - >-
+      make smoke needs ares, Xvfb and ImageMagick with a Vulkan driver; a 'Vulkan init failed' run is an environment gap
+      (exit 2), not a docs regression.
+epics:
+  - id: EPIC-1
+    title: Short README and a new docs/DEVELOPING.md
+    objective: >-
+      Make README.md a ~250-line entry point and relocate gate, target and data-format detail into docs/DEVELOPING.md
+      without losing any fact a gate depends on.
+    implementation_steps:
+      - >-
+        Inventory README sections: keep-and-compress front matter, Quick start, Controls, Running the ROM; mark
+        per-ticket measurement blocks, the star-colour derivation and binary format sections as move-or-delete.
+      - >-
+        Create docs/DEVELOPING.md with gate-target and console-target tables, single-file pytest invocation, vectors
+        workflow, build prerequisites and the two data-format sections.
+      - >-
+        Rewrite README.md against the target outline, add links to docs/DEVELOPING.md, docs/DECISIONS.md,
+        docs/HARDWARE.md, docs/ACCURACY.md, docs/MEASUREMENTS.md and docs/specs/.
+      - >-
+        Repoint tests/test_constellation_pack.py's format-count test to docs/DEVELOPING.md; run doc-pinning tests and
+        the three gates.
+    user_stories:
+      - id: US-1
+        title: Contributor reads a 250-line README to build, run and test the project
+        acceptance_criteria:
+          - >-
+            README.md is about 250 lines (240-260) covering project description, screenshot, controls, build, run under
+            ares, run on a real console, test and docs/ links.
+          - No test counts, frame timings, tick figures or per-scene tolerance numbers in README.md.
+          - Every backticked make target named in README.md exists as a real make rule.
+          - docs/screenshot.png is still linked without a frame-time figure in its caption.
+          - make test, make cross and make smoke pass with the same behavioural results as before.
+        implementation_steps:
+          - >-
+            Compress controls (C-up label tiers, C-down lines, D-down panel, Start set-time, Z tonight list, A aiming,
+            L-R speed) into one short table.
+          - Delete README blocks whose content already exists in docs/ACCURACY.md or docs/MEASUREMENTS.md.
+          - >-
+            Move the inline Decision paragraph (lines 26-31) into DECISIONS.md N64P-7 section; delete the stale 'every
+            number pinned by a test' claim (line 58).
+          - Keep a short 'run on a real console' subsection linking to docs/HARDWARE.md instead of duplicating it.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - cross
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+            - cwd: .
+              env: {}
+              mode: process
+              program: wc
+              args:
+                - -l
+                - README.md
+      - id: US-2
+        title: Maintainer finds make targets, gates and data formats in docs/DEVELOPING.md
+        acceptance_criteria:
+          - >-
+            docs/DEVELOPING.md documents lint, lint-python, typecheck, vectors, vectors-check, test, test-c, cross, rom,
+            smoke and clean faithfully to the root Makefile.
+          - >-
+            It states that make smoke is the gate for rom/ and src/render/ changes and that make test does not boot the
+            emulator.
+          - >-
+            It holds the stars.bin and constellations.bin format documentation including the census counts, magic,
+            header size and record size.
+          - It contains no volatile numbers or per-scene tolerance figures.
+          - README.md links to it and the link resolves.
+        implementation_steps:
+          - >-
+            Move README's Commands tables and gate-behaviour prose into docs/DEVELOPING.md, wording from the Makefile
+            targets and their comments.
+          - >-
+            Move the two format sections under a 'Data formats' heading, keeping the census sentence wording that the
+            repointed test asserts.
+          - Fold in build prerequisites currently split between README Quick start and AGENTS.md.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_constellation_pack.py
+                - tests/test_make_gate.py
+  - id: EPIC-2
+    title: docs/DECISIONS.md as a ticket-ordered decision history
+    objective: >-
+      One section per completed ticket — N64P-1 through N64P-19 plus DEMO-1 — in ticket order, quoting every Decision
+      verbatim so the history of choices is readable in one file.
+    implementation_steps:
+      - >-
+        Collect Decision items from each docs/specs/<ID>-prd.yaml: top-level technical_requirements items, nested epic
+        and user-story decisions, and companion spec-file decisions (docs/specs/N64P-9-measurements.md).
+      - >-
+        Order sections N64P-1, N64P-2, N64P-3 .. N64P-13, N64P-17, N64P-18, N64P-19, then DEMO-1 last as the
+        tracker-only ticket with no spec file; carry existing N64P-12, N64P-17 and N64P-18 sections verbatim into place.
+      - >-
+        Preserve the implementation-time 'Decision (amends ...)' entries and the reference-regeneration discipline that
+        root AGENTS.md points at.
+      - >-
+        Add the N64P-19 section recording this ticket's own decisions (HARDWARE.md standalone, all_decisions inclusion
+        rule, N64P-12 supersession retirement, README not a decision log, DEMO-1 summarised from the tracker).
+      - Add the docs/DECISIONS.md link to README.md and docs/specs/README.md.
+    user_stories:
+      - id: US-3
+        title: Reader traces a design choice back to the ticket that made it
+        acceptance_criteria:
+          - >-
+            docs/DECISIONS.md has one '## <ticket>' section per completed ticket N64P-1 through N64P-19 plus DEMO-1, in
+            that order.
+          - >-
+            Each PRD Decision item (top-level, nested and companion-file) appears as a bullet quoting the spec wording
+            verbatim.
+          - >-
+            N64P-1 and N64P-2 get one-line key-choice summaries from docs/PLAN.md Build order steps 1-2 (Python
+            reference model verified against Skyfield/DE421; single-precision C port checked against committed vectors);
+            DEMO-1 gets its one-line summary from the ticket tracker, or a stated absence of any recorded key choice.
+          - >-
+            The stale N64P-12 line claiming docs/DECISIONS.md does not exist is kept verbatim, with a dated note in the
+            same section that N64P-19 retires that supersession.
+          - README.md and docs/specs/README.md both link docs/DECISIONS.md; tests/test_spec_records.py passes.
+        implementation_steps:
+          - >-
+            Extract decision text mechanically from each PRD subtree (including decisions wrapped mid-sentence in block
+            scalars) instead of paraphrasing.
+          - Carry the three existing sections over byte-for-byte apart from heading order and the retirement note.
+          - >-
+            Where a section would otherwise be empty — N64P-1, N64P-2, DEMO-1 and any ticket with no Decision items —
+            write the one-line summary fallback rather than omitting the heading.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_spec_records.py
+                - tests/test_suite_contract.py
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+  - id: EPIC-3
+    title: docs/HARDWARE.md as the real-console home
+    objective: >-
+      Expand the standalone hardware file from verified facts only, keeping the operator's report verbatim and
+      un-interpreted.
+    implementation_steps:
+      - Keep '# Hardware reports' and the 2026-12-02 EverDrive 64 line exactly as written, once only.
+      - >-
+        Add setup facts from docs/PLAN.md (EverDrive 64 X7, Expansion Pak, UNFLoader as USB upload and debug printf with
+        SD-card copy as fallback, libdragon RTC support unconfirmed) and docs/specs/N64P-7-prd.yaml's set-time screen
+        and once-per-second RTC polling.
+      - >-
+        Amend tests/test_hardware_doc.py's test_only_the_heading_and_the_report_are_recorded so it enforces the verbatim
+        report line and the no-interpretation ban while allowing new sections.
+      - Point README.md's short real-console section at this file.
+    user_stories:
+      - id: US-4
+        title: Operator loads a ROM on a real N64 and knows what the clock situation is
+        acceptance_criteria:
+          - >-
+            docs/HARDWARE.md still exists standalone with the '# Hardware reports' heading and the report line unchanged
+            and recorded once.
+          - >-
+            It states flash-cart loading (SD card path and UNFLoader with SD-card fallback), Expansion Pak requirement,
+            and the unconfirmed cartridge RTC with the in-game set-time screen as the fallback.
+          - No invented hardware specifics and no added diagnosis; the interpretation-word ban holds.
+          - tests/test_hardware_doc.py passes after its content pin is amended; no replacement test added.
+          - README.md's real-console section links here rather than duplicating it.
+        implementation_steps:
+          - >-
+            Write new sections as plain observations and status statements, avoiding the banned words (cause, because,
+            likely, fix, recommend, should, instead, however, suggests, expected, severity, conclusion).
+          - Split the file into 'Loading a ROM', 'Console and memory', 'Clock' and 'Hardware reports' sections.
+          - >-
+            Update the two shape tests in test_hardware_doc.py, leaving the verbatim-report and interpretation tests
+            intact.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_hardware_doc.py
+  - id: EPIC-4
+    title: Accuracy and measurements documents stay accurate and unduplicated
+    objective: >-
+      Trim repetition from docs/ACCURACY.md and docs/MEASUREMENTS.md while their numbers stay true and their tests stay
+      green.
+    implementation_steps:
+      - >-
+        Identify prose duplicated between README's Accuracy and Ignored effects sections and docs/ACCURACY.md; delete
+        the README copies and keep ACCURACY.md canonical.
+      - Check README's per-ticket tick and picture tables against docs/MEASUREMENTS.md before deleting from README.
+      - 'Trim wording only: keep the tolerance table, each recorded worst-error row and the per-scene AE figures.'
+    user_stories:
+      - id: US-5
+        title: Reader finds each number in exactly one document
+        acceptance_criteria:
+          - >-
+            docs/ACCURACY.md keeps its tolerance table, per-quantity recorded worst values, float32/double contract and
+            ignored-effects sizes.
+          - >-
+            docs/MEASUREMENTS.md keeps the N64P-4 gate description, the N64P-11 shifts and panel figures and the N64P-17
+            four-reference calibration table.
+          - Any figure the README no longer states is present in its canonical doc.
+          - make test, make cross and make smoke pass after the edits with identical behavioural results.
+        implementation_steps:
+          - Compare README and docs/ text for duplicated paragraphs and keep only the canonical copy.
+          - Re-run the accuracy-pinning tests after each trim to prove no row was removed.
+        verification:
+          required_commands:
+            - cwd: .
+              env: {}
+              mode: process
+              program: python3
+              args:
+                - -m
+                - pytest
+                - -q
+                - tests/test_oracle_sun_moon.py
+                - tests/test_sky_twilight_c.py
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - test
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - cross
+            - cwd: .
+              env: {}
+              mode: process
+              program: make
+              args:
+                - smoke
+risks:
+  - >-
+    Completed-ticket coverage is uncertain: docs/specs/ has PRDs for N64P-3..13, 17, 18 only. N64P-14, N64P-15 and
+    N64P-16 have no spec files, and DEMO-1 is named by the interview's Q02 answer but appears in no file under docs/,
+    docs/specs/ or tests/ (confirmed by search). Implementer must confirm from git log or the ticket tracker which were
+    completed and either add their sections or state their absence in the file header.
+  - >-
+    Expanding docs/HARDWARE.md conflicts with tests/test_hardware_doc.py's exact-content pin (line 76-77); the ticket's
+    docs-only framing versus that test is resolved by the recorded amend decision.
+  - >-
+    Existing gates read documentation text (make targets, constellations counts, ACCURACY rows, HARDWARE report). The
+    cut can silently break them, so doc-pinning tests must run after each documentation move, not only at the end.
+  - >-
+    make smoke depends on a Vulkan-capable ares; a Vulkan init failure exits 2 and must be reported as an environment
+    gap rather than as a docs regression.
+  - >-
+    Nested decisions are numerous (N64P-6 and N64P-11 carry many inside epic trees) and some are wrapped mid-sentence in
+    block scalars, so verbatim extraction risks truncated bullets.
+approval:
+  approved_by: user
+  approved_at: '2026-12-10T00:34:22.463Z'

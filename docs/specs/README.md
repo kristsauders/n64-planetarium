@@ -2,6 +2,8 @@
 
 Each approved ticket records its interview and PRD here as `<ticket>-interview.yaml` and `<ticket>-prd.yaml` (byte-identical copies of the `.ticket/` artifacts).
 
+Recorded decisions for every completed ticket are collected in [docs/DECISIONS.md](../DECISIONS.md).
+
 | Ticket | Title | Summary |
 | --- | --- | --- |
 | N64P-3 | First ROM: packed star catalog and a pannable star field | Builds the first libdragon ROM: packs BSC5 stars brighter than magnitude 6.5 into a documented compact binary shipped in DragonFS, projects them through a fixed 90 x 67.5 deg gnomonic view over Beacon, NY at one deep-night instant, and draws a 320x240 analog-stick-pannable star field with a frame-time readout. |
@@ -17,3 +19,4 @@ Each approved ticket records its interview and PRD here as `<ticket>-interview.y
 | N64P-12 | Zoom | Turns the fixed 90 x 67.5 degree view into a five-rung FOV ladder (90 down to 10 deg horizontal), drives every cached table and the pan rate from the selected rung, and documents and measures the result. |
 | N64P-17 | Emulator gate: reference screenshots for fixed scenes | Adds a SMOKE_SCENE build-time knob selecting four fixed scenes (star field, constellation lines and labels, Sun/Moon/planets, horizon/compass), makes make smoke boot each in ares and compare the capture against a committed 320x240 reference PNG at a stated tolerance with a diff image on failure, and records the reference set and its regeneration discipline. |
 | N64P-18 | Gardening: tests (replace source/README-grepping tests, merge per-ticket harnesses) | Shrinks tests/ to a behavioural suite with feature-named files and one shared C render/pipeline harness: deletes or replaces the gates that grep source and documentation text, folds the per-ticket pytest files and C harness mains into their feature homes, keeps the frame-cost and make gates under feature names, and records every removal and replacement in a gardening record, changing no product behaviour. |
+| N64P-19 | Gardening: docs and decision history (short README, DECISIONS.md) | Cuts README.md to about 250 lines, moves gate/target and data-format detail into a new docs/DEVELOPING.md, rewrites docs/DECISIONS.md as a ticket-ordered decision history quoting every PRD Decision verbatim, expands docs/HARDWARE.md as the real-console home, and trims duplicated prose in docs/ACCURACY.md and docs/MEASUREMENTS.md, changing no behaviour. |

@@ -34,10 +34,12 @@ them:
   probes for every target the README names;
 * the inside of the ``smoke`` recipe -- make executes every recipe line that
   contains ``$(MAKE)`` even under ``-n``, ``-q`` and ``-p``, and smoke's recipe
-  is one such line, so ``make -n smoke`` would boot the emulator against
-  whatever ROM is on disk.  Nothing here dry-runs smoke; the smoke checks run
-  the gate itself against stubbed tools, so ``make test`` never boots a real
-  emulator.
+  is one such line, so a bare ``make -n smoke`` would boot an emulator against
+  whatever ROM is on disk.  The smoke dry runs below all carry
+  ``SHELL=/bin/true``, which no-ops every recipe line -- the ``$(MAKE)`` ones
+  included -- so they print the recipe without booting anything; the smoke
+  checks that do execute run the gate itself against stubbed tools, so
+  ``make test`` never boots a real emulator.
 
 ``test``'s recipe carries a ``$(MAKE)`` line too, so ``make -n test`` does run
 the ``test-c`` sub-make -- but the sub-make itself runs under the same ``-n``,
@@ -59,6 +61,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 README = ROOT / "README.md"
+DEVELOPING = ROOT / "docs" / "DEVELOPING.md"
 MAKEFILE = ROOT / "Makefile"
 VECTOR_DIR = ROOT / "tests" / "vectors"
 GENERATOR = "tools/generate_vectors.py"
@@ -109,6 +112,45 @@ NETWORK_TOKENS = (
 # gates, with or without command-line arguments ("`make smoke LINES=0`" names
 # smoke); "`make -C rom`" and "`make -j`" name flags, not targets, and never match.
 README_MAKE_REF_RE = re.compile(r"`make ([a-z][a-z0-9-]*)[^`]*`")
+
+# The docs/ entry points README.md must link and that must exist, and the band
+# README.md's length may occupy (N64P-19 PRD US-1: about 250 lines, 240-260
+# acceptable).  The band is the entry-point ticket's own bound, not a style
+# preference: a README that grows past it is the regression this ticket cut.
+README_LINKED_DOCS = (
+    "docs/DEVELOPING.md",
+    "docs/DECISIONS.md",
+    "docs/HARDWARE.md",
+    "docs/ACCURACY.md",
+    "docs/MEASUREMENTS.md",
+    "docs/specs/",
+)
+README_LINE_BAND = (240, 260)
+
+# The root make targets docs/DEVELOPING.md must document faithfully to the
+# root Makefile (N64P-19 PRD US-2).
+DEVELOPING_TARGETS = (
+    "lint",
+    "lint-python",
+    "typecheck",
+    "vectors",
+    "vectors-check",
+    "test",
+    "test-c",
+    "cross",
+    "rom",
+    "smoke",
+    "clean",
+)
+
+# Number shapes that must not appear in README.md or docs/DEVELOPING.md: the
+# PRD's "no volatile numbers" rule -- no frame times, no tick figures, no test
+# counts.  The figures' homes are docs/MEASUREMENTS.md, docs/ACCURACY.md and
+# docs/specs/; these two documents name mechanisms, never figures.
+VOLATILE_NUMBER_RES = (
+    re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|ticks)\b"),
+    re.compile(r"\b\d+\s+passed\b"),
+)
 
 # The standalone `$(MAKE) test-c` recipe line of `test`.  The CC_PROBE message
 # that also contains "make test-c" sits inside a longer line, so it never matches.
@@ -258,6 +300,14 @@ def _makefile_variable(name: str) -> str:
     return " ".join(chunk.strip() for chunk in collected if chunk.strip())
 
 
+def _paragraph_containing(text: str, needle: str) -> str:
+    """The blank-line-delimited block of ``text`` that contains ``needle``."""
+    for block in re.split(r"\n\s*\n", text):
+        if needle in block:
+            return block
+    raise AssertionError(f"no paragraph of the document mentions {needle!r}")
+
+
 def test_make_n_test_runs_lint_then_vectors_check_then_pytest_then_test_c():
     # Why only make: the run order of prerequisites and recipe lines exists only in make's dry run.
     output = _dry_run("test")
@@ -365,13 +415,163 @@ def test_rom_dry_run_never_defines_ndebug():
 
 def test_every_target_the_readme_names_exists():
     # Why only make: only make proves a target exists; SHELL=/bin/true no-ops the $(MAKE) lines.
-    targets = sorted(set(README_MAKE_REF_RE.findall(README.read_text())))
+    readme = README.read_text(encoding="utf-8")
+    targets = sorted(set(README_MAKE_REF_RE.findall(readme)))
     assert targets, "the README names no make target at all"
     for target in targets:
         proc = _run_make("-n", target, "SHELL=/bin/true")
         assert proc.returncode == 0 and "No rule to make target" not in proc.stderr, (
             f"the README names make {target}, but make has no such rule: {proc.stderr}"
         )
+    # The keeper also pins the docs' claims about which targets reach the
+    # console build, each against the make dry run that witnesses it (SHELL=/bin/true
+    # no-ops every recipe line, so these dry runs boot nothing): the N64P-19 final
+    # review (docs/reviews/N64P-19-final-review.md) found three of them wrong.
+    smoke_dry = _run_make("-n", "smoke", "SHELL=/bin/true")
+    assert smoke_dry.returncode == 0, f"make -n smoke SHELL=/bin/true failed: {smoke_dry.stderr}"
+    assert "bin/mkfont" in smoke_dry.stdout, (
+        "make smoke no longer stages the panel font with $(N64_INST)'s mkfont; "
+        "re-derive the README's toolchain claim from the Makefile"
+    )
+    assert "-C rom" in smoke_dry.stdout, (
+        "make smoke no longer reaches rom/Makefile; re-derive the README's "
+        "toolchain claim from the Makefile"
+    )
+    assert "src/render" not in _dry_run("cross"), (
+        "make cross now compiles a src/render/ unit; re-derive the README's "
+        "cross claim from the Makefile"
+    )
+    # The toolchain claim must name every target the Makefile hands the tool
+    # to: rom and smoke reach rom/Makefile and stage the panel font with
+    # $(N64_INST)/bin/mkfont, and cross compiles the stub with CROSS_CC.
+    toolchain_claim = _paragraph_containing(readme, "libdragon toolchain")
+    for target in ("rom", "cross", "smoke"):
+        assert f"`make {target}`" in toolchain_claim, (
+            f"the README's toolchain claim does not name `make {target}`, but the "
+            f"Makefile hands the toolchain to {target} too"
+        )
+    # The same claim in docs/DEVELOPING.md, pinned by the same sentence.
+    developing_claim = _paragraph_containing(
+        DEVELOPING.read_text(encoding="utf-8"), "N64 toolchain"
+    )
+    for target in ("rom", "cross", "smoke"):
+        assert f"`make {target}`" in developing_claim, (
+            f"docs/DEVELOPING.md's toolchain claim does not name `make {target}`, "
+            "but the Makefile hands the toolchain to it too"
+        )
+    # The cross claim must name what cross compiles -- the src/sky/ units and
+    # the stub, per the dry run above -- not "the same units" make test-c builds.
+    cross_claim = re.search(r"`make cross` is the console-side gate[^.]*\.", readme)
+    assert cross_claim is not None, "the README no longer calls make cross the console-side gate"
+    assert "src/sky/" in cross_claim.group(0), (
+        "the README's cross claim does not say what make cross compiles; its dry "
+        "run compiles the src/sky/ units and the stub, no src/render/ unit"
+    )
+    assert "the same units" not in cross_claim.group(0), (
+        "the README says make cross compiles 'the same units' as make test-c, "
+        "but the cross dry run names no src/render/ unit"
+    )
+    # The smoke claim must say the ROM is rebuilt per scene, not that one
+    # already-built ROM is booted: the smoke recipe runs $(MAKE) -C rom
+    # SMOKE_SCENE=n once per scene, the dry run above shows the line.
+    smoke_claim = _paragraph_containing(readme, "SMOKE_SCENES")
+    assert "rebuild" in smoke_claim, (
+        "the README's smoke claim does not say the ROM is rebuilt per scene, but "
+        "the smoke recipe rebuilds it through $(MAKE) -C rom SMOKE_SCENE=n"
+    )
+
+
+def test_readme_stays_a_short_linked_entry_point():
+    # Why the document: the entry-point shape -- length, links and the
+    # screenshot caption -- exists only in the README itself; no make run
+    # witnesses it.  The band and the link list are the N64P-19 PRD US-1
+    # acceptance criteria, and the caption rule is the PRD's recorded Decision
+    # that the screenshot keeps its link but loses its frame-time figure.
+    readme = README.read_text(encoding="utf-8")
+    lines = readme.splitlines()
+    low, high = README_LINE_BAND
+    assert low <= len(lines) <= high, (
+        f"README.md is {len(lines)} lines, outside the {low}-{high} line band "
+        f"of the entry-point ticket (N64P-19 PRD US-1)"
+    )
+    for rel in README_LINKED_DOCS:
+        assert f"]({rel})" in readme, f"the README does not link {rel}"
+        assert (ROOT / rel).exists(), f"the README links {rel}, but {rel} does not exist"
+    assert "](docs/screenshot.png)" in readme, (
+        "the README no longer links docs/screenshot.png"
+    )
+    assert (ROOT / "docs" / "screenshot.png").is_file(), (
+        "the README links docs/screenshot.png, but the file does not exist"
+    )
+    image_lines = [line for line in lines if "](docs/screenshot.png)" in line]
+    assert len(image_lines) == 1, f"docs/screenshot.png is linked more than once: {image_lines}"
+    caption = image_lines[0].split("![", 1)[1].split("](", 1)[0]
+    volatile = [
+        match.group(0) for pattern in VOLATILE_NUMBER_RES for match in pattern.finditer(caption)
+    ]
+    assert not volatile, (
+        f"the screenshot caption carries a volatile figure {volatile} again; the "
+        f"PRD's Decision dropped the '16.7 ms per frame' figure from it"
+    )
+
+
+def test_readme_and_developing_hold_no_volatile_numbers():
+    # Why the document: the figures' absence is a property of the two documents
+    # only; the gates that own the figures (frame-cost, smoke, oracle) never
+    # read them.  N64P-19 PRD performance_constraints: no test counts, no frame
+    # times or tick figures in README.md or docs/DEVELOPING.md.
+    for path in (README, DEVELOPING):
+        text = path.read_text(encoding="utf-8")
+        for pattern in VOLATILE_NUMBER_RES:
+            hits = [match.group(0) for match in pattern.finditer(text)]
+            assert not hits, (
+                f"{path.relative_to(ROOT)} carries volatile numbers {hits}; the "
+                f"figures live in docs/MEASUREMENTS.md, docs/ACCURACY.md and "
+                f"docs/specs/, this document names mechanisms only"
+            )
+
+
+def test_developing_documents_every_root_make_target():
+    # Why the document plus make: the coverage claim exists only in the
+    # document, and whether each target it names is a real rule is make's to
+    # say -- the same keeper the README gets, for docs/DEVELOPING.md.
+    developing = DEVELOPING.read_text(encoding="utf-8")
+    for target in DEVELOPING_TARGETS:
+        assert f"`make {target}`" in developing, (
+            f"docs/DEVELOPING.md does not document `make {target}`"
+        )
+    named = sorted(set(README_MAKE_REF_RE.findall(developing)))
+    assert named, "docs/DEVELOPING.md names no make target at all"
+    for target in named:
+        proc = _run_make("-n", target, "SHELL=/bin/true")
+        assert proc.returncode == 0 and "No rule to make target" not in proc.stderr, (
+            f"docs/DEVELOPING.md names make {target}, but make has no such rule: "
+            f"{proc.stderr}"
+        )
+
+
+def test_developing_states_the_smoke_gate_reach_and_the_no_emulator_rule():
+    # Why the document: the two reach rules the PRD requires the guide to state
+    # exist only as its prose -- that `make smoke` is the gate any change under
+    # rom/ or src/render/ must pass (AGENTS.md's ares bullet), and that `make
+    # test` does not boot the emulator (docs/specs/N64P-18-prd.yaml's Decision).
+    developing = DEVELOPING.read_text(encoding="utf-8")
+    # Prose wraps mid-phrase, so the claims are matched on whitespace-normalized
+    # text; the paragraph split for the reach rule still needs the raw blocks.
+    flat = re.sub(r"\s+", " ", developing)
+    reaches = [
+        re.sub(r"\s+", " ", block)
+        for block in re.split(r"\n\s*\n", developing)
+        if "rom/" in block and "src/render/" in block and "make smoke" in block
+    ]
+    assert reaches, (
+        "docs/DEVELOPING.md does not state that `make smoke` is the gate any "
+        "change under `rom/` or `src/render/` must pass"
+    )
+    assert "does not boot the emulator" in flat, (
+        "docs/DEVELOPING.md no longer states that `make test` does not boot the "
+        "emulator"
+    )
 
 
 @pytest.mark.parametrize("bogus", BOGUS_COMPILERS)
